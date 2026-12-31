@@ -5355,7 +5355,163 @@ impl Maxwell3dEngine {
                 true
             }
 
-            NativeMacroHleId::None => false,
+            NativeMacroHleId::ViewportGuardV2 => {
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let flag = p0 & 1;
+                if flag != 0 && params.len() < 9 {
+                    return false;
+                }
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&skip) = dram.get(0x52D) else {
+                    return false;
+                };
+                let needed = if skip == 0 {
+                    if flag != 0 { 10 } else { 2 }
+                } else {
+                    0
+                };
+                if max_emitted < needed {
+                    return false;
+                }
+                if let Some(s) = dram.get_mut(0x52E) {
+                    *s = p0;
+                }
+                if flag != 0 {
+                    for i in 0..8_usize {
+                        let Some(&v) = params.get(i.saturating_add(1)) else {
+                            return false;
+                        };
+                        if let Some(s) = dram.get_mut(0x52F_usize.saturating_add(i)) {
+                            *s = v;
+                        }
+                    }
+                    if skip == 0 {
+                        for idx in 0..8_u16 {
+                            let Some(&v) = params.get(usize::from(idx).saturating_add(1)) else {
+                                return false;
+                            };
+                            let _ = self.regs.write(0x0490_u16.saturating_add(idx), v);
+                        }
+                    }
+                }
+                if skip == 0 {
+                    let _ = self.regs.write(0x0082, flag);
+                    let _ = self.regs.write(0x047C, p0.wrapping_shr(4) & 1);
+                }
+                self.turing_mme.record_hle_execution(needed, 0);
+                true
+            }
+
+            NativeMacroHleId::ModeSwitchNoOpGuard => {
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                if self.turing_mme.data_ram().get(0x52D).copied() != Some(p0) {
+                    return false;
+                }
+                self.turing_mme.record_hle_execution(0, 0);
+                true
+            }
+
+            NativeMacroHleId::ClearReportFlagged => {
+                let dram = self.turing_mme.data_ram();
+                if dram.len() < TURING_MME_DRAM_WORDS || dram.get(0x544).copied() == Some(1) {
+                    return false;
+                }
+                self.turing_mme.record_hle_execution(0, 0);
+                true
+            }
+
+            NativeMacroHleId::TriggerFlagOr => {
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let dram = self.turing_mme.data_ram();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&flag) = dram.get(0x54B) else {
+                    return false;
+                };
+                if (flag | p0) != 0 {
+                    if max_emitted < 1 {
+                        return false;
+                    }
+                    let _ = self.regs.write(0x047D, 0);
+                    self.turing_mme.record_hle_execution(1, 0);
+                } else {
+                    self.turing_mme.record_hle_execution(0, 0);
+                }
+                true
+            }
+
+            NativeMacroHleId::ClipMsaaMask7 => {
+                if max_emitted < 7 {
+                    return false;
+                }
+                let (Some(&p0), Some(&p1), Some(&p2)) =
+                    (params.first(), params.get(1), params.get(2))
+                else {
+                    return false;
+                };
+                let _ = self.regs.write(0x03FD, p0);
+                let _ = self.regs.write(0x03FE, p1);
+                let _ = self.regs.write(0x0574, p2);
+                let _ = self.regs.write(0x0487, 0x0FAC_6881);
+                let _ = self.regs.write(0x0380, 0);
+                let _ = self.regs.write(0x0651, 1);
+                let _ = self.regs.write(0x0680, 0x1111);
+                self.turing_mme.record_hle_execution(7, 0);
+                true
+            }
+
+            NativeMacroHleId::RtBlendMaskEnable => {
+                if max_emitted < 4 {
+                    return false;
+                }
+                let (Some(&p0), Some(&p1), Some(&p2)) =
+                    (params.first(), params.get(1), params.get(2))
+                else {
+                    return false;
+                };
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&old) = dram.get(0x54F) else {
+                    return false;
+                };
+                let en = p0 & 1;
+                let rt = (p0.wrapping_shr(4)) & 0xF;
+                let Ok(rt_u16) = u16::try_from(rt) else {
+                    return false;
+                };
+                let base = 0x0A80_u16.wrapping_add(rt_u16.wrapping_shl(2));
+                let next = (old & !(1_u32 << rt)) | (en << rt);
+                if let Some(s) = dram.get_mut(0x54F) {
+                    *s = next;
+                }
+                let _ = self.regs.write(base, en);
+                let _ = self.regs.write(base.wrapping_add(1), p1);
+                let _ = self.regs.write(base.wrapping_add(2), p2);
+                let _ = self.regs.write(0x054D, u32::from((next & 0x1_FFFF) != 0));
+                self.turing_mme.record_hle_execution(4, 0);
+                true
+            }
+
+            NativeMacroHleId::ClearSurfaceBankLoop
+            | NativeMacroHleId::ClearSurfaceRegLoop
+            | NativeMacroHleId::ClearSurfaceCountLoop
+            | NativeMacroHleId::ArraysDrawZeroTopo
+            | NativeMacroHleId::ArraysDraw
+            | NativeMacroHleId::InstancedArraysDraw
+            | NativeMacroHleId::InstancedArraysDrawCb
+            | NativeMacroHleId::None => false,
         }
     }
 

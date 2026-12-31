@@ -1057,6 +1057,7 @@ impl TuringMmeInterpreter {
                 hle_id,
                 params,
                 &mut self.dram,
+                regs,
                 bus.as_deref_mut(),
                 self.limits.max_emitted_methods,
                 out,

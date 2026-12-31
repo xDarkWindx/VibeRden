@@ -501,6 +501,7 @@ pub(super) struct PrecomputedDrawCbuf {
     pub(super) group: u8,
     pub(super) slot: u8,
     pub(super) whole: bool,
+    pub(super) is_root_table: bool,
     pub(super) declared: u32,
 }
 
@@ -508,7 +509,7 @@ pub(super) fn build_precomputed_draw_cbuf_plan(
     vs_tr: &TranslateResult,
     fs_tr: &TranslateResult,
     out: &mut Vec<PrecomputedDrawCbuf>,
-) {
+) -> usize {
     out.clear();
     let total = vs_tr
         .resources
@@ -516,11 +517,12 @@ pub(super) fn build_precomputed_draw_cbuf_plan(
         .len()
         .saturating_add(fs_tr.resources.cbufs.len());
     if total == 0 || total > 32 {
-        return;
+        return 0;
     }
     if out.capacity() < total {
         out.reserve(total.saturating_sub(out.len()));
     }
+    let mut ahead_len = 0usize;
     for (stage, group, res) in [
         (
             vs_tr.stage,
@@ -535,34 +537,55 @@ pub(super) fn build_precomputed_draw_cbuf_plan(
     ] {
         let Ok(group_u8) = u8::try_from(group) else {
             out.clear();
-            return;
+            return 0;
         };
         for cbuf in &res.cbufs {
-            if viberden_gpu_core::maxwell::NativeRootTables::is_bank(cbuf.binding)
-                || cbuf.binding as usize >= viberden_gpu_core::maxwell::MAX_CONST_BUFFER_SLOTS
+            let is_root_table = viberden_gpu_core::maxwell::NativeRootTables::is_bank(cbuf.binding);
+            if !is_root_table
+                && cbuf.binding as usize >= viberden_gpu_core::maxwell::MAX_CONST_BUFFER_SLOTS
             {
                 out.clear();
-                return;
+                return 0;
             }
             let Ok(slot_u8) = u8::try_from(cbuf.binding) else {
                 out.clear();
-                return;
+                return 0;
             };
+            let declared_u64 = u64::from(cbuf.max_byte_offset / 16)
+                .saturating_add(1)
+                .saturating_mul(16);
+            let Ok(declared) = u32::try_from(declared_u64) else {
+                out.clear();
+                return 0;
+            };
+            if is_root_table
+                && declared_u64.max(viberden_gpu_core::maxwell::NativeRootTables::SIZE_BYTES as u64)
+                    > viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES as u64
+            {
+                out.clear();
+                return 0;
+            }
             let whole = 1_u32
                 .checked_shl(cbuf.binding)
                 .is_some_and(|bit| (res.dynamic_cbuf_mask & bit) != 0);
-            let declared = (cbuf.max_byte_offset / 16)
-                .saturating_add(1)
-                .saturating_mul(16);
+            if !is_root_table {
+                ahead_len = ahead_len.saturating_add(1);
+            }
             out.push(PrecomputedDrawCbuf {
                 stage,
                 group: group_u8,
                 slot: slot_u8,
                 whole,
+                is_root_table,
                 declared,
             });
         }
     }
+    if ahead_len > 32 {
+        out.clear();
+        return 0;
+    }
+    ahead_len
 }
 
 pub(super) struct CachedDrawPreamblePayload {
@@ -584,6 +607,7 @@ pub(super) struct CachedDrawPreamblePayload {
     pub(super) has_writable_si: bool,
     pub(super) blend_states: Vec<BlendState>,
     pub(super) cbuf_plan: Vec<PrecomputedDrawCbuf>,
+    pub(super) cbuf_plan_ahead_len: usize,
 }
 
 pub(super) fn compute_stream_attr_ends(

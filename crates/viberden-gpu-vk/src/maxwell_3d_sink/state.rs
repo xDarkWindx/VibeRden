@@ -332,8 +332,91 @@ pub(super) const fn first_stage(cmd: &Maxwell3dDrawSnapshot) -> ShaderStage {
     }
 }
 
+/// Updates `dst` in place as the mesh pipeline draw command for `cmd` (workgroups instead of
+/// vertices, with nothing left of the guest vertex input state), reusing `dst`'s heap allocations
+/// (`render_targets`, `Box<const_buffers>`, `Box<NativeRootTables>`) without cloning
+/// `vertex_streams` or `vertex_attribs`.
+pub(super) fn copy_mesh_draw_command_into(
+    dst: &mut Maxwell3dDrawSnapshot,
+    cmd: &Maxwell3dDrawSnapshot,
+) {
+    let groups = cmd.index_buffer.map_or(cmd.vertex_count, |ib| ib.count);
+    dst.rt0 = cmd.rt0;
+    dst.render_targets.clear();
+    dst.render_targets.extend_from_slice(&cmd.render_targets);
+    dst.zeta = cmd.zeta;
+    dst.viewport = cmd.viewport;
+    dst.viewport_swizzle_raw = cmd.viewport_swizzle_raw;
+    dst.attribute_skip_mask = cmd.attribute_skip_mask;
+    dst.viewport_scale_offset_enable = cmd.viewport_scale_offset_enable;
+    dst.depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
+    dst.scissor = cmd.scissor;
+    dst.depth_state = cmd.depth_state;
+    dst.alpha_test = cmd.alpha_test;
+    dst.blend_state = cmd.blend_state;
+    dst.blend_states = cmd.blend_states;
+    dst.blend_color_bits = cmd.blend_color_bits;
+    dst.vertex_program = cmd.vertex_program;
+    dst.tcs_program = cmd.tcs_program;
+    dst.tes_program = cmd.tes_program;
+    dst.gs_program = cmd.gs_program;
+    // The geometry slot holds the primitive header, already in `cmd.mesh`.
+    dst.gs_program.enabled = false;
+    dst.fragment_program = cmd.fragment_program;
+    *dst.const_buffers = *cmd.const_buffers;
+    dst.tic_pool = cmd.tic_pool;
+    dst.tsc_pool = cmd.tsc_pool;
+    dst.vertex_streams.clear();
+    dst.vertex_attribs.clear();
+    dst.index_buffer = None;
+    dst.topology = 4;
+    dst.vertex_first = 0;
+    dst.vertex_count = groups;
+    dst.instance_count = 1;
+    dst.base_vertex = 0;
+    dst.base_instance = 0;
+    dst.draw_instance_offset = 0;
+    dst.cull_test_enable = cmd.cull_test_enable;
+    dst.front_face = cmd.front_face;
+    dst.cull_face = cmd.cull_face;
+    dst.stencil_enable = cmd.stencil_enable;
+    dst.stencil_state = cmd.stencil_state;
+    dst.color_mask_common = cmd.color_mask_common;
+    dst.bindless_texture_cb_slot = cmd.bindless_texture_cb_slot;
+    dst.sampler_binding = cmd.sampler_binding;
+    dst.window_origin = cmd.window_origin;
+    dst.surface_clip = cmd.surface_clip;
+    dst.framebuffer_srgb = cmd.framebuffer_srgb;
+    dst.point_size_bits = cmd.point_size_bits;
+    dst.point_size_program_enable = cmd.point_size_program_enable;
+    dst.point_sprite_enable = cmd.point_sprite_enable;
+    dst.point_sprite_origin_top = cmd.point_sprite_origin_top;
+    dst.rasterize_enable = cmd.rasterize_enable;
+    dst.polygon_mode_front = cmd.polygon_mode_front;
+    dst.polygon_mode_back = cmd.polygon_mode_back;
+    dst.polygon_offset = cmd.polygon_offset;
+    dst.primitive_restart = cmd.primitive_restart;
+    dst.primitive_restart.enable = false;
+    dst.patch_vertices = cmd.patch_vertices;
+    dst.logic_op = cmd.logic_op;
+    dst.mandated_early_z = cmd.mandated_early_z;
+    dst.user_clip_enable = cmd.user_clip_enable;
+    dst.user_clip_op = cmd.user_clip_op;
+    dst.msaa_mode = cmd.msaa_mode;
+    dst.alpha_to_coverage = cmd.alpha_to_coverage;
+    dst.is_ampere_shader = cmd.is_ampere_shader;
+    dst.mesh = cmd.mesh;
+    match (&mut dst.native_root_tables, cmd.native_root_tables.as_deref()) {
+        (Some(d), Some(s)) => d.sync_from(s),
+        (d, Some(s)) => *d = Some(Box::new(s.clone())),
+        (d, None) => *d = None,
+    }
+    dst.transform_feedback = None;
+}
+
 /// The draw a mesh pipeline runs for `cmd`: workgroups instead of vertices, with nothing left of
 /// the vertex input state the guest keeps bound.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 pub(super) fn mesh_draw_command(cmd: &Maxwell3dDrawSnapshot) -> Maxwell3dDrawSnapshot {
     let groups = cmd.index_buffer.map_or(cmd.vertex_count, |ib| ib.count);
     let mut mesh = cmd.clone();

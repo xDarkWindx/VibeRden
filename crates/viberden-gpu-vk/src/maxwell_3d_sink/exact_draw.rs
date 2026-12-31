@@ -42,7 +42,8 @@ use super::state::{
     DEPTH_ONLY_COLOR_FORMAT, draw_rewrites_indices, draw_topology, first_stage,
     is_emulated_topology, map_draw_alpha_test, map_draw_blend_states_into, map_draw_depth_state,
     map_draw_rasterizer_state, map_draw_scissor, map_draw_stencil_state, map_maxwell_rt_format,
-    map_maxwell_vertex_format, map_maxwell_vertex_layout_for_inputs_into, mesh_draw_command,
+    map_maxwell_vertex_format, map_maxwell_vertex_layout_for_inputs_into,
+    copy_mesh_draw_command_into,
     resolve_draw_primitive_restart, resolve_draw_rasterizer_and_bias, resolve_draw_viewport,
     resolve_fixed_point_size_bits, resolve_lower_left_frag_coord_height_bits,
     validate_zeta_capabilities,
@@ -1054,11 +1055,11 @@ impl super::data_stage::DataStage {
         {
             self.apply_device_caps(caps);
         }
-        // SL-5: check indirect draw eligibility on the raw snapshot *before* `mesh_draw_command`
+        // SL-5: check indirect draw eligibility on the raw snapshot *before* `copy_mesh_draw_command_into`
         // zeroes `vertex_first`. If non-indexed draw parameters carry placeholders that cannot
         // draw indirectly (non-mesh instanced, quads/emulated topology, XFB, non-resident mode,
         // or mixed/unheld slot), read the slot(s) back once and substitute concrete values.
-        let concretized_cmd;
+        let concretized_cmd: Option<Box<Maxwell3dDrawSnapshot>>;
         let mut indirect_indexed_slot: Option<u32> = None;
         let mut indirect_array_slot: Option<u32> = None;
         let cmd = if cmd.index_buffer.is_none()
@@ -1082,7 +1083,7 @@ impl super::data_stage::DataStage {
                 indirect_array_slot = Some(slot);
                 cmd
             } else {
-                let mut patched = cmd.clone();
+                let mut patched = Box::new(cmd.clone());
                 for parameter in [&mut patched.vertex_count, &mut patched.vertex_first] {
                     if viberden_gpu_core::maxwell::list_indirect::is_placeholder(*parameter) {
                         let mut words =
@@ -1103,8 +1104,8 @@ impl super::data_stage::DataStage {
                 self.list_slots
                     .readbacks_back
                     .fetch_add(1, Ordering::Relaxed);
-                concretized_cmd = patched;
-                &concretized_cmd
+                concretized_cmd = Some(patched);
+                concretized_cmd.as_deref().unwrap_or(cmd)
             }
         } else if let Some(ib) = cmd.index_buffer
             && let Some(slot) = self.list_slots.indexed_draw_slot(
@@ -1130,7 +1131,7 @@ impl super::data_stage::DataStage {
                 indirect_indexed_slot = Some(slot);
                 cmd
             } else {
-                let mut patched = cmd.clone();
+                let mut patched = Box::new(cmd.clone());
                 let mut words =
                     [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
                 let mut loaded_slot: Option<u32> = None;
@@ -1161,14 +1162,13 @@ impl super::data_stage::DataStage {
                 self.list_slots
                     .readbacks_back
                     .fetch_add(1, Ordering::Relaxed);
-                concretized_cmd = patched;
-                &concretized_cmd
+                concretized_cmd = Some(patched);
+                concretized_cmd.as_deref().unwrap_or(cmd)
             }
         } else {
             cmd
         };
-        let mesh_cmd;
-        let cmd = if cmd.mesh.is_some() {
+        if cmd.mesh.is_some() {
             if cmd.transform_feedback.is_some() {
                 return Err(GpuExecError::UnsupportedOp {
                     op: "maxwell3d_mesh_transform_feedback",
@@ -1179,19 +1179,68 @@ impl super::data_stage::DataStage {
                     op: "maxwell3d_mesh_with_tessellation_control",
                 });
             }
-            mesh_cmd = mesh_draw_command(cmd);
-            // `mesh_draw_command` zeroes `vertex_first`, so mesh draws don't match `draw_slot`
-            // on the rewritten `mesh_cmd`; keep `indirect_array_slot` only if the rewritten pair
-            // still matches (it uses `cmd.mesh` task/mesh path instead).
+            let mut mesh_box = match self.scratch_mesh_cmd.take() {
+                Some(mut existing) => {
+                    copy_mesh_draw_command_into(&mut existing, cmd);
+                    existing
+                }
+                None => {
+                    let mut fresh = Box::new(cmd.clone());
+                    copy_mesh_draw_command_into(&mut fresh, cmd);
+                    fresh
+                }
+            };
             if indirect_array_slot.is_some() {
                 indirect_array_slot = self
                     .list_slots
-                    .draw_slot(mesh_cmd.vertex_count, mesh_cmd.vertex_first);
+                    .draw_slot(mesh_box.vertex_count, mesh_box.vertex_first);
             }
-            &mesh_cmd
-        } else {
-            cmd
-        };
+            let res = self.prepare_draw_with_state_epoch_body(
+                &mesh_box,
+                state_epoch,
+                indirect_indexed_slot,
+                indirect_array_slot,
+                t_draw_entry,
+                env,
+                out_resident,
+                bus,
+            );
+            mesh_box.vertex_streams.clear();
+            mesh_box.vertex_attribs.clear();
+            self.scratch_mesh_cmd = Some(mesh_box);
+            return res;
+        }
+        self.prepare_draw_with_state_epoch_body(
+            cmd,
+            state_epoch,
+            indirect_indexed_slot,
+            indirect_array_slot,
+            t_draw_entry,
+            env,
+            out_resident,
+            bus,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inner body separated from boxed mesh/concretized wrappers to keep stack frame small"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "preamble fast path and full draw setup share scratch recycling"
+    )]
+    fn prepare_draw_with_state_epoch_body(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        state_epoch: u64,
+        indirect_indexed_slot: Option<u32>,
+        indirect_array_slot: Option<u32>,
+        t_draw_entry: Option<std::time::Instant>,
+        env: &mut DataDrawEnv<'_>,
+        out_resident: &mut PreparedResidentDraw,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<PreparedDrawOutcome, GpuExecError> {
         // Fast paths cover vertex+fragment and pure mesh+fragment draws (validating the 80-byte
         // mesh primitive header via `CbufReadCache`); optional stages (TCS/TES/GS/Task) take the
         // full path.
@@ -1569,6 +1618,7 @@ impl super::data_stage::DataStage {
                     {
                         try_take_precomputed_draw_cbufs_ahead(
                             &payload_arc.cbuf_plan,
+                            payload_arc.cbuf_plan_ahead_len,
                             &mut cached.matched_const_needs,
                             cmd,
                             (Some(cached.gmmu_gen), cached.host_epoch),
@@ -2354,7 +2404,8 @@ impl super::data_stage::DataStage {
                 let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
                     && let Some(p) = Arc::get_mut(&mut arc)
                 {
-                    build_precomputed_draw_cbuf_plan(&vs_tr, &fs_tr, &mut p.cbuf_plan);
+                    p.cbuf_plan_ahead_len =
+                        build_precomputed_draw_cbuf_plan(&vs_tr, &fs_tr, &mut p.cbuf_plan);
                     p.preamble_id = preamble_id;
                     p.vs_key = vs_key;
                     p.vs_tr = vs_tr;
@@ -2377,7 +2428,8 @@ impl super::data_stage::DataStage {
                     arc
                 } else {
                     let mut cbuf_plan = Vec::new();
-                    build_precomputed_draw_cbuf_plan(&vs_tr, &fs_tr, &mut cbuf_plan);
+                    let cbuf_plan_ahead_len =
+                        build_precomputed_draw_cbuf_plan(&vs_tr, &fs_tr, &mut cbuf_plan);
                     Arc::new(CachedDrawPreamblePayload {
                         preamble_id,
                         vs_key,
@@ -2397,6 +2449,7 @@ impl super::data_stage::DataStage {
                         has_writable_si,
                         blend_states,
                         cbuf_plan,
+                        cbuf_plan_ahead_len,
                     })
                 };
                 let payload_for_draw = Arc::clone(&payload);

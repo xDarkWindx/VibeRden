@@ -850,12 +850,15 @@ impl VkMaxwell3dLandHandle {
     /// For a guest access before its landing, which is still needed. The landing keeps commands from
     /// running, and would do so for the whole wait. Here nothing leaves the index, so commands may
     /// run meanwhile.
-    pub fn wait_for_dirty_ssbos(&self, phys_ranges: &[(u64, u64)]) {
+    pub fn wait_for_dirty_ssbos(&self, phys_ranges: &[(u64, u64)]) -> bool {
         let start = Instant::now();
         let there = self.dirty_ssbos.look_at_phys(phys_ranges);
         if there.records.is_empty() {
-            return;
+            return false;
         }
+        // Flush any queued async compute dispatches / ZPass reports before sending `LandSsbosEarly`
+        // so the synchronous wait cannot overtake the command that wrote `phys_ranges`.
+        let _ = self.pending_async.flush_with_shared_tx(&self.worker_tx);
         let worker = self
             .worker_tx
             .lock()
@@ -875,6 +878,7 @@ impl VkMaxwell3dLandHandle {
         }
         self.note_reads(&there.asked);
         self.count_buffer_landing("guest wait", phys_ranges, there.written(), start);
+        true
     }
 
     /// `readback_eager=history` copies these pieces back early from now on.

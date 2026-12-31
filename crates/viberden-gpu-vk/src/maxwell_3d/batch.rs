@@ -689,17 +689,34 @@ impl Maxwell3dVkSession {
     /// and either an eager SSBO readback is pending (after a short coalescing floor so micro-bubbles
     /// in the worker queue don't fracture batches) or enough non-render-pass ops accumulated.
     pub(crate) fn maybe_submit_idle_batch(&mut self) -> Res<()> {
-        const IDLE_EAGER_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(1000);
+        const IDLE_EAGER_MIN_INTERVAL_RP: std::time::Duration =
+            std::time::Duration::from_micros(1000);
+        const IDLE_EAGER_MIN_INTERVAL_NON_RP: std::time::Duration =
+            std::time::Duration::from_micros(350);
+        const IDLE_REPORT_MIN_INTERVAL: std::time::Duration =
+            std::time::Duration::from_micros(250);
         if self.pending_cb.is_none() {
             return Ok(());
         }
         if self.has_pending_eager_ssbo_readbacks() {
+            let min_interval = if self.active_render_pass.is_some() {
+                IDLE_EAGER_MIN_INTERVAL_RP
+            } else {
+                IDLE_EAGER_MIN_INTERVAL_NON_RP
+            };
             if self
                 .last_submit_at
-                .is_none_or(|t| t.elapsed() >= IDLE_EAGER_MIN_INTERVAL)
+                .is_none_or(|t| t.elapsed() >= min_interval)
             {
                 self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
             }
+        } else if self.active_render_pass.is_none()
+            && self.zpass.ledger.records_report_of(None)
+            && self
+                .last_submit_at
+                .is_none_or(|t| t.elapsed() >= IDLE_REPORT_MIN_INTERVAL)
+        {
+            self.submit_recorded_reports()?;
         } else if self.pending_ops >= 256 && self.active_render_pass.is_none() {
             self.submit_pending_batch_async_with_cause(SubmitCause::IdleOps)?;
         }

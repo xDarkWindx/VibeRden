@@ -252,13 +252,13 @@ impl Maxwell3dVkSession {
             for slice in req.slices.iter() {
                 if let Some(conv) = &slice.converted {
                     for &src_id in &conv.source_image_ids {
-                        if self
-                            .resident_surfaces
-                            .find_by_image_id(src_id)
-                            .is_some_and(|e| e.deferred_leftover)
-                        {
+                        if self.deferred_rests.contains_key(&src_id) {
                             self.materialize_deferred_leftover_by_id(src_id)?;
                         }
+                    }
+                } else if let Some(id) = slice.image_id {
+                    if self.deferred_rests.contains_key(&id) {
+                        self.materialize_deferred_leftover_by_id(id)?;
                     }
                 } else if let Some(id) = self
                     .resident_surfaces
@@ -329,7 +329,12 @@ impl Maxwell3dVkSession {
         // unchanged since its last draw (avoids 3x `mip_chain_cache` hash lookups per draw).
         if let Some(cached) = self.mip_chain_cache.use_of(&cache_key) {
             let written = self.resident_surfaces.written();
-            if req.guest_levels.is_empty() && cached.has_last_of(req.slices, written) {
+            if cached.has_last_of(req.slices, written)
+                && req
+                    .guest_levels
+                    .iter()
+                    .all(|l| cached.holds(l.layer, l.mip, &LevelContent::Guest(l.content_id)))
+            {
                 if let Some(last) = &mut cached.copied {
                     last.seen = written.now();
                 }

@@ -802,7 +802,12 @@ impl Maxwell3dVkSession {
                 self.pending_transient
                     .extra_desc_pools
                     .append(&mut transient.extra_desc_pools);
-                self.submit_pending_batch_async()?;
+                self.pending_ops = self.pending_ops.saturating_add(1);
+                if chunk_bytes >= 16 * 1024 * 1024
+                    || !self.can_defer_current_op(false, false, vk::DescriptorPool::null())
+                {
+                    self.submit_pending_batch_async()?;
+                }
             } else if !transient.retired_textures.is_empty() {
                 self.pending_transient
                     .retired_textures

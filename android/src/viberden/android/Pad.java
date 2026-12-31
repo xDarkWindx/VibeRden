@@ -91,12 +91,16 @@ final class Pad {
         return Math.abs(value) < DEAD_ZONE ? 0 : Math.round(value * STICK_MAX);
     }
 
+    /**
+     * By place and not by letter, as on the PC: Android calls the lower button A on every gamepad,
+     * also on one of Nintendo, where the letter on it is B.
+     */
     private static long button(int key) {
         return switch (key) {
-            case KeyEvent.KEYCODE_BUTTON_A -> A;
-            case KeyEvent.KEYCODE_BUTTON_B -> B;
-            case KeyEvent.KEYCODE_BUTTON_X -> X;
-            case KeyEvent.KEYCODE_BUTTON_Y -> Y;
+            case KeyEvent.KEYCODE_BUTTON_A -> B;
+            case KeyEvent.KEYCODE_BUTTON_B -> A;
+            case KeyEvent.KEYCODE_BUTTON_X -> Y;
+            case KeyEvent.KEYCODE_BUTTON_Y -> X;
             case KeyEvent.KEYCODE_BUTTON_L1 -> L;
             case KeyEvent.KEYCODE_BUTTON_R1 -> R;
             case KeyEvent.KEYCODE_BUTTON_L2 -> ZL;

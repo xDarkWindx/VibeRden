@@ -1677,24 +1677,51 @@ impl super::data_stage::DataStage {
                         self.keep_draw_preamble(cached);
                         return Err(e);
                     }
-                    let mut fetched_ssbos = match self.fetch_draw_ssbos_recorded(
-                        payload_arc.vs_tr.stage,
-                        &payload_arc.vs_tr.resources.ssbos,
-                        &payload_arc.fs_tr.resources.ssbos,
-                        None,
-                        &cbufs,
-                        cmd.native_root_tables.as_deref(),
-                        true,
-                        bus,
-                    ) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            self.scratch_cbufs = cbufs;
-                            if let Some(bo) = blend_override {
-                                self.scratch_blend_states = bo;
+                    let has_ro_plan = !payload_arc.ro_ssbo_plan.is_empty();
+                    let memo_hit = if has_ro_plan {
+                        self.try_fetch_draw_ro_ssbos_by_windows(
+                            &payload_arc.ro_ssbo_plan,
+                            &cbufs,
+                            cmd.native_root_tables.as_deref(),
+                            bus,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut fetched_ssbos = if let Some(hit) = memo_hit {
+                        self.perf.draw_ssbo_memo_hits.fetch_add(1, Ordering::Relaxed);
+                        hit
+                    } else {
+                        if has_ro_plan {
+                            self.perf
+                                .draw_ssbo_memo_misses
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        let res = self.fetch_draw_ssbos_recorded(
+                            payload_arc.vs_tr.stage,
+                            &payload_arc.vs_tr.resources.ssbos,
+                            &payload_arc.fs_tr.resources.ssbos,
+                            None,
+                            &cbufs,
+                            cmd.native_root_tables.as_deref(),
+                            true,
+                            bus,
+                        );
+                        match res {
+                            Ok(s) => {
+                                if has_ro_plan {
+                                    self.record_ro_ssbo_windows_from_fetched(&s);
+                                }
+                                s
                             }
-                            self.keep_draw_preamble(cached);
-                            return Err(e);
+                            Err(e) => {
+                                self.scratch_cbufs = cbufs;
+                                if let Some(bo) = blend_override {
+                                    self.scratch_blend_states = bo;
+                                }
+                                self.keep_draw_preamble(cached);
+                                return Err(e);
+                            }
                         }
                     };
                     record_ssbo_bind_range_cap_hit(
@@ -2406,6 +2433,12 @@ impl super::data_stage::DataStage {
                 {
                     p.cbuf_plan_ahead_len =
                         build_precomputed_draw_cbuf_plan(&vs_tr, &fs_tr, &mut p.cbuf_plan);
+                    super::worker::build_precomputed_ro_ssbo_plan(
+                        &vs_tr,
+                        &fs_tr,
+                        &p.cbuf_plan,
+                        &mut p.ro_ssbo_plan,
+                    );
                     p.preamble_id = preamble_id;
                     p.vs_key = vs_key;
                     p.vs_tr = vs_tr;
@@ -2430,6 +2463,13 @@ impl super::data_stage::DataStage {
                     let mut cbuf_plan = Vec::new();
                     let cbuf_plan_ahead_len =
                         build_precomputed_draw_cbuf_plan(&vs_tr, &fs_tr, &mut cbuf_plan);
+                    let mut ro_ssbo_plan = Vec::new();
+                    super::worker::build_precomputed_ro_ssbo_plan(
+                        &vs_tr,
+                        &fs_tr,
+                        &cbuf_plan,
+                        &mut ro_ssbo_plan,
+                    );
                     Arc::new(CachedDrawPreamblePayload {
                         preamble_id,
                         vs_key,
@@ -2450,6 +2490,7 @@ impl super::data_stage::DataStage {
                         blend_states,
                         cbuf_plan,
                         cbuf_plan_ahead_len,
+                        ro_ssbo_plan,
                     })
                 };
                 let payload_for_draw = Arc::clone(&payload);

@@ -377,6 +377,7 @@ type BytesAt = Vec<(usize, Vec<u8>)>;
 pub struct VkMaxwell3dLandHandle {
     pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     pub(super) pending_async: Arc<PendingAsyncMsgs>,
+    pub(super) urgent_early_land: Arc<super::worker::UrgentEarlyLandQueue>,
     pub(super) dirty_surfaces: Arc<DirtySurfaceIndex>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>>,
@@ -637,6 +638,13 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.mutation_gen_if_no_in_flight()
     }
 
+    /// Returns `Some(dirty_pages_gen)` when no SSBO landing is currently in flight (lock-free).
+    #[inline]
+    #[must_use]
+    pub fn dirty_ssbo_dirty_pages_gen_if_no_in_flight(&self) -> Option<u64> {
+        self.dirty_ssbos.dirty_pages_gen_if_no_in_flight()
+    }
+
     /// Times a thread waited for another thread to finish landing the bytes it needed.
     #[must_use]
     pub fn ssbo_land_waits(&self) -> u64 {
@@ -872,16 +880,87 @@ impl VkMaxwell3dLandHandle {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let parts = there.parts();
-        let (reply, done) = mpsc::sync_channel(1);
-        if let Some(worker) = worker
-            && worker
-                .send(WorkerMsg::LandSsbosEarly(Box::new(
-                    super::worker::LandSsbosEarlyMsg { parts, reply },
-                )))
-                .is_ok()
-        {
-            // Without a worker the landing fails, and says so.
-            let _ = done.recv();
+        let min_write_seq = there
+            .records
+            .iter()
+            .map(super::dirty_records::DirtySsboRecord::write_seq)
+            .max()
+            .unwrap_or(0);
+        let use_urgent =
+            self.has_early_ssbo_lander.load(Ordering::Acquire) && min_write_seq > 0;
+        if let Some(worker) = worker {
+            if use_urgent {
+                let mut cur_min_wseq = min_write_seq;
+                let mut settled = false;
+                for pass in 0..3_u8 {
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    let req_id = self.urgent_early_land.push(
+                        parts.clone(),
+                        cur_min_wseq,
+                        reply_tx,
+                    );
+                    if pass == 0 {
+                        if worker.send(WorkerMsg::WakeUrgentEarlyLand(req_id)).is_err() {
+                            settled = true;
+                            break;
+                        }
+                    } else if matches!(
+                        worker.try_send(WorkerMsg::WakeUrgentEarlyLand(req_id)),
+                        Err(mpsc::TrySendError::Disconnected(_))
+                    ) {
+                        settled = true;
+                        break;
+                    }
+                    match reply_rx.recv() {
+                        Ok(super::worker::UrgentLandReply::Done) | Err(_) => {
+                            settled = true;
+                            break;
+                        }
+                        Ok(super::worker::UrgentLandReply::WaitFence {
+                            dev,
+                            semaphore,
+                            fence,
+                        }) => {
+                            let alive = self
+                                .urgent_early_land
+                                .session_alive
+                                .read()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if *alive {
+                                let _ = crate::cmd_ops::wait_timeline_semaphore_raw(
+                                    &dev,
+                                    semaphore,
+                                    viberden_types::GpuFenceSeq::new(fence),
+                                );
+                            }
+                            drop(alive);
+                            cur_min_wseq = 0;
+                        }
+                    }
+                }
+                if !settled {
+                    let (reply, done) = mpsc::sync_channel(1);
+                    if worker
+                        .send(WorkerMsg::LandSsbosEarly(Box::new(
+                            super::worker::LandSsbosEarlyMsg { parts, reply },
+                        )))
+                        .is_ok()
+                    {
+                        let _ = done.recv();
+                    }
+                }
+            } else {
+                let (reply, done) = mpsc::sync_channel(1);
+                if worker
+                    .send(WorkerMsg::LandSsbosEarly(Box::new(
+                        super::worker::LandSsbosEarlyMsg { parts, reply },
+                    )))
+                    .is_ok()
+                {
+                    // Without a worker the landing fails, and says so.
+                    let _ = done.recv();
+                }
+            }
         }
         self.note_reads(&there.asked);
         self.count_buffer_landing("guest wait", phys_ranges, there.written(), start);
@@ -1267,22 +1346,23 @@ impl VkMaxwell3dLandHandle {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 if let Some(tx) = tx {
-                    let _ = self.pending_async.flush_with_tx(&tx);
                     let expected = forgotten.clone();
-                    if tx
-                        .send(WorkerMsg::ForgetLeftoversAsync(Box::new(
+                    let _ = self.pending_async.flush_and_send_with_hooks(
+                        &tx,
+                        || {},
+                        WorkerMsg::ForgetLeftoversAsync(Box::new(
                             super::worker::ForgetLeftoversAsyncMsg {
                                 forget_seq,
                                 target_ids,
                                 phys_ranges: phys_ranges.to_vec(),
                                 expected,
                             },
-                        )))
-                        .is_ok()
-                    {
-                        self.dirty_surfaces
-                            .publish_mirror_forget(forget_seq, forgotten.clone());
-                    }
+                        )),
+                        || {
+                            self.dirty_surfaces
+                                .publish_mirror_forget(forget_seq, forgotten.clone());
+                        },
+                    );
                 }
                 self.perf
                     .forgotten_leftovers
@@ -1290,7 +1370,6 @@ impl VkMaxwell3dLandHandle {
             }
             return Ok(forgotten);
         }
-        self.pending_async.flush_with_shared_tx(&self.worker_tx)?;
         let tx = self
             .worker_tx
             .lock()
@@ -1299,10 +1378,17 @@ impl VkMaxwell3dLandHandle {
         let (reply, forgotten) = mpsc::sync_channel(1);
         let phys_ranges = phys_ranges.to_vec();
         if tx.is_none_or(|tx| {
-            tx.send(WorkerMsg::ForgetLeftovers(Box::new(
-                super::worker::ForgetLeftoversMsg { phys_ranges, reply },
-            )))
-            .is_err()
+            self.pending_async
+                .flush_and_send_with_hooks(
+                    &tx,
+                    || {},
+                    WorkerMsg::ForgetLeftovers(Box::new(super::worker::ForgetLeftoversMsg {
+                        phys_ranges,
+                        reply,
+                    })),
+                    || {},
+                )
+                .is_err()
         }) {
             return Ok(crate::maxwell_3d::ForgottenLeftovers::default());
         }

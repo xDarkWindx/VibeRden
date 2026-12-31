@@ -102,6 +102,18 @@ impl ImageStage {
         let mut superseded_image_ids: Vec<u64> = Vec::new();
         let mut clean_now: Vec<usize> = Vec::new();
         for (tk_idx, next) in target_keys.iter().enumerate() {
+            if self.cached_mirror_epoch != 0
+                && self.dirty_surfaces.mirror_forget_seq() != self.applied_mirror_forget_seq
+            {
+                self.sync_mirror_forgets();
+                *snapshots = self.mirror.list();
+                cur_mirror_epoch = self.effective_mirror_epoch();
+                cache_base_valid = !is_verify
+                    && cur_mirror_epoch != 0
+                    && self.mirror.surfaces(snapshots).are_current()
+                    && self.listed.topology == self.last_pre_land_topology_epoch
+                    && self.listed.land == self.last_pre_land_land_epoch;
+            }
             let &NextSurface {
                 key,
                 full_overwrite,
@@ -392,17 +404,22 @@ impl ImageStage {
             .fetch_add(1, Ordering::Relaxed);
         // Ensure worker is alive before querying.
         let _ = self.sync_image_caps(target);
-        // Every `ForgetLeftoversAsync` whose seq <= `snap_forget_seq` was already pushed into the
-        // worker FIFO before this `QueryResidentSurfaces`, so its effect is included in the reply.
-        let snap_forget_seq = self.dirty_surfaces.mirror_forget_seq();
+        // Atomically flush pending async ops, snapshot `mirror_forget_seq`, and send
+        // `QueryResidentSurfaces` under `send_gate` so `ForgetLeftoversAsync +
+        // publish_mirror_forget` is strictly serialized with this query.
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self
-            .ensure_worker_flushed()?
-            .send(WorkerMsg::QueryResidentSurfaces { reply: reply_tx });
-        if send_res.is_err() {
-            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
-            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
-        }
+        let tx = self.ensure_worker()?.clone();
+        let snap_forget_seq = self
+            .pending_async
+            .flush_and_send_with_hooks(
+                &tx,
+                || self.dirty_surfaces.mirror_forget_seq(),
+                WorkerMsg::QueryResidentSurfaces { reply: reply_tx },
+                || {},
+            )
+            .inspect_err(|_| {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            })?;
         // Work that was on its way may have moved the counters since they were read above.
         let (surfaces, epochs) = self.finish_worker_reply(reply_rx.recv())?;
         self.listed = SurfaceEpochs {
@@ -868,6 +885,7 @@ impl DataStage {
             p.vertex_layout.attributes.clear();
             p.blend_states.clear();
             p.cbuf_plan.clear();
+            p.ro_ssbo_plan.clear();
             self.local_preamble_arc_pool.push(arc);
         }
         if self.recycled_preamble_boxes.len() < 16 {

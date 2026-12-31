@@ -90,6 +90,36 @@ static SSBO_HOT_SUB_NEW: AtomicU64 = AtomicU64::new(0);
 static SSBO_HOT_SUB_SAME: AtomicU64 = AtomicU64::new(0);
 static SSBO_HOT_SUB_UNCHK: AtomicU64 = AtomicU64::new(0);
 static SSBO_HOT_SAME_MAX_PAGES: AtomicU64 = AtomicU64::new(0);
+
+static DRAW_SSBO_MISS_NO_WIN: AtomicU64 = AtomicU64::new(0);
+static DRAW_SSBO_MISS_VAL: AtomicU64 = AtomicU64::new(0);
+static DRAW_SSBO_MISS_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static DRAW_SSBO_MISS_HOT: AtomicU64 = AtomicU64::new(0);
+static DRAW_SSBO_MISS_SRC: AtomicU64 = AtomicU64::new(0);
+static DRAW_SSBO_MISS_EP: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `[no_win, val, left_out, hot, src, ep]` for window-based RO draw SSBO misses.
+#[must_use]
+pub fn global_draw_ssbo_miss_diag() -> [u64; 6] {
+    [
+        DRAW_SSBO_MISS_NO_WIN.load(Ordering::Relaxed),
+        DRAW_SSBO_MISS_VAL.load(Ordering::Relaxed),
+        DRAW_SSBO_MISS_LEFT_OUT.load(Ordering::Relaxed),
+        DRAW_SSBO_MISS_HOT.load(Ordering::Relaxed),
+        DRAW_SSBO_MISS_SRC.load(Ordering::Relaxed),
+        DRAW_SSBO_MISS_EP.load(Ordering::Relaxed),
+    ]
+}
+
+#[inline]
+pub(super) fn bump_draw_ssbo_miss_src() {
+    DRAW_SSBO_MISS_SRC.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn bump_draw_ssbo_miss_ep() {
+    DRAW_SSBO_MISS_EP.fetch_add(1, Ordering::Relaxed);
+}
 static SSBO_NO_STAMPS_SAMPLES: std::sync::LazyLock<
     std::sync::Mutex<Vec<(u64, u64, u64, Option<u64>, bool, u8)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
@@ -267,11 +297,39 @@ const SSBO_LOOKUP_CACHE_MASK: usize = SSBO_LOOKUP_CACHE_SLOTS - 1;
 /// Covers no binding.
 const NO_WINDOW: (u64, u64, WindowEnd, usize) = (0, 0, WindowEnd::Unmapped, usize::MAX);
 
+/// Number of MRU cached RO SSBO windows tracked on `DataStage` for O(1) dynamic-offset draw binds.
+pub(super) const RO_SSBO_WINDOW_SLOTS: usize = 16;
+
+/// Cached descriptor of a live RO-armed [`SsboContentEntry`] window for fast per-draw offset
+/// resolution without walking `SsboEntryStore::by_base` or `fetch_stage_ssbos_with_epochs`.
+#[derive(Clone, Copy)]
+pub(super) struct RoSsboWindowHint {
+    pub(super) entry_base: u64,
+    pub(super) entry_len: u64,
+    pub(super) end: WindowEnd,
+    pub(super) slab_slot: usize,
+    pub(super) content_id: u64,
+}
+
+impl Default for RoSsboWindowHint {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            entry_base: 0,
+            entry_len: 0,
+            end: WindowEnd::Unmapped,
+            slab_slot: usize::MAX,
+            content_id: 0,
+        }
+    }
+}
+
 /// Slab-backed store of [`SsboContentEntry`] keyed by aligned VA base: keeps `BTreeMap` nodes
 /// compact (`(u64, usize)` = 16B per entry instead of ~750B inline) and lets L0/L1 lookup cache
 /// hits index the entry directly in O(1) without walking the BTree.
 pub(super) struct SsboEntryStore {
     by_base: BTreeMap<u64, usize>,
+    by_cid: crate::resident_surfaces::FxHashMap<u64, usize>,
     slab: Vec<Option<SsboContentEntry>>,
     free: Vec<usize>,
 }
@@ -280,6 +338,7 @@ impl SsboEntryStore {
     fn new() -> Self {
         Self {
             by_base: BTreeMap::new(),
+            by_cid: crate::resident_surfaces::FxHashMap::default(),
             slab: Vec::new(),
             free: Vec::new(),
         }
@@ -302,6 +361,11 @@ impl SsboEntryStore {
     }
 
     #[inline]
+    pub(super) fn slot_of_cid(&self, content_id: u64) -> Option<usize> {
+        self.by_cid.get(&content_id).copied()
+    }
+
+    #[inline]
     pub(super) fn get(&self, base: &u64) -> Option<&SsboContentEntry> {
         let slot = *self.by_base.get(base)?;
         self.slab.get(slot)?.as_ref()
@@ -314,6 +378,11 @@ impl SsboEntryStore {
     }
 
     #[inline]
+    pub(super) fn get_slot(&self, slot: usize) -> Option<&SsboContentEntry> {
+        self.slab.get(slot)?.as_ref()
+    }
+
+    #[inline]
     pub(super) fn get_slot_mut(&mut self, slot: usize) -> Option<&mut SsboContentEntry> {
         self.slab.get_mut(slot)?.as_mut()
     }
@@ -323,9 +392,15 @@ impl SsboEntryStore {
         base: u64,
         entry: SsboContentEntry,
     ) -> usize {
+        let new_cid = entry.content_id;
         if let Some(&slot) = self.by_base.get(&base) {
             if let Some(cell) = self.slab.get_mut(slot) {
-                *cell = Some(entry);
+                if let Some(old) = cell.replace(entry) {
+                    self.by_cid.remove(&old.content_id);
+                }
+            }
+            if new_cid != 0 {
+                self.by_cid.insert(new_cid, slot);
             }
             return slot;
         }
@@ -340,6 +415,9 @@ impl SsboEntryStore {
             slot
         };
         self.by_base.insert(base, slot);
+        if new_cid != 0 {
+            self.by_cid.insert(new_cid, slot);
+        }
         slot
     }
 
@@ -349,8 +427,16 @@ impl SsboEntryStore {
         base: u64,
         entry: SsboContentEntry,
     ) -> Option<SsboContentEntry> {
+        let new_cid = entry.content_id;
         if let Some(&slot) = self.by_base.get(&base) {
-            return self.slab.get_mut(slot).and_then(|cell| cell.replace(entry));
+            let prev = self.slab.get_mut(slot).and_then(|cell| cell.replace(entry));
+            if let Some(ref old) = prev {
+                self.by_cid.remove(&old.content_id);
+            }
+            if new_cid != 0 {
+                self.by_cid.insert(new_cid, slot);
+            }
+            return prev;
         }
         let _ = self.insert_returning_slot(base, entry);
         None
@@ -359,6 +445,9 @@ impl SsboEntryStore {
     pub(super) fn remove(&mut self, base: &u64) -> Option<SsboContentEntry> {
         let slot = self.by_base.remove(base)?;
         let prev = self.slab.get_mut(slot)?.take();
+        if let Some(ref old) = prev {
+            self.by_cid.remove(&old.content_id);
+        }
         self.free.push(slot);
         prev
     }
@@ -933,9 +1022,58 @@ pub(crate) struct SsboContentCache {
     pub(super) unmapped_va_cache: Box<[(u64, u64, Option<u64>); 64]>,
     /// 4-slot L0 memo caching verified `sole_overlapping_record` results for unbounded dirty-SSBO
     /// index/vertex buffers (`(entry_base, entry_len, content_id, dirty_pages_gen,
-    /// sole_ok_from_off, fully_covered_from_off)`), avoiding repeated mutex locks & page walks.
-    pub(super) dirty_vb_unbounded_memo: [(u64, u64, u64, u64, u64, u64); 4],
+    /// sole_ok_from_off, fully_covered_from_off, slab_slot)`), avoiding repeated mutex locks & page walks.
+    pub(super) dirty_vb_unbounded_memo: [(u64, u64, u64, u64, u64, u64, usize); 4],
     pub(super) dirty_vb_unbounded_next: usize,
+    /// 8-slot L0 memo caching verified `sole_overlapping_record` results for bounded dirty-SSBO
+    /// index/vertex buffers (`(entry_base, entry_len, content_id, dirty_pages_gen, slab_slot,
+    /// covered_start, covered_end, fully_covered)`), bypassing `overlaps_va` & `sole_overlapping_record`.
+    pub(super) dirty_vb_bounded_memo: [(u64, u64, u64, u64, usize, u64, u64, bool); 8],
+    pub(super) dirty_vb_bounded_next: usize,
+    /// 8-slot whole-entry lock-free memo covering ALL disjoint VB offsets inside a sole dirty SSBO
+    /// record (`entry_base..entry_base+span_end`) when it has `<= 4` dirty & exact spans.
+    pub(super) dirty_vb_entry_memo: [DirtyVbEntryMemo; 8],
+    pub(super) dirty_vb_entry_next: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DirtyVbEntryMemo {
+    pub(super) entry_base: u64,
+    pub(super) entry_len: u64,
+    pub(super) span_end: u64,
+    pub(super) content_id: u64,
+    pub(super) dirty_pages_gen: u64,
+    pub(super) slab_slot: usize,
+    pub(super) dirty_spans: [(u64, u64); 4],
+    pub(super) exact_spans: [(u64, u64); 4],
+    pub(super) dirty_len: u8,
+    pub(super) exact_len: u8,
+}
+
+impl DirtyVbEntryMemo {
+    pub(super) const EMPTY: Self = Self {
+        entry_base: 0,
+        entry_len: 0,
+        span_end: 0,
+        content_id: 0,
+        dirty_pages_gen: 0,
+        slab_slot: usize::MAX,
+        dirty_spans: [(0, 0); 4],
+        exact_spans: [(0, 0); 4],
+        dirty_len: 0,
+        exact_len: 0,
+    };
+}
+
+/// Draw-level epoch snapshot forwarded from `GeomEpochSnapshot` so dirty-SSBO VB/IB bindings avoid
+/// redundant per-stream `bus_epoch_snapshot` / `global_write_epoch` / `non_inline_write_epoch` calls.
+#[derive(Clone, Copy)]
+pub(crate) struct VbEpochHints {
+    pub(crate) gmmu_raw: Option<u64>,
+    pub(crate) host_raw: Option<u64>,
+    pub(crate) armed: Option<u64>,
+    pub(crate) global: Option<u64>,
+    pub(crate) non_inline: Option<u64>,
 }
 
 /// Window that replaces every cached window it overlaps.
@@ -1720,8 +1858,12 @@ impl Default for SsboContentCache {
             refresh_gen: 1,
             inval_sig_cache: Box::new([(0, 0); 64]),
             unmapped_va_cache: Box::new([(u64::MAX, 0, None); 64]),
-            dirty_vb_unbounded_memo: [(0, 0, 0, 0, u64::MAX, u64::MAX); 4],
+            dirty_vb_unbounded_memo: [(0, 0, 0, 0, u64::MAX, u64::MAX, usize::MAX); 4],
             dirty_vb_unbounded_next: 0,
+            dirty_vb_bounded_memo: [(0, 0, 0, 0, usize::MAX, 0, 0, false); 8],
+            dirty_vb_bounded_next: 0,
+            dirty_vb_entry_memo: [DirtyVbEntryMemo::EMPTY; 8],
+            dirty_vb_entry_next: 0,
         }
     }
 }
@@ -2137,6 +2279,9 @@ impl SsboContentCache {
         }
         dirty_hits.clear();
         self.inval_dirty_hits_scratch = dirty_hits;
+        if touched {
+            self.bump_refresh_gen();
+        }
         touched
     }
 
@@ -3747,8 +3892,299 @@ impl SsboContentCache {
     /// The card has bytes of the window that memory lacks. They are registered by now: only their
     /// landing takes this back.
     pub(crate) fn mark_entry_gpu_dirty(&mut self, entry_base: u64, content_id: u64) {
-        if let Some(entry) = self.window_of(entry_base, content_id) {
+        let became_dirty = if let Some(entry) = self.window_of(entry_base, content_id) {
+            let was = entry.gpu_dirty;
             entry.gpu_dirty = true;
+            !was
+        } else {
+            false
+        };
+        if became_dirty {
+            self.bump_refresh_gen();
+        }
+    }
+
+    /// Resolves a window hint for `content_id` at `entry_base` so `DataStage::ro_ssbo_windows` can
+    /// validate dynamic per-draw offsets inside the same cached RO window in O(1).
+    pub(super) fn ro_window_hint_for_cid(
+        &self,
+        entry_base: u64,
+        content_id: u64,
+    ) -> Option<RoSsboWindowHint> {
+        if content_id == 0 {
+            return None;
+        }
+        let slot = self.entries.slot_of_cid(content_id)?;
+        let entry = self.entries.get_slot(slot)?;
+        if entry.content_id != content_id
+            || entry.page_stamps.is_empty()
+            || entry.end.is_sparse()
+        {
+            return None;
+        }
+        // Confirm `entry_base` matches the BTreeMap key for `slot`.
+        if self.entries.by_base.get(&entry_base).copied() != Some(slot) {
+            return None;
+        }
+        let entry_len = u64::try_from(entry.byte_len).ok()?;
+        Some(RoSsboWindowHint {
+            entry_base,
+            entry_len,
+            end: entry.end,
+            slab_slot: slot,
+            content_id,
+        })
+    }
+
+    /// Resolves a single read-only draw SSBO binding against the small MRU `windows` array,
+    /// validating each unique `slab_slot` at most once per draw via `validated_mask`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path per-binding resolver sharing draw-wide epoch snapshots"
+    )]
+    pub(super) fn resolve_ro_window_binding(
+        &mut self,
+        windows: &mut [RoSsboWindowHint; RO_SSBO_WINDOW_SLOTS],
+        windows_len: &mut usize,
+        validated_mask: &mut u16,
+        aligned_base: u64,
+        min_aligned: u64,
+        reach: BindingReach,
+        align: u64,
+        gmmu_raw: u64,
+        host_raw: Option<u64>,
+        armed: u64,
+        cur_global: Option<u64>,
+        cur_non_inline: Option<u64>,
+        has_pending_syncs: bool,
+        maybe_overlays: bool,
+        cur_dirty_ssbo_land_gen: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        eff_epochs: &mut Option<(Option<u64>, Option<u64>)>,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<(SsboBytes, bool)> {
+        let wanted = reach.wanted();
+        let mut match_idx = None;
+        for (i, w) in windows.iter().take(*windows_len).enumerate() {
+            if covering_entry_matches(
+                (w.entry_base, w.entry_len, w.end),
+                aligned_base,
+                min_aligned,
+                wanted,
+                align,
+                false,
+            ) {
+                match_idx = Some(i);
+                break;
+            }
+        }
+        // On miss of the 16-slot MRU, probe `SsboContentCache`'s O(1) `last_entry` and 256-slot
+        // `lookup_cache` so scenes with >16 active RO SSBO windows never fall back to full probing.
+        if match_idx.is_none() {
+            let mut found_cand: Option<(u64, u64, WindowEnd, usize)> = None;
+            let (lb, ll, lend, lslot) = self.last_entry;
+            if !lend.is_sparse()
+                && covering_entry_matches((lb, ll, lend), aligned_base, min_aligned, wanted, align, false)
+            {
+                found_cand = Some((lb, ll, lend, lslot));
+            } else {
+                let lidx = lookup_cache_idx(aligned_base);
+                if let Some(&(cb, cl, cend, cslot, cgen)) = self.lookup_cache.get(lidx)
+                    && cgen == self.lookup_clear_gen
+                    && !cend.is_sparse()
+                    && covering_entry_matches((cb, cl, cend), aligned_base, min_aligned, wanted, align, false)
+                {
+                    self.last_entry = (cb, cl, cend, cslot);
+                    found_cand = Some((cb, cl, cend, cslot));
+                }
+            }
+            if let Some((cb, cl, cend, cslot)) = found_cand
+                && let Some(e) = self.entries.get_slot(cslot)
+                && !e.page_stamps.is_empty()
+                && e.content_id != 0
+            {
+                let hint = RoSsboWindowHint {
+                    entry_base: cb,
+                    entry_len: cl,
+                    end: cend,
+                    slab_slot: cslot,
+                    content_id: e.content_id,
+                };
+                if let Some(pos) = windows[..*windows_len]
+                    .iter()
+                    .position(|w| w.content_id == hint.content_id || w.entry_base == cb)
+                {
+                    windows[pos] = hint;
+                    *validated_mask &= !(1_u16 << pos);
+                    match_idx = Some(pos);
+                } else {
+                    let pos = if *windows_len < RO_SSBO_WINDOW_SLOTS {
+                        let p = *windows_len;
+                        *windows_len += 1;
+                        p
+                    } else {
+                        // Evict the tail slot that isn't already validated in this draw.
+                        let mut victim = RO_SSBO_WINDOW_SLOTS - 1;
+                        while victim > 0 && (*validated_mask & (1_u16 << victim)) != 0 {
+                            victim -= 1;
+                        }
+                        *validated_mask &= !(1_u16 << victim);
+                        victim
+                    };
+                    windows[pos] = hint;
+                    match_idx = Some(pos);
+                }
+            }
+        }
+        let Some(idx) = match_idx else {
+            DRAW_SSBO_MISS_NO_WIN.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let w = windows[idx];
+        let Some(entry) = self.entries.get_slot_mut(w.slab_slot) else {
+            DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if entry.content_id != w.content_id {
+            DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let bit = 1_u16 << idx;
+        if (*validated_mask & bit) == 0 {
+            if entry.page_stamps.is_empty()
+                || (entry.gpu_dirty && has_pending_syncs)
+                || (maybe_overlays && self.dirty_ssbos.has_pending_overlays_for(w.content_id))
+            {
+                DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let (cur_gmmu, cur_host) = if entry.end.is_cap() {
+                let (eg, eh) = *eff_epochs.get_or_insert_with(|| effective_mapping_epochs(bus));
+                let Some(g) = eg else {
+                    DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                };
+                (g, eh)
+            } else {
+                (gmmu_raw, host_raw)
+            };
+            if entry.gmmu_mapping_gen != cur_gmmu || entry.host_mapping_epoch != cur_host {
+                DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if entry.armed_invalidation_epoch != Some(armed) {
+                if entry.region_epochs.is_empty() || !entry.region_epochs.is_valid_or_settle(bus) {
+                    DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                entry.armed_invalidation_epoch = Some(armed);
+            }
+            *validated_mask |= bit;
+        }
+        let rel_off = usize::try_from(aligned_base.saturating_sub(w.entry_base)).ok()?;
+        let avail_len = entry.byte_len.checked_sub(rel_off)?;
+        let asked = reach.within(rel_off, rel_off.saturating_add(avail_len));
+        if entry.left_out.overlaps(&asked) {
+            DRAW_SSBO_MISS_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if !entry.hot_pages.is_empty() && entry.hot_overlaps(&asked) {
+            if entry
+                .hot_written_covered_land_gen
+                .is_some_and(|g| g != cur_dirty_ssbo_land_gen)
+            {
+                DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let surf_ok = dirty_surfaces.is_none_or(|s| {
+                let g = s.generation();
+                g == entry.hot_surfaces_checked_gen
+                    || (!s.may_overlap_pa_bounds(entry.hot_phys_min, entry.hot_phys_max) && {
+                        entry.hot_surfaces_checked_gen = g;
+                        true
+                    })
+            });
+            let asked_hot_checked = entry.hot_checked_submit_seq == self.submit_seq
+                || (entry.hot_regions_submit_seq == self.submit_seq
+                    && entry.asked_hot_all_checked(&asked, self.submit_seq));
+            if !surf_ok || !asked_hot_checked {
+                DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let inl = entry.hot_inline_hit_gen == self.hot_inline_hit_gen;
+            let hot_clean = if inl {
+                let ni_global_ok = cur_non_inline.map_or(
+                    Some(entry.hot_global_write_epoch) == cur_global,
+                    |ni| entry.hot_non_inline_write_epoch == ni,
+                );
+                if ni_global_ok {
+                    true
+                } else if !entry.hot_non_inline_region_epochs.is_empty() {
+                    entry.hot_non_inline_region_epochs.iter().all(|&(r, ep)| {
+                        bus.physical_region_non_inline_write_epoch(r) == Some(ep)
+                    })
+                } else {
+                    !entry.hot_region_epochs.is_empty()
+                        && entry
+                            .hot_region_epochs
+                            .iter()
+                            .all(|&(r, ep)| bus.physical_region_write_epoch(r) == Some(ep))
+                }
+            } else {
+                !entry.hot_region_epochs.is_empty()
+                    && entry
+                        .hot_region_epochs
+                        .iter()
+                        .all(|&(r, ep)| bus.physical_region_write_epoch(r) == Some(ep))
+            };
+            if !hot_clean {
+                DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            entry.hot_inline_hit_gen = self.hot_inline_hit_gen;
+            if let Some(ni) = cur_non_inline {
+                entry.hot_non_inline_write_epoch = ni;
+            }
+            if let Some(g) = cur_global {
+                entry.hot_global_write_epoch = g;
+            }
+        }
+        let mut bytes = entry.to_ssbo_bytes(rel_off, avail_len);
+        let max = usize::try_from(MAX_SSBO_BIND_RANGE).unwrap_or(usize::MAX);
+        let cut_short = bytes.len() > max;
+        bytes.truncate(max);
+        let cap_hit = entry.end.is_cap() || cut_short;
+        Some((bytes, cap_hit))
+    }
+
+    /// Marks `validated_mask` windows as recently used and updates hit counters after a full
+    /// window-based RO draw fetch succeeds.
+    #[inline]
+    pub(super) fn note_ro_window_draw_hit(
+        &mut self,
+        windows: &[RoSsboWindowHint; RO_SSBO_WINDOW_SLOTS],
+        validated_mask: u16,
+        hit_count: u64,
+        perf: Option<&Vk3dPerfAtomics>,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let mut m = validated_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m.wrapping_sub(1);
+            if let Some(w) = windows.get(idx)
+                && let Some(entry) = self.entries.get_slot_mut(w.slab_slot)
+            {
+                entry.last_used = seq;
+            }
+        }
+        self.hits = self.hits.saturating_add(hit_count);
+        for _ in 0..hit_count {
+            self.local_fast_ro_hits.bump();
+            if let Some(p) = perf {
+                bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
+            }
         }
     }
 
@@ -4671,27 +5107,214 @@ impl SsboContentCache {
     /// (avoiding a synchronous `vkWaitSemaphores` readback to CPU RAM and re-upload) whenever the
     /// resident SSBO buffer covers `[gpu_va .. gpu_va + len)` and any non-dirty portion is clean
     /// or incrementally patchable.
-    pub(crate) fn try_bind_dirty_ssbo_as_vb(
+    /// Lock-free memo-only lookup for [`Self::try_bind_dirty_ssbo_as_vb`]: checks whole-entry
+    /// `dirty_vb_entry_memo`, `dirty_vb_bounded_memo`, and `dirty_vb_unbounded_memo` without
+    /// acquiring `DirtySsboIndex::records` (`overlaps_va` or `sole_overlapping_record`).
+    pub(crate) fn try_bind_dirty_ssbo_as_vb_fast_memo(
         &mut self,
         gpu_va: u64,
         len: u64,
+        epoch_hints: Option<VbEpochHints>,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<(u64, u64)> {
         if gpu_va == 0 || len == 0 {
             return None;
         }
-        let (entry_base, content_id, fully_covered_by_dirty) =
-            self.dirty_ssbos.sole_overlapping_record(gpu_va, len)?;
-        self.try_bind_dirty_ssbo_as_vb_resolved(
+        let cur_dirty_gen = self.dirty_ssbos.dirty_pages_gen.load(Ordering::Acquire);
+        for i in 0..self.dirty_vb_entry_memo.len() {
+            let m = self.dirty_vb_entry_memo[i];
+            if m.content_id != 0
+                && m.dirty_pages_gen == cur_dirty_gen
+                && let Some(rel_off) = gpu_va.checked_sub(m.entry_base)
+                && let Some(rel_end) = rel_off.checked_add(len)
+                && rel_end <= m.span_end
+                && rel_end <= m.entry_len
+                && m.dirty_spans[..usize::from(m.dirty_len)]
+                    .iter()
+                    .any(|&(ds, de)| rel_off < de && ds < rel_end)
+            {
+                let fully_covered = m.exact_spans[..usize::from(m.exact_len)]
+                    .iter()
+                    .any(|&(es, ee)| es <= rel_off && rel_end <= ee);
+                if let Some(res) = self.try_bind_dirty_ssbo_as_vb_resolved(
+                    gpu_va,
+                    len,
+                    m.entry_base,
+                    m.content_id,
+                    Some(m.slab_slot),
+                    fully_covered,
+                    epoch_hints,
+                    dirty_surfaces,
+                    bus,
+                ) {
+                    return Some(res);
+                }
+            }
+        }
+        for i in 0..self.dirty_vb_bounded_memo.len() {
+            let (m_base, m_len, m_cid, m_gen, m_slot, m_start, m_end, m_full) =
+                self.dirty_vb_bounded_memo[i];
+            if m_cid != 0
+                && m_gen == cur_dirty_gen
+                && let Some(rel_off) = gpu_va.checked_sub(m_base)
+                && rel_off >= m_start
+                && let Some(rel_end) = rel_off.checked_add(len)
+                && rel_end <= m_end
+                && rel_end <= m_len
+                && let Some(res) = self.try_bind_dirty_ssbo_as_vb_resolved(
+                    gpu_va,
+                    len,
+                    m_base,
+                    m_cid,
+                    Some(m_slot),
+                    m_full,
+                    epoch_hints,
+                    dirty_surfaces,
+                    bus,
+                )
+            {
+                return Some(res);
+            }
+        }
+        for i in 0..self.dirty_vb_unbounded_memo.len() {
+            let (m_base, m_len, m_cid, m_gen, m_sole_from, m_full_from, m_slot) =
+                self.dirty_vb_unbounded_memo[i];
+            if m_cid != 0
+                && m_gen == cur_dirty_gen
+                && let Some(rel_off) = gpu_va.checked_sub(m_base)
+                && rel_off >= m_sole_from
+                && let Some(rel_end) = rel_off.checked_add(len)
+                && rel_end <= m_len
+            {
+                let fully_covered = rel_off >= m_full_from;
+                if let Some(res) = self.try_bind_dirty_ssbo_as_vb_resolved(
+                    gpu_va,
+                    len,
+                    m_base,
+                    m_cid,
+                    Some(m_slot),
+                    fully_covered,
+                    epoch_hints,
+                    dirty_surfaces,
+                    bus,
+                ) {
+                    return Some(res);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn try_bind_dirty_ssbo_as_vb(
+        &mut self,
+        gpu_va: u64,
+        len: u64,
+        epoch_hints: Option<VbEpochHints>,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<(u64, u64)> {
+        if let Some(hit) = self.try_bind_dirty_ssbo_as_vb_fast_memo(
+            gpu_va,
+            len,
+            epoch_hints,
+            dirty_surfaces,
+            bus,
+        ) {
+            return Some(hit);
+        }
+        self.try_bind_dirty_ssbo_as_vb_uncached(gpu_va, len, epoch_hints, dirty_surfaces, bus)
+    }
+
+    pub(crate) fn try_bind_dirty_ssbo_as_vb_uncached(
+        &mut self,
+        gpu_va: u64,
+        len: u64,
+        epoch_hints: Option<VbEpochHints>,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<(u64, u64)> {
+        if gpu_va == 0 || len == 0 {
+            return None;
+        }
+        let cur_dirty_gen = self.dirty_ssbos.dirty_pages_gen.load(Ordering::Acquire);
+        let (entry_base, content_id, fully_covered_by_dirty, entry_spans_opt) = self
+            .dirty_ssbos
+            .sole_overlapping_record_with_entry_spans(gpu_va, len)?;
+        let slot_opt = self.entries.slot_of(&entry_base);
+        let res = self.try_bind_dirty_ssbo_as_vb_resolved(
             gpu_va,
             len,
             entry_base,
             content_id,
+            slot_opt,
             fully_covered_by_dirty,
+            epoch_hints,
             dirty_surfaces,
             bus,
-        )
+        )?;
+        if let Some(slot) = slot_opt
+            && let Some(entry) = self.entries.get_slot(slot)
+            && entry.content_id == content_id
+            && entry.sparse_parts.is_empty()
+            && self.dirty_ssbos.dirty_pages_gen.load(Ordering::Acquire) == cur_dirty_gen
+            && let Some(rel_off) = gpu_va.checked_sub(entry_base)
+            && let Some(rel_end) = rel_off.checked_add(len)
+        {
+            let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
+            if let Some((span_end, dirty_spans, dirty_len, exact_spans, exact_len)) =
+                entry_spans_opt
+            {
+                let memo = DirtyVbEntryMemo {
+                    entry_base,
+                    entry_len,
+                    span_end,
+                    content_id,
+                    dirty_pages_gen: cur_dirty_gen,
+                    slab_slot: slot,
+                    dirty_spans,
+                    exact_spans,
+                    dirty_len,
+                    exact_len,
+                };
+                if let Some(existing) = self
+                    .dirty_vb_entry_memo
+                    .iter_mut()
+                    .find(|m| m.content_id == content_id && m.entry_base == entry_base)
+                {
+                    *existing = memo;
+                } else {
+                    let idx = self.dirty_vb_entry_next & 7;
+                    self.dirty_vb_entry_next = self.dirty_vb_entry_next.wrapping_add(1);
+                    self.dirty_vb_entry_memo[idx] = memo;
+                }
+            } else if let Some(m) = self.dirty_vb_bounded_memo.iter_mut().find(|m| {
+                m.0 == entry_base
+                    && m.1 == entry_len
+                    && m.2 == content_id
+                    && m.3 == cur_dirty_gen
+                    && m.7 == fully_covered_by_dirty
+                    && rel_off <= m.6
+                    && m.5 <= rel_end
+            }) {
+                m.5 = m.5.min(rel_off);
+                m.6 = m.6.max(rel_end);
+            } else {
+                let idx = self.dirty_vb_bounded_next & 7;
+                self.dirty_vb_bounded_next = self.dirty_vb_bounded_next.wrapping_add(1);
+                self.dirty_vb_bounded_memo[idx] = (
+                    entry_base,
+                    entry_len,
+                    content_id,
+                    cur_dirty_gen,
+                    slot,
+                    rel_off,
+                    rel_end,
+                    fully_covered_by_dirty,
+                );
+            }
+        }
+        Some(res)
     }
 
     #[expect(
@@ -4704,7 +5327,9 @@ impl SsboContentCache {
         len: u64,
         entry_base: u64,
         content_id: u64,
+        slab_slot: Option<usize>,
         fully_covered_by_dirty: bool,
+        epoch_hints: Option<VbEpochHints>,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<(u64, u64)> {
@@ -4713,8 +5338,15 @@ impl SsboContentCache {
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         let asked = usize::try_from(rel_off).ok()?..usize::try_from(rel_end).ok()?;
+        let maybe_overlays = self
+            .dirty_ssbos
+            .has_pending_overlays
+            .load(Ordering::Acquire);
         {
-            let entry = self.entries.get_mut(&entry_base)?;
+            let entry = match slab_slot {
+                Some(slot) => self.entries.get_slot_mut(slot)?,
+                None => self.entries.get_mut(&entry_base)?,
+            };
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
             if entry.content_id != content_id
                 || rel_end > entry_len_u64
@@ -4725,10 +5357,23 @@ impl SsboContentCache {
             {
                 return None;
             }
+            let (ep_gmmu_raw, ep_host_raw, ep_armed, ep_global, ep_non_inline) =
+                if let Some(h) = epoch_hints {
+                    (h.gmmu_raw, h.host_raw, h.armed, h.global, h.non_inline)
+                } else {
+                    let ep = bus.bus_epoch_snapshot(false);
+                    (ep.gmmu_raw, ep.host_raw, ep.armed, ep.global, ep.non_inline)
+                };
             let (cur_gmmu_opt, cur_host) = if entry.end.is_cap() {
-                effective_mapping_epochs(bus)
+                if ep_gmmu_raw == Some(entry.gmmu_mapping_gen)
+                    && ep_host_raw == entry.host_mapping_epoch
+                {
+                    (ep_gmmu_raw, ep_host_raw)
+                } else {
+                    effective_mapping_epochs(bus)
+                }
             } else {
-                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+                (ep_gmmu_raw, ep_host_raw)
             };
             let cur_gmmu = cur_gmmu_opt?;
             if entry.gmmu_mapping_gen != cur_gmmu || entry.host_mapping_epoch != cur_host {
@@ -4751,11 +5396,13 @@ impl SsboContentCache {
                 }
                 entry.last_used = seq;
                 let cid = entry.content_id;
-                self.flush_pending_cpu_overlays_for(entry_base, cid);
+                if maybe_overlays && self.dirty_ssbos.has_pending_overlays_for(cid) {
+                    self.flush_pending_cpu_overlays_for(entry_base, cid);
+                }
                 return Some((cid, rel_off));
             }
             let has_all = !entry.left_out.overlaps(&asked);
-            let cur_armed = bus.armed_invalidation_epoch();
+            let cur_armed = ep_armed;
             let armed_clean = entry.armed_invalidation_epoch.is_some()
                 && cur_armed == entry.armed_invalidation_epoch;
             let clean_ok = has_all
@@ -4775,8 +5422,8 @@ impl SsboContentCache {
                     && entry.hot_pages_are_as_checked(
                         &asked,
                         self.submit_seq,
-                        bus.global_write_epoch(),
-                        bus.non_inline_write_epoch(),
+                        ep_global.or_else(|| bus.global_write_epoch()),
+                        ep_non_inline.or_else(|| bus.non_inline_write_epoch()),
                         self.hot_inline_hit_gen,
                         bus,
                     )
@@ -4787,7 +5434,7 @@ impl SsboContentCache {
                 }
                 entry.last_used = seq;
                 let cid = entry.content_id;
-                if self.dirty_ssbos.has_pending_overlays_for(cid) {
+                if maybe_overlays && self.dirty_ssbos.has_pending_overlays_for(cid) {
                     self.flush_pending_cpu_overlays_for(entry_base, cid);
                 }
                 return Some((cid, rel_off));
@@ -4797,11 +5444,16 @@ impl SsboContentCache {
             return None;
         }
         let cid = {
-            let entry = self.entries.get_mut(&entry_base)?;
+            let entry = match slab_slot {
+                Some(slot) => self.entries.get_slot_mut(slot)?,
+                None => self.entries.get_mut(&entry_base)?,
+            };
             entry.last_used = seq;
             entry.content_id
         };
-        self.flush_pending_cpu_overlays_for(entry_base, cid);
+        if maybe_overlays && self.dirty_ssbos.has_pending_overlays_for(cid) {
+            self.flush_pending_cpu_overlays_for(entry_base, cid);
+        }
         Some((cid, rel_off))
     }
 
@@ -4812,6 +5464,7 @@ impl SsboContentCache {
         &mut self,
         gpu_va: u64,
         min_len: u64,
+        epoch_hints: Option<VbEpochHints>,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<(u64, u64, u64)> {
@@ -4820,7 +5473,7 @@ impl SsboContentCache {
         }
         let cur_dirty_gen = self.dirty_ssbos.dirty_pages_gen.load(Ordering::Acquire);
         for i in 0..self.dirty_vb_unbounded_memo.len() {
-            let (m_base, m_len, m_cid, m_gen, m_sole_from, m_full_from) =
+            let (m_base, m_len, m_cid, m_gen, m_sole_from, m_full_from, m_slot) =
                 self.dirty_vb_unbounded_memo[i];
             if m_cid != 0
                 && m_gen == cur_dirty_gen
@@ -4828,7 +5481,7 @@ impl SsboContentCache {
                 && rel_off >= m_sole_from
                 && let Some(avail) = m_len.checked_sub(rel_off)
                 && avail >= min_len
-                && self.entries.get(&m_base).is_some_and(|e| {
+                && self.entries.get_slot(m_slot).is_some_and(|e| {
                     e.content_id == m_cid
                         && e.byte_len as u64 == m_len
                         && e.sparse_parts.is_empty()
@@ -4840,7 +5493,9 @@ impl SsboContentCache {
                     avail,
                     m_base,
                     m_cid,
+                    Some(m_slot),
                     fully_covered,
+                    epoch_hints,
                     dirty_surfaces,
                     bus,
                 ) {
@@ -4852,8 +5507,9 @@ impl SsboContentCache {
             .dirty_ssbos
             .sole_overlapping_record(gpu_va, min_len)?;
         let rel_off = gpu_va.checked_sub(entry_base)?;
+        let slot = self.entries.slot_of(&entry_base)?;
         let (avail, entry_len, is_dense) = {
-            let entry = self.entries.get(&entry_base)?;
+            let entry = self.entries.get_slot(slot)?;
             if entry.content_id != content_id {
                 return None;
             }
@@ -4876,22 +5532,29 @@ impl SsboContentCache {
         } else {
             self.dirty_ssbos.sole_overlapping_record(gpu_va, avail)?
         };
+        let slot_resolved = self.entries.slot_of(&entry_base);
         let (cid, off) = self.try_bind_dirty_ssbo_as_vb_resolved(
             gpu_va,
             avail,
             entry_base,
             content_id,
+            slot_resolved,
             fully_covered,
+            epoch_hints,
             dirty_surfaces,
             bus,
         )?;
-        if is_dense && self.dirty_ssbos.dirty_pages_gen.load(Ordering::Acquire) == cur_dirty_gen {
+        if is_dense
+            && let Some(slot_ok) = slot_resolved
+            && self.dirty_ssbos.dirty_pages_gen.load(Ordering::Acquire) == cur_dirty_gen
+        {
             let full_from = if fully_covered { rel_off } else { u64::MAX };
-            if let Some(slot) = self.dirty_vb_unbounded_memo.iter_mut().find(|m| {
+            if let Some(m) = self.dirty_vb_unbounded_memo.iter_mut().find(|m| {
                 m.0 == entry_base && m.1 == entry_len && m.2 == content_id && m.3 == cur_dirty_gen
             }) {
-                slot.4 = slot.4.min(rel_off);
-                slot.5 = slot.5.min(full_from);
+                m.4 = m.4.min(rel_off);
+                m.5 = m.5.min(full_from);
+                m.6 = slot_ok;
             } else {
                 let idx = self.dirty_vb_unbounded_next & 3;
                 self.dirty_vb_unbounded_next = self.dirty_vb_unbounded_next.wrapping_add(1);
@@ -4902,6 +5565,7 @@ impl SsboContentCache {
                     cur_dirty_gen,
                     rel_off,
                     full_from,
+                    slot_ok,
                 );
             }
         }

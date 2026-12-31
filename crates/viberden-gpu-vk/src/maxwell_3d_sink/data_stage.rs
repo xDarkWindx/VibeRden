@@ -160,6 +160,8 @@ pub(super) struct DataStage {
     pub(super) scratch_ssbo_owners: Vec<SsboRangeOwner>,
     pub(super) draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
     pub(super) draw_preambles: ByDrawState<Box<LastDrawPreambleCache>>,
+    pub(super) ro_ssbo_windows: [super::ssbo_cache::RoSsboWindowHint; super::ssbo_cache::RO_SSBO_WINDOW_SLOTS],
+    pub(super) ro_ssbo_windows_len: usize,
     pub(super) local_dirty_ssbo_spans: FxHashMap<u64, LocalDirtySsboState>,
     #[cfg_attr(
         not(test),
@@ -400,6 +402,361 @@ pub(super) struct PreparedComputeData {
 }
 
 impl DataStage {
+    /// Resolves all direct read-only draw SSBO bindings in `plan` directly against the small MRU
+    /// `self.ro_ssbo_windows` table (handling dynamic per-draw pointer offsets inside the same
+    /// cached SSBO windows and validating each unique `slab_slot` at most once per draw).
+    /// Returns `None` on any cold/hot/overlay/unmapped binding so the caller falls back cleanly to
+    /// [`Self::fetch_draw_ssbos_recorded`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single linear pass over up to 16 precomputed RO SSBO bindings"
+    )]
+    pub(super) fn try_fetch_draw_ro_ssbos_by_windows<C: AsRef<[u8]>>(
+        &mut self,
+        plan: &[super::worker::PrecomputedRoSsboBinding],
+        cbufs: &[(ShaderStage, u32, C)],
+        native_root_tables: Option<&NativeRootTables>,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<FetchedDrawSsbos> {
+        if plan.is_empty() {
+            return None;
+        }
+        let t_ssbo = self.perf.start_timer();
+        let ep = bus.bus_epoch_snapshot(false);
+        let Some(cur_gmmu_raw) = ep.gmmu_raw else {
+            super::ssbo_cache::bump_draw_ssbo_miss_ep();
+            return None;
+        };
+        let cur_host_raw = ep.host_raw;
+        let Some(cur_armed) = ep.armed else {
+            super::ssbo_cache::bump_draw_ssbo_miss_ep();
+            return None;
+        };
+        let cur_global = ep.global;
+        let cur_non_inline = ep.non_inline;
+        let has_pending_syncs = self.ssbo_content_cache.dirty_ssbos.has_pending_syncs();
+        let maybe_overlays = self
+            .ssbo_content_cache
+            .dirty_ssbos
+            .has_pending_overlays
+            .load(Ordering::Acquire);
+        let cur_dirty_ssbo_land_gen = self.ssbo_content_cache.dirty_ssbos.land_gen();
+        let align_u64 = u64::from(
+            self.translate_config
+                .device_caps
+                .effective_ssbo_offset_align()
+                .max(16),
+        );
+        let align_mask = align_u64.saturating_sub(1);
+        let mut eff_epochs: Option<(Option<u64>, Option<u64>)> = None;
+        let mut validated_mask: u16 = 0;
+
+        let mut slices = std::mem::take(&mut self.scratch_ssbo_acc.slices);
+        slices.clear();
+        let mut null_slices = std::mem::take(&mut self.scratch_ssbo_acc.null_slices);
+        null_slices.clear();
+        let mut ranges = std::mem::take(&mut self.scratch_ssbo_acc.ranges);
+        ranges.clear();
+        let mut range_min_ends = std::mem::take(&mut self.scratch_ssbo_acc.min_ends);
+        range_min_ends.clear();
+        let mut range_owners = std::mem::take(&mut self.scratch_ssbo_owners);
+        range_owners.clear();
+        let mut any_cap_hit = false;
+        let mut hit_count: u64 = 0;
+        let mut probed_bytes: u64 = 0;
+        let mut ok = true;
+
+        for &b in plan {
+            let (ptr_u64, size_opt) = match b.source {
+                super::worker::PrecomputedRoSsboSource::CbufWord {
+                    slot,
+                    hint_idx,
+                    byte_offset,
+                } => {
+                    let hi = usize::from(hint_idx);
+                    let Some(idx) = (if cbufs
+                        .get(hi)
+                        .is_some_and(|(st, sl, _)| *st == b.stage && *sl == slot)
+                    {
+                        Some(hi)
+                    } else {
+                        cbufs
+                            .iter()
+                            .position(|(st, sl, _)| *st == b.stage && *sl == slot)
+                    }) else {
+                        super::ssbo_cache::bump_draw_ssbo_miss_src();
+                        ok = false;
+                        break;
+                    };
+                    let bytes = cbufs[idx].2.as_ref();
+                    let bo = usize::from(byte_offset);
+                    if let Some(ptr_slice) = bytes.get(bo..bo.saturating_add(8)) {
+                        let ptr_u64 = u64::from_le_bytes([
+                            ptr_slice[0],
+                            ptr_slice[1],
+                            ptr_slice[2],
+                            ptr_slice[3],
+                            ptr_slice[4],
+                            ptr_slice[5],
+                            ptr_slice[6],
+                            ptr_slice[7],
+                        ]);
+                        let sz_opt = if b.size_follows {
+                            bytes
+                                .get(bo.saturating_add(8)..bo.saturating_add(16))
+                                .map(|s| {
+                                    u64::from_le_bytes([
+                                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                                    ])
+                                })
+                                .filter(|&sz| sz != 0 && u32::try_from(sz).is_ok())
+                        } else {
+                            None
+                        };
+                        (ptr_u64, sz_opt)
+                    } else if b.is_array {
+                        (0_u64, None)
+                    } else {
+                        super::ssbo_cache::bump_draw_ssbo_miss_src();
+                        ok = false;
+                        break;
+                    }
+                }
+                super::worker::PrecomputedRoSsboSource::RootWord { bank, word_idx } => {
+                    if let Some(rt_words) = native_root_tables.and_then(|rt| rt.data(bank)) {
+                        let wi = usize::from(word_idx);
+                        if let Some(ptr_pair) = rt_words.get(wi..wi.saturating_add(2)) {
+                            let ptr_u64 = u64::from(ptr_pair[0]) | (u64::from(ptr_pair[1]) << 32);
+                            let sz_opt = if b.size_follows {
+                                rt_words
+                                    .get(wi.saturating_add(2)..wi.saturating_add(4))
+                                    .map(|s| u64::from(s[0]) | (u64::from(s[1]) << 32))
+                                    .filter(|&sz| sz != 0 && u32::try_from(sz).is_ok())
+                            } else {
+                                None
+                            };
+                            (ptr_u64, sz_opt)
+                        } else if b.is_array {
+                            (0_u64, None)
+                        } else {
+                            super::ssbo_cache::bump_draw_ssbo_miss_src();
+                            ok = false;
+                            break;
+                        }
+                    } else if let Some(bytes) = cbufs
+                        .iter()
+                        .find(|(st, sl, _)| *st == b.stage && *sl == bank)
+                        .map(|(_, _, data)| data.as_ref())
+                    {
+                        let bo = usize::from(word_idx).saturating_mul(4);
+                        if let Some(ptr_slice) = bytes.get(bo..bo.saturating_add(8)) {
+                            let ptr_u64 = u64::from_le_bytes([
+                                ptr_slice[0],
+                                ptr_slice[1],
+                                ptr_slice[2],
+                                ptr_slice[3],
+                                ptr_slice[4],
+                                ptr_slice[5],
+                                ptr_slice[6],
+                                ptr_slice[7],
+                            ]);
+                            let sz_opt = if b.size_follows {
+                                bytes
+                                    .get(bo.saturating_add(8)..bo.saturating_add(16))
+                                    .map(|s| {
+                                        u64::from_le_bytes([
+                                            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                                        ])
+                                    })
+                                    .filter(|&sz| sz != 0 && u32::try_from(sz).is_ok())
+                            } else {
+                                None
+                            };
+                            (ptr_u64, sz_opt)
+                        } else if b.is_array {
+                            (0_u64, None)
+                        } else {
+                            super::ssbo_cache::bump_draw_ssbo_miss_src();
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        (0_u64, None)
+                    }
+                }
+            };
+            if ptr_u64 == 0 {
+                static ZEROS: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
+                let len = (usize::try_from(b.min_byte_range.clamp(4, 4096)).unwrap_or(64)
+                    .saturating_add(3))
+                    & !3;
+                let zeros =
+                    ZEROS.get_or_init(|| Arc::new(crate::maxwell_3d::NULL_SSBO_BYTES.to_vec()));
+                let mut bytes = super::ssbos::SsboBytes::shared(
+                    Arc::clone(zeros),
+                    crate::maxwell_3d::NULL_SSBO_CONTENT_ID,
+                );
+                bytes.truncate(len);
+                null_slices.push((b.stage, b.binding, bytes));
+                continue;
+            }
+            let aligned_base = ptr_u64 & !align_mask;
+            let sub_offset = ptr_u64 & align_mask;
+            let Some(min_bytes) = u64::from(b.min_byte_range)
+                .checked_add(sub_offset)
+                .map(|v| v.max(4))
+            else {
+                ok = false;
+                break;
+            };
+            let min_aligned = (min_bytes.saturating_add(3)) & !3;
+            let declared_reach = size_opt.and_then(|sz| {
+                let end = (sub_offset.saturating_add(sz).saturating_add(3)) & !3;
+                let clamped = end.max(min_bytes);
+                usize::try_from(clamped).ok().map(|v| v as u64)
+            });
+            let reach = super::ssbo_cache::BindingReach::declared(min_bytes, declared_reach);
+            let Some((mut bytes, cap_hit)) = self.ssbo_content_cache.resolve_ro_window_binding(
+                &mut self.ro_ssbo_windows,
+                &mut self.ro_ssbo_windows_len,
+                &mut validated_mask,
+                aligned_base,
+                min_aligned,
+                reach,
+                align_u64,
+                cur_gmmu_raw,
+                cur_host_raw,
+                cur_armed,
+                cur_global,
+                cur_non_inline,
+                has_pending_syncs,
+                maybe_overlays,
+                cur_dirty_ssbo_land_gen,
+                Some(&self.dirty_surfaces),
+                &mut eff_epochs,
+                bus,
+            ) else {
+                ok = false;
+                break;
+            };
+            let cut = if let Some(sz) = size_opt {
+                let end = ((sub_offset.saturating_add(sz).saturating_add(3)) & !3).max(min_aligned);
+                if let Ok(dlen) = usize::try_from(end) {
+                    let shorter = dlen < bytes.len();
+                    bytes.truncate(dlen);
+                    shorter
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            any_cap_hit |= cap_hit && !cut;
+            let Ok(phys_len) = u64::try_from(bytes.len()) else {
+                ok = false;
+                break;
+            };
+            let Ok(phys_range) = viberden_gpu_core::GpuVAddrRange::new(
+                viberden_types::GpuVAddr::new(aligned_base),
+                viberden_types::ByteLen::new(phys_len),
+            ) else {
+                ok = false;
+                break;
+            };
+            probed_bytes = probed_bytes.saturating_add(phys_len);
+            let slice_idx = slices.len();
+            ranges.push((phys_range, false));
+            range_min_ends.push(aligned_base.saturating_add(min_aligned.min(phys_len)));
+            range_owners.push(SsboRangeOwner::slice(slice_idx));
+            slices.push((b.stage, b.binding, bytes));
+            hit_count = hit_count.saturating_add(1);
+        }
+        if !ok {
+            slices.clear();
+            null_slices.clear();
+            ranges.clear();
+            range_min_ends.clear();
+            range_owners.clear();
+            self.scratch_ssbo_acc.slices = slices;
+            self.scratch_ssbo_acc.null_slices = null_slices;
+            self.scratch_ssbo_acc.ranges = ranges;
+            self.scratch_ssbo_acc.min_ends = range_min_ends;
+            self.scratch_ssbo_owners = range_owners;
+            return None;
+        }
+        slices.extend(null_slices.drain(..));
+        self.scratch_ssbo_acc.null_slices = null_slices;
+        self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(probed_bytes);
+        if hit_count > 0 {
+            self.ssbo_content_cache.note_ro_window_draw_hit(
+                &self.ro_ssbo_windows,
+                validated_mask,
+                hit_count,
+                Some(&self.perf),
+            );
+        }
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.ssbo_fetch_ns, t_ssbo);
+        Some(FetchedDrawSsbos {
+            slices,
+            shared_groups: Vec::new(),
+            writebacks: Vec::new(),
+            ranges,
+            range_min_ends,
+            range_owners,
+            written: Vec::new(),
+            any_cap_hit,
+            #[cfg(test)]
+            probed_bytes,
+        })
+    }
+
+    /// Inserts or promotes the cached `SsboContentCache` windows observed in `fetched` into the
+    /// 16-slot MRU `self.ro_ssbo_windows` table.
+    pub(super) fn record_ro_ssbo_windows_from_fetched(&mut self, fetched: &FetchedDrawSsbos) {
+        if !fetched.shared_groups.is_empty()
+            || !fetched.writebacks.is_empty()
+            || !fetched.written.is_empty()
+        {
+            return;
+        }
+        let non_null_len = fetched.ranges.len().min(fetched.slices.len());
+        for i in 0..non_null_len {
+            let (_, _, ref bytes) = fetched.slices[i];
+            let cid = bytes.content_id;
+            if cid == 0
+                || cid == crate::maxwell_3d::NULL_SSBO_CONTENT_ID
+                || cid == crate::maxwell_3d::SCRATCH_SSBO_CONTENT_ID
+            {
+                continue;
+            }
+            let aligned_base = fetched.ranges[i].0.gpu_va().get();
+            let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
+            let Some(hint) = self
+                .ssbo_content_cache
+                .ro_window_hint_for_cid(entry_base, cid)
+            else {
+                continue;
+            };
+            if let Some(pos) = self.ro_ssbo_windows[..self.ro_ssbo_windows_len]
+                .iter()
+                .position(|w| w.content_id == cid || w.entry_base == entry_base)
+            {
+                self.ro_ssbo_windows[pos] = hint;
+                if pos > 0 {
+                    self.ro_ssbo_windows[..=pos].rotate_right(1);
+                }
+            } else {
+                let cap = super::ssbo_cache::RO_SSBO_WINDOW_SLOTS;
+                if self.ro_ssbo_windows_len < cap {
+                    self.ro_ssbo_windows_len += 1;
+                }
+                let n = self.ro_ssbo_windows_len;
+                self.ro_ssbo_windows[..n].rotate_right(1);
+                self.ro_ssbo_windows[0] = hint;
+            }
+        }
+    }
+
     pub(super) fn next_op_seq(&mut self) -> u64 {
         self.op_seq = self.op_seq.wrapping_add(1).max(1);
         self.op_seq

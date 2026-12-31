@@ -120,13 +120,13 @@ pub use handles::{
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
 use image_stage::ImageStage;
-pub use bindless_heap::{global_heap_diag, global_heap_ns_diag};
+pub use bindless_heap::{global_heap_diag, global_heap_ns_diag, global_heap_slow_why_diag};
 pub use clear::global_clear_diag;
 pub use compute_ssbos::global_cp_ssbo_diag;
-pub use draw::global_rt_miss_diag;
+pub use draw::{global_rt_miss_diag, global_tex_memo_abs_diag};
 pub use ssbo_cache::{
-    current_ssbo_arm_site, global_ssbo_no_stamps_samples, global_ssbo_patch_diag,
-    global_ssbo_probe_diag,
+    current_ssbo_arm_site, global_draw_ssbo_miss_diag, global_ssbo_no_stamps_samples,
+    global_ssbo_patch_diag, global_ssbo_probe_diag,
 };
 pub use image_writes::{
     ImageWritesInFlight, SharedImageWrites, UnknownWriteSrc, WordInFlight,
@@ -373,6 +373,7 @@ impl VkMaxwell3dSink {
         descriptor_pool_cache.perf = Some(Arc::clone(&perf));
         let worker_tx_shared = Arc::new(Mutex::new(None));
         let pending_async = Arc::new(PendingAsyncMsgs::default());
+        let urgent_early_land = Arc::new(worker::UrgentEarlyLandQueue::default());
         let dirty_surfaces = Arc::new(DirtySurfaceIndex::default());
         let early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>> =
             Arc::new(Mutex::new(None));
@@ -386,6 +387,7 @@ impl VkMaxwell3dSink {
         let cached_land_handle = VkMaxwell3dLandHandle {
             worker_tx: Arc::clone(&worker_tx_shared),
             pending_async: Arc::clone(&pending_async),
+            urgent_early_land,
             dirty_surfaces: Arc::clone(&dirty_surfaces),
             dirty_ssbos: Arc::clone(&dirty_ssbos),
             early_ssbo_lander: Arc::clone(&early_ssbo_lander),
@@ -480,6 +482,9 @@ impl VkMaxwell3dSink {
             scratch_ssbo_owners: Vec::new(),
             draw_shaders_cache: FxHashMap::default(),
             draw_preambles: ByDrawState::default(),
+            ro_ssbo_windows: [ssbo_cache::RoSsboWindowHint::default();
+                ssbo_cache::RO_SSBO_WINDOW_SLOTS],
+            ro_ssbo_windows_len: 0,
             local_dirty_ssbo_spans: FxHashMap::default(),
             local_dirty_ssbo_gen: 0,
             local_read_pieces: Vec::new(),
@@ -617,8 +622,8 @@ impl VkMaxwell3dSink {
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
             changed_mappings: stage_memory::ChangedMappings::default(),
             stage_tex_bank_seen: [
-                vec![0u64; 16_384].into_boxed_slice(),
-                vec![0u64; 16_384].into_boxed_slice(),
+                vec![0u64; 65_536].into_boxed_slice(),
+                vec![0u64; 65_536].into_boxed_slice(),
             ],
             cpu_copies,
             drawn_for_cpu: DrawnForCpu::default(),
@@ -817,6 +822,7 @@ impl VkMaxwell3dSink {
                 self.data.ssbo_content_cache.try_bind_dirty_ssbo_as_vb(
                     gpu_va.get(),
                     byte_len,
+                    None,
                     Some(&self.data.dirty_surfaces),
                     bus,
                 )

@@ -243,9 +243,12 @@ impl DataStage {
                 return Ok(());
             }
             let is_empty_early = early.as_ref().is_some_and(|e| e.spans.is_empty());
-            // Dekker lock-free fast path when this buffer has no active early copy, no pending
-            // metadata update, and no concurrent early land/overlay/eviction bumped `record_gen`.
-            if is_empty_early && cached_meta.is_none() {
+            // Dekker lock-free fast path whenever `local.held` already covers `pages` and `exact`
+            // with no pending metadata update and no concurrent early land/overlay/eviction having
+            // bumped `record_gen` (paired with `begin_early_land_batch`'s `bump_record_gen()` +
+            // `write_seq_seqcst()` check). Works for both non-early and active `read_history`
+            // buffers because `early.ask(content_id, write_seq)` forwards the new sequence directly.
+            if cached_meta.is_none() {
                 let write_seq = self.work_seq.get().wrapping_add(1).max(1);
                 self.work_seq = WorkSeq::new(write_seq);
                 local.write_seq.store(write_seq, Ordering::SeqCst);

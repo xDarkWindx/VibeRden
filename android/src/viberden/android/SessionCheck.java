@@ -98,7 +98,8 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
                 arguments.getString("folder"));
         }
 
-        Session session = new Session(new Emulator(getTargetContext()), this);
+        Emulator emulator = new Emulator(getTargetContext());
+        Session session = new Session(emulator, this);
         ImageReader screen = ImageReader.newInstance(
             SCREEN_WIDTH, SCREEN_HEIGHT, PixelFormat.RGBA_8888, 3);
         VirtualDisplay display = getTargetContext().getSystemService(DisplayManager.class)
@@ -144,7 +145,19 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         boolean hasEnded = ended.await(15, TimeUnit.SECONDS);
         report.putBoolean("closed", hasEnded);
         return playedOn && whilePaused <= LATE_FRAMES && afterResume > 0 && hasEnded
-            && report.getInt("exit_code", -1) == 0;
+            && report.getInt("exit_code", -1) == 0 && isHealthy(emulator.log);
+    }
+
+    /** Whether the game never broke and the GPU never failed: frames go on after both. */
+    private boolean isHealthy(File log) throws IOException {
+        String health = "";
+        for (String line : Files.readAllLines(log.toPath())) {
+            if (line.startsWith("[Health]")) {
+                health = line;
+            }
+        }
+        report.putString("health", health);
+        return health.contains(" svc_breaks=0 ") && health.contains(" gpu_device_errors=0 ");
     }
 
     private void show(Session session, VirtualDisplay display) {

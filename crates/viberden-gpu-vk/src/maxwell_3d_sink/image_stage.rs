@@ -14,6 +14,7 @@ use std::thread;
 
 use viberden_gpu_core::maxwell::GpuExecError;
 use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
+use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
 use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderStage};
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex};
@@ -46,7 +47,7 @@ use crate::maxwell_3d::{
     EarlyCopy, Maxwell3dClearColor, Maxwell3dScissor, Maxwell3dVertexLayout, ResidentComputeReq,
     ResidentRtAttachmentReq, ResidentTexBinding, Vk3dPerfAtomics, ZPassLedger,
 };
-use crate::maxwell_3d_state::{BlendState, MaxwellDepthFormat};
+use crate::maxwell_3d_state::{BlendState, Maxwell3dSampleCount, MaxwellDepthFormat};
 use crate::rdc_capture::RdcCapture;
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap, FxHashSet, ResidentSurfaceKey};
 use crate::window_presenter::SwapchainPresentStats;
@@ -467,6 +468,28 @@ impl ImageStage {
                 .set_device_local_bytes(device_local_bytes);
         }
         device_local_bytes
+    }
+
+    /// Has the worker make its device now, before the first command waits a second for it. Only for a
+    /// session with a window: others may end without any work for the GPU.
+    ///
+    /// Nobody reads the answer: a command that finds no device has the worker try again, and
+    /// reports what went wrong.
+    pub(super) fn make_device_ahead(&mut self) {
+        if self.config.window_present.is_none() {
+            return;
+        }
+        let target = ActiveSessionKey::single(
+            1280,
+            720,
+            MaxwellRtFormat::A8B8G8R8Unorm,
+            None,
+            Maxwell3dSampleCount::default(),
+        );
+        if let Ok(worker) = self.ensure_worker() {
+            let (reply, _) = mpsc::sync_channel(1);
+            let _ = worker.send(WorkerMsg::QueryDeviceCaps { target, reply });
+        }
     }
 
     /// Synchronizes `ImageStage`'s device capabilities and compute limits from the worker session.

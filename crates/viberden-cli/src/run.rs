@@ -13446,6 +13446,7 @@ impl AsyncGpuPipelineBackend {
                     let _undo_disconnect = UndoJournalDisconnectGuard {
                         journal: Arc::clone(&img_undo),
                     };
+                    split_image.make_device_ahead();
                     let mut persistent_guards = Vec::with_capacity(img_hosts.len());
                     for host in &img_hosts {
                         if let Ok(guard) = host.open_producer_view(GPU_IMAGE_WRITER_ID) {

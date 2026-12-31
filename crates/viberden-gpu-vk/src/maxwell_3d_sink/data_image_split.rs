@@ -2184,6 +2184,11 @@ impl SplitImageStage {
         }
     }
 
+    /// Has the Vulkan device made while the session starts, if it has a window.
+    pub fn make_device_ahead(&mut self) {
+        self.image.make_device_ahead();
+    }
+
     /// Flushes any pending async CPU surface copies (`CopyForCpu`) to the Vulkan worker before
     /// waking guest CPU threads via syncpoints, semaphores, or reports.
     #[inline]

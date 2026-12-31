@@ -21,6 +21,8 @@ members = [
     "crates/viberden-policy",
     "crates/viberden-session",
     "crates/viberden-shader",
+    "crates/viberden-state",
+    "crates/viberden-state-derive",
     "crates/viberden-theme",
     "crates/viberden-types",
     "crates/viberden-video-core",

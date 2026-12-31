@@ -1,0 +1,18 @@
+[package]
+name = "viberden-state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+viberden-state-derive = { path = "../viberden-state-derive" }
+xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
+
+[lints]
+workspace = true
+
+[package.metadata.viberden]
+layer = "pure"

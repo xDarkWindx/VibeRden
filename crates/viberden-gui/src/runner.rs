@@ -21,6 +21,7 @@ use viberden_session::{LIVE_CONTROL_PACKET_SIZE, LiveControl, UserDataDirs, User
 use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
 
 use crate::process_usage::{ProcessUsage, UsageSampler};
+use crate::states::{StateStep, StateWork};
 
 const MAX_LOG_LINES: usize = 500;
 const VRFR_MAGIC: &[u8; 4] = b"VRFR";
@@ -29,6 +30,8 @@ const VRTM_MAGIC: &[u8; 4] = b"VRTM";
 const VRSH_MAGIC: &[u8; 4] = b"VRSH";
 const VRVM_MAGIC: &[u8; 4] = b"VRVM";
 const VRFW_MAGIC: &[u8; 4] = b"VRFW";
+/// How far a save state is.
+const VRSP_MAGIC: &[u8; 4] = b"VRSP";
 const VRRT_MAGIC: &[u8; 4] = b"VRRT";
 const VRFR_HEADER_SIZE: usize = 36;
 const TELEMETRY_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
@@ -427,6 +430,8 @@ pub(crate) struct LiveTelemetry {
     pub(crate) usage: Option<ProcessUsage>,
     /// Live per-process `DEVICE_LOCAL` VRAM usage from `VK_EXT_memory_budget`, when reported.
     pub(crate) vram: Option<VramUsage>,
+    /// How far the emulator is with a save state, when it has told.
+    pub(crate) state_step: Option<StateStep>,
 }
 
 impl LiveTelemetry {
@@ -1599,6 +1604,13 @@ fn receive_vrfr_stream<R: Read>(
             egui_ctx.request_repaint();
             continue;
         }
+        if let Some(step) = decode_vrsp_header(&hdr_buf) {
+            if let Ok(mut t) = telemetry.lock() {
+                t.state_step = Some(step);
+            }
+            egui_ctx.request_repaint();
+            continue;
+        }
         // Zero-pixel `VRTM` telemetry header: 0 payload bytes, 0 heap allocations, 0 ColorImage uploads.
         if let Some((width, height, frame_num, steps, draws_3d, clears_3d)) =
             decode_vrtm_header(&hdr_buf)
@@ -1761,6 +1773,23 @@ fn decode_vrvm_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<VramUsage> {
     Some(VramUsage {
         used_bytes: read_le_u64(bytes, 4)?,
         free_bytes: read_le_u64(bytes, 12)?,
+    })
+}
+
+/// How far a save state is, from a zero-pixel `VRSP` packet.
+fn decode_vrsp_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<StateStep> {
+    if bytes.get(0..4) != Some(VRSP_MAGIC.as_slice()) {
+        return None;
+    }
+    let work = match read_le_u32(bytes, 4)? {
+        1 => StateWork::Saving,
+        2 => StateWork::Loading,
+        _ => StateWork::Nothing,
+    };
+    Some(StateStep {
+        work,
+        done: read_le_u32(bytes, 8)?,
+        all: read_le_u32(bytes, 12)?,
     })
 }
 
@@ -3815,6 +3844,20 @@ mod tests {
         assert_eq!(notice.text(), None);
         notice.track(missing(FirmwareGaps::FONTS | FirmwareGaps::MII));
         assert!(notice.text().is_some());
+    }
+
+    #[test]
+    fn vrsp_packet_says_how_far_a_state_is() {
+        let mut packet = [0u8; VRFR_HEADER_SIZE];
+        copy_bytes(&mut packet, 0, b"VRSP\x02\0\0\0\x03\0\0\0\x02\x01\0\0");
+        let step = StateStep {
+            work: StateWork::Loading,
+            done: 3,
+            all: 0x0102,
+        };
+        assert_eq!(decode_vrsp_header(&packet), Some(step));
+        copy_bytes(&mut packet, 0, VRSH_MAGIC);
+        assert_eq!(decode_vrsp_header(&packet), None);
     }
 
     #[test]

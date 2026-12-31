@@ -6,6 +6,8 @@ use std::fmt::{self, Write as _};
 use viberden_policy::{FAST_PRESET, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicySet};
 use viberden_types::Platform;
 
+use crate::OverlayAnchor;
+
 /// Policy that goes with several cores.
 const COLD_CODE: &str = "cpu_cold_code";
 const THREADING: &str = "cpu_threading";
@@ -572,6 +574,10 @@ pub struct GuiSettings {
     pub overlay_palette: String,
     /// Whether to display the performance overlay.
     pub show_overlay: bool,
+    /// Whether full screen shows how far a save state is.
+    pub show_state_overlay: bool,
+    /// Where it does.
+    pub state_overlay_corner: OverlayAnchor,
     /// Optional user custom themes folder.
     pub custom_themes_dir: Option<String>,
     /// Optional Vibeden-compatible metadata & artwork root folder (`user/config`).
@@ -631,6 +637,8 @@ impl Default for GuiSettings {
             overlay_theme: String::from("emuamp"),
             overlay_palette: String::from("phosphor"),
             show_overlay: true,
+            show_state_overlay: true,
+            state_overlay_corner: OverlayAnchor::BottomLeft,
             custom_themes_dir: None,
             metadata_dir: None,
             game_dirs: Vec::new(),
@@ -936,6 +944,9 @@ impl GuiSettings {
         let _ = writeln!(out, "overlay_theme={}", self.overlay_theme);
         let _ = writeln!(out, "overlay_palette={}", self.overlay_palette);
         let _ = writeln!(out, "show_overlay={}", self.show_overlay);
+        let _ = writeln!(out, "show_state_overlay={}", self.show_state_overlay);
+        let corner = self.state_overlay_corner.id();
+        let _ = writeln!(out, "state_overlay_corner={corner}");
         if let Some(ref dir) = self.custom_themes_dir {
             let _ = writeln!(out, "custom_themes_dir={dir}");
         }
@@ -1089,6 +1100,10 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
         "overlay_theme" => cfg.overlay_theme = require_nonempty(val, key, line)?,
         "overlay_palette" => cfg.overlay_palette = require_nonempty(val, key, line)?,
         "show_overlay" => cfg.show_overlay = parse_bool(val, key, line)?,
+        "show_state_overlay" => cfg.show_state_overlay = parse_bool(val, key, line)?,
+        "state_overlay_corner" => {
+            cfg.state_overlay_corner = OverlayAnchor::from_id(val).ok_or_else(invalid)?;
+        }
         "custom_themes_dir" => cfg.custom_themes_dir = opt_nonempty(val),
         "metadata_dir" => cfg.metadata_dir = opt_nonempty(val),
         "game_dir" => {

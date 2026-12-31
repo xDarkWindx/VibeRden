@@ -1149,7 +1149,7 @@ fn render_deck_chips(
         live.push(toggle_dock(runtime));
     }
     if running.runner.is_running()
-        && let Some(button) = chip(ui, "chip-input", 0.0, states_label(running.states))
+        && let Some(button) = chip(ui, "chip-input", 0.0, &states_label(running.states))
     {
         let button = button.on_hover_text(STATES_HINT);
         states_menu(ui, &button, running.states, &mut live);

@@ -115,17 +115,9 @@ fn parse_graph_position(val: &JsonValue, path: &str) -> Result<GraphPosition, Th
 }
 
 fn parse_overlay_anchor(val: &JsonValue, path: &str) -> Result<OverlayAnchor, ThemeError> {
-    match require_str(val, path)? {
-        "topLeft" => Ok(OverlayAnchor::TopLeft),
-        "top" => Ok(OverlayAnchor::Top),
-        "topRight" => Ok(OverlayAnchor::TopRight),
-        "left" => Ok(OverlayAnchor::Left),
-        "right" => Ok(OverlayAnchor::Right),
-        "bottomLeft" => Ok(OverlayAnchor::BottomLeft),
-        "bottom" => Ok(OverlayAnchor::Bottom),
-        "bottomRight" => Ok(OverlayAnchor::BottomRight),
-        other => Err(ThemeError::new(path, format!("unknown anchor `{other}`"))),
-    }
+    let id = require_str(val, path)?;
+    OverlayAnchor::from_id(id)
+        .ok_or_else(|| ThemeError::new(path, format!("unknown anchor `{id}`")))
 }
 
 fn parse_overlay_scale(val: &JsonValue, path: &str) -> Result<f64, ThemeError> {

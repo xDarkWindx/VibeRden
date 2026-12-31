@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use viberden_control::wire::{decode_response_line, save_state_request_line};
@@ -20,6 +20,125 @@ pub(crate) enum StateCommand {
     Load(usize),
 }
 
+/// How far the game is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GameNow {
+    Gone,
+    Ending,
+    Starting,
+    /// It has shown a picture.
+    Shown,
+}
+
+/// What the emulator does with a state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateWork {
+    Nothing,
+    Saving,
+    Loading,
+}
+
+/// How far it is with that, in blocks of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateStep {
+    pub(crate) work: StateWork,
+    pub(crate) done: u32,
+    pub(crate) all: u32,
+}
+
+impl StateStep {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a share between 0 and 1, only to be drawn"
+    )]
+    fn share(self) -> f32 {
+        if self.all == 0 {
+            return 0.0;
+        }
+        (f64::from(self.done) / f64::from(self.all)).min(1.0) as f32
+    }
+}
+
+/// What the player sees of a state on its way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StateProgress {
+    is_loading: bool,
+    /// From 0 to 1.
+    pub(crate) share: f32,
+}
+
+impl StateProgress {
+    pub(crate) const fn name(self) -> &'static str {
+        if self.is_loading {
+            "Carregando"
+        } else {
+            "Salvando"
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a share between 0 and 1"
+    )]
+    pub(crate) fn percent(self) -> u8 {
+        (self.share.clamp(0.0, 1.0) * 100.0) as u8
+    }
+
+    pub(crate) fn text(self) -> String {
+        format!("{} {}%", self.name(), self.percent())
+    }
+}
+
+/// A game on its way to the first picture from a state.
+#[derive(Debug, Clone, Copy)]
+struct Loading {
+    since: Instant,
+    /// Part of the bar until the file is open, and what that usually takes: a game that runs has to
+    /// end first and give its memory back.
+    opening: (f32, Duration),
+    /// When its file was read.
+    read: Option<Instant>,
+}
+
+/// As far as a bar goes before the work is over.
+const ALMOST: f32 = 0.99;
+const OPENING: (f32, Duration) = (0.12, Duration::from_secs(1));
+const CLOSING_AND_OPENING: (f32, Duration) = (0.4, Duration::from_secs(3));
+/// Part of the bar for the file, the only one that is counted.
+const READING: f32 = 0.25;
+const USUAL_FIRST_PICTURE: Duration = Duration::from_millis(2500);
+
+/// Moves towards 1 without reaching it: most of the way in the `usual` time, slower after that.
+fn towards_the_end(time: Duration, usual: Duration) -> f32 {
+    1.0 - (-2.0 * time.as_secs_f32() / usual.as_secs_f32()).exp()
+}
+
+impl Loading {
+    /// Only reading the file is counted. The start of the emulator before that and the first picture
+    /// after it are an estimate from the time.
+    fn progress(&mut self, step: Option<StateStep>, now: Instant) -> StateProgress {
+        let (opened, usual_opening) = self.opening;
+        let is_read = |step: StateStep| step.work == StateWork::Nothing || step.share() >= 1.0;
+        if self.read.is_none() && step.is_some_and(is_read) {
+            self.read = Some(now);
+        }
+        let share = if let Some(read) = self.read {
+            let time = now.saturating_duration_since(read);
+            let before = opened + READING;
+            before + (1.0 - before) * towards_the_end(time, USUAL_FIRST_PICTURE)
+        } else if let Some(step) = step {
+            opened + READING * step.share()
+        } else {
+            opened * towards_the_end(now.saturating_duration_since(self.since), usual_opening)
+        };
+        StateProgress {
+            is_loading: true,
+            share: share.min(ALMOST),
+        }
+    }
+}
+
 /// The states of the running game.
 #[derive(Debug, Default)]
 pub(crate) struct GameStates {
@@ -29,6 +148,8 @@ pub(crate) struct GameStates {
     saving: Option<(usize, Receiver<Result<(), String>>)>,
     /// What the player wants to load once the file that is being written is complete.
     next: Option<usize>,
+    loading: Option<Loading>,
+    progress: Option<StateProgress>,
 }
 
 /// The folder name of a game: what is left of `key` when a path cannot hold all of it.
@@ -86,6 +207,43 @@ impl GameStates {
 
     pub(crate) const fn is_saving(&self) -> bool {
         self.saving.is_some()
+    }
+
+    /// A game starts from a state, once the one that `is_running` has ended.
+    pub(crate) fn starts_from_one(&mut self, is_running: bool) {
+        self.loading = Some(Loading {
+            since: Instant::now(),
+            opening: if is_running {
+                CLOSING_AND_OPENING
+            } else {
+                OPENING
+            },
+            read: None,
+        });
+    }
+
+    /// Takes in what the emulator tells: `step`, and how far the `game` is.
+    pub(crate) fn follow(&mut self, step: Option<StateStep>, game: GameNow, now: Instant) {
+        if matches!(game, GameNow::Gone | GameNow::Shown) {
+            self.loading = None;
+        }
+        self.progress = if let Some(loading) = &mut self.loading {
+            // The game that ends has nothing to say about the next one.
+            Some(loading.progress(step.filter(|_| game == GameNow::Starting), now))
+        } else {
+            let saving =
+                step.filter(|step| game != GameNow::Gone && step.work == StateWork::Saving);
+            (saving.is_some() || self.is_saving()).then(|| StateProgress {
+                is_loading: false,
+                // The last block is written some time before the disk has all of them.
+                share: saving.map_or(0.0, StateStep::share).min(ALMOST),
+            })
+        };
+    }
+
+    /// The state that is being written or read now.
+    pub(crate) const fn progress(&self) -> Option<StateProgress> {
+        self.progress
     }
 
     /// The file to load from `place`, if there is one.
@@ -186,6 +344,77 @@ mod tests {
         assert_eq!(folder_name(r"D:\jogos\a.nro"), "D__jogos_a_nro");
         let long = folder_name(&format!("{}fim", "x".repeat(200)));
         assert_eq!((long.len(), long.ends_with("fim")), (80, true));
+    }
+
+    #[test]
+    fn the_bar_goes_forward_until_the_first_picture() {
+        let step = |work, done| Some(StateStep { work, done, all: 8 });
+        let mut states = GameStates::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        states.follow(None, GameNow::Shown, start);
+        assert_eq!(states.progress(), None);
+
+        states.starts_from_one(true);
+        let mut last = -1.0;
+        // The game before this one was loaded too, and ends.
+        for ms in [100, 900] {
+            states.follow(step(StateWork::Nothing, 0), GameNow::Ending, at(ms));
+            let share = states.progress().unwrap().share;
+            assert!(share > last && share < 0.4, "{ms} ms");
+            last = share;
+        }
+        for (step, ms) in [
+            (None, 950),
+            (step(StateWork::Loading, 1), 1000),
+            (step(StateWork::Loading, 7), 1500),
+            (step(StateWork::Nothing, 0), 1600),
+            (step(StateWork::Nothing, 0), 3000),
+            (step(StateWork::Nothing, 0), 60_000),
+        ] {
+            states.follow(step, GameNow::Starting, at(ms));
+            let progress = states.progress().unwrap();
+            assert_eq!(progress.name(), "Carregando");
+            assert!(progress.share > last && progress.percent() < 100, "{ms} ms");
+            last = progress.share;
+        }
+        states.follow(step(StateWork::Nothing, 0), GameNow::Shown, at(60_100));
+        assert_eq!(states.progress(), None);
+
+        // A game that ends before its first picture leaves no bar behind.
+        states.starts_from_one(false);
+        states.follow(None, GameNow::Gone, at(61_000));
+        assert_eq!(states.progress(), None);
+    }
+
+    #[test]
+    fn the_bar_shows_the_blocks_that_are_written() {
+        let step = |done| {
+            Some(StateStep {
+                work: StateWork::Saving,
+                done,
+                all: 8,
+            })
+        };
+        let mut states = GameStates::default();
+        let now = Instant::now();
+        let (_answer, saved) = mpsc::channel();
+        states.saving = Some((1, saved));
+        let mut shown = |step| {
+            states.follow(step, GameNow::Shown, now);
+            states.progress().map(StateProgress::text)
+        };
+        assert_eq!(shown(None).as_deref(), Some("Salvando 0%"));
+        assert_eq!(shown(step(2)).as_deref(), Some("Salvando 25%"));
+        assert_eq!(shown(step(8)).as_deref(), Some("Salvando 99%"));
+        states.saving = None;
+        let over = StateStep {
+            work: StateWork::Nothing,
+            done: 0,
+            all: 0,
+        };
+        states.follow(Some(over), GameNow::Shown, now);
+        assert_eq!(states.progress(), None);
     }
 
     #[test]

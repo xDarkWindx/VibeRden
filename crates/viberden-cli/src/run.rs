@@ -152,7 +152,7 @@ use crate::host_romfs::HostDirRomFsStorage;
 use crate::host_sd_fs::{HostSaveDataBackend, HostSdFs};
 use crate::inspect::load_keyset_from_path;
 use crate::replay::format_build_info_line;
-use crate::save_state::{SaveStates, StateSession};
+use crate::save_state::{SaveStates, StateSession, TellWindow};
 use crate::session_log::{
     ExitMarker, FrametimeSample, HealthSummary, SessionLogWriter, resolve_log_selection,
     write_service_gaps_json,
@@ -21076,6 +21076,14 @@ impl LiveInputHub {
         }
     }
 
+    /// Tells the frontend how far a save state is. Only the window with a picture of its own has the
+    /// writer here; with `--frame-tcp` it belongs to the presenter, and the frontend shows no number.
+    fn report_state_step(&mut self, step: crate::save_state::StateStep) {
+        if let Some(writer) = self.telemetry_writer.as_mut() {
+            let _ = writer.send_state_step(step);
+        }
+    }
+
     /// Tells the frontend when the title misses something new of the firmware.
     fn report_firmware_gaps(&mut self) {
         if let Some((gaps, has_firmware, told)) = self.live.firmware_gaps.as_mut()
@@ -22368,6 +22376,13 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     )?;
     let platform_facts = booted.kernel.platform();
     let states = Arc::clone(&opts.states);
+    let tell_window = opts.live_input.clone().map(|hub| -> TellWindow {
+        Arc::new(move |step| {
+            if let Ok(mut hub) = hub.lock() {
+                hub.report_state_step(step);
+            }
+        })
+    });
     let state_session = StateSession::new(
         Arc::clone(host),
         Arc::clone(&booted.nvdrv_state),
@@ -22379,6 +22394,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             memory_bytes: dram_bytes,
             ..StateInfo::default()
         },
+        tell_window,
     );
     let core_count = booted.kernel.scheduler().core_count().max(1);
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;

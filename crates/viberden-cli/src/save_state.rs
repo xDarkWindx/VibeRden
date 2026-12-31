@@ -14,11 +14,11 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use viberden_hos::cut::{CutDesk, GuestCut, StateTarget};
 use viberden_hos::services::nvdrv::{NvDrvState, restore_gpu_channels, save_gpu_channels};
@@ -37,6 +37,89 @@ const LAND_ROUNDS: usize = 8;
 
 /// Threads that pack memory. No core of the guest runs meanwhile.
 const PACKERS: usize = 8;
+
+/// How often the window hears how far a state is.
+const TELL_EVERY: Duration = Duration::from_millis(50);
+
+/// What is being done with a state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateWork {
+    Nothing,
+    Saving,
+    Loading,
+}
+
+/// How far that is, in blocks of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateStep {
+    pub(crate) work: StateWork,
+    pub(crate) done: u32,
+    pub(crate) all: u32,
+}
+
+/// Brings a step to the window.
+pub(crate) type TellWindow = Arc<dyn Fn(StateStep) + Send + Sync>;
+
+/// Blocks that are done, counted by the threads that do them. Only shown, so an old value does no
+/// harm.
+#[derive(Debug, Default)]
+struct BlockCount {
+    done: AtomicU32,
+    all: AtomicU32,
+    is_over: AtomicBool,
+}
+
+impl BlockCount {
+    fn expect(&self, blocks: usize) {
+        let blocks = u32::try_from(blocks).unwrap_or(u32::MAX);
+        self.all.store(blocks, Ordering::Relaxed);
+    }
+
+    fn one_more(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Tells the window how far a state is until this is dropped. Whoever works on the state only counts:
+/// the game stands still meanwhile, and nothing else would send anything.
+struct Teller(Arc<BlockCount>);
+
+impl Teller {
+    fn new(work: StateWork, tell: Option<TellWindow>) -> Self {
+        let count = Arc::new(BlockCount::default());
+        if let Some(tell) = tell {
+            let count = Arc::clone(&count);
+            let told = thread::Builder::new()
+                .name(String::from("viberden-state-progress"))
+                .spawn(move || {
+                    while !count.is_over.load(Ordering::Acquire) {
+                        tell(StateStep {
+                            work,
+                            done: count.done.load(Ordering::Relaxed),
+                            all: count.all.load(Ordering::Relaxed),
+                        });
+                        thread::sleep(TELL_EVERY);
+                    }
+                    tell(StateStep {
+                        work: StateWork::Nothing,
+                        done: 0,
+                        all: 0,
+                    });
+                });
+            // The state matters more than the bar.
+            if let Err(err) = told {
+                eprintln!("[SaveState] no progress for the window: {err}");
+            }
+        }
+        Self(count)
+    }
+}
+
+impl Drop for Teller {
+    fn drop(&mut self) {
+        self.0.is_over.store(true, Ordering::Release);
+    }
+}
 
 /// What was written, for the log.
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +165,8 @@ pub(crate) struct StateSession {
     nvdrv: Arc<Mutex<NvDrvState>>,
     info: StateInfo,
     cuts: Arc<CutDesk>,
+    /// The window, if there is one that shows how far a state is.
+    tell: Option<TellWindow>,
 }
 
 impl std::fmt::Debug for StateSession {
@@ -97,12 +182,14 @@ impl StateSession {
         host: Arc<CliHostMemory>,
         nvdrv: Arc<Mutex<NvDrvState>>,
         info: StateInfo,
+        tell: Option<TellWindow>,
     ) -> Self {
         Self {
             host,
             nvdrv,
             info,
             cuts: Arc::default(),
+            tell,
         }
     }
 
@@ -156,6 +243,7 @@ impl StateSession {
         answer: SyncSender<Result<SavedState, String>>,
     ) -> Result<JoinHandle<()>, FileError> {
         let started = Instant::now();
+        let teller = Teller::new(StateWork::Saving, self.tell.clone());
         let gpu = save_gpu_channels(&self.nvdrv)?;
         self.land()?;
         // What the GPU finished until here is news for the threads that wait for it.
@@ -175,6 +263,8 @@ impl StateSession {
         };
         let memory_bytes = in_use.iter().map(|(_, len)| len.get()).sum();
         let state_bytes = state.len();
+        let pieces = pieces(&in_use);
+        teller.0.expect(pieces.len());
 
         // With little memory to spare the game stands still until the disk took most of it.
         let spare = probe_host_system_info().ram_avail_bytes / 2;
@@ -183,7 +273,7 @@ impl StateSession {
         let writer = thread::Builder::new()
             .name(String::from("viberden-state-file"))
             .spawn(move || {
-                let written = write_file(&path, &info, &state, &packed);
+                let written = write_file(&path, &info, &state, &packed, &teller.0);
                 // Whoever still packs learns from this that there is no use in it.
                 drop(packed);
                 let saved = written.map(|(file_bytes, still_ms)| SavedState {
@@ -195,8 +285,9 @@ impl StateSession {
                     total_ms: started.elapsed().as_millis(),
                 });
                 let _ = answer.send(saved.map_err(|err| err.to_string()));
+                drop(teller);
             })?;
-        pack_memory(&self.host, &in_use, &tx);
+        pack_memory(&self.host, &pieces, &tx);
         let still_ms = started.elapsed().as_millis();
         let _ = tx.send(Ok(Packed::All { still_ms }));
         Ok(writer)
@@ -212,6 +303,7 @@ fn write_file(
     info: &StateInfo,
     state: &[u8],
     packed: &Receiver<Result<Packed, FileError>>,
+    count: &BlockCount,
 ) -> Result<(u64, u128), FileError> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
@@ -224,7 +316,10 @@ fn write_file(
         let mut stood_still = None;
         for part in packed {
             match part? {
-                Packed::Memory(block) => file.put(&block)?,
+                Packed::Memory(block) => {
+                    file.put(&block)?;
+                    count.one_more();
+                }
                 Packed::All { still_ms } => stood_still = Some(still_ms),
             }
         }
@@ -360,13 +455,13 @@ fn pieces(in_use: &[(GuestPAddr, ByteLen)]) -> Vec<(GuestPAddr, usize)> {
 /// Packs the memory and hands it over in any order. An error goes the same way.
 fn pack_memory(
     host: &CliHostMemory,
-    in_use: &[(GuestPAddr, ByteLen)],
+    pieces: &[(GuestPAddr, usize)],
     out: &SyncSender<Result<Packed, FileError>>,
 ) {
-    let (pieces, next) = (pieces(in_use), AtomicUsize::new(0));
+    let next = AtomicUsize::new(0);
     thread::scope(|scope| {
         for _ in 0..PACKERS {
-            let (pieces, next) = (&pieces, &next);
+            let next = &next;
             scope.spawn(move || {
                 let mut bytes = vec![0; BLOCK_BYTES];
                 while let Some(&(at, len)) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -443,7 +538,8 @@ impl StateToLoad {
         self.check(&session.info)?;
         let mut load = || -> Result<_, FileError> {
             let started = Instant::now();
-            let (state, gpu, process_ms) = self.fill_memory(&session.host, || {
+            let teller = Teller::new(StateWork::Loading, session.tell.clone());
+            let (state, gpu, process_ms) = self.fill_memory(&session.host, &teller.0, || {
                 let state = (self.file).read_all(BlockKind::State, &mut File::open(&self.path)?)?;
                 let mut r = StateReader::new(&state)?;
                 machine.restore_state(&mut r)?;
@@ -476,10 +572,12 @@ impl StateToLoad {
     fn fill_memory<T>(
         &self,
         host: &CliHostMemory,
+        count: &BlockCount,
         meanwhile: impl FnOnce() -> Result<T, FileError>,
     ) -> Result<T, FileError> {
         let mut entries: Vec<_> = self.file.blocks(BlockKind::Memory).collect();
         entries.sort_by_key(|entry| !entry.is_zero());
+        count.expect(entries.iter().filter(|entry| !entry.is_zero()).count());
         let next = AtomicUsize::new(0);
         let fill = || -> Result<(), FileError> {
             let mut input = File::open(&self.path)?;
@@ -494,6 +592,9 @@ impl StateToLoad {
                 let (at, len) = (GuestPAddr::new(entry.address), entry.len.into());
                 (host.restore_physical_bytes(at, ByteLen::new(len), memory))
                     .map_err(|err| StateError::Changed(format!("the memory ({err})")))?;
+                if memory.is_some() {
+                    count.one_more();
+                }
             }
             Ok(())
         };
@@ -549,13 +650,15 @@ mod tests {
             (GuestPAddr::new(12 << 20), ByteLen::new(8 << 20)),
         ];
         let (tx, packed) = sync_channel(1 << 10);
-        pack_memory(host, &in_use, &tx);
+        pack_memory(host, &pieces(&in_use), &tx);
         if is_complete {
             tx.send(Ok(Packed::All { still_ms: 3 })).unwrap();
         }
         drop(tx);
-        let (bytes, still_ms) = write_file(path, &info(), b"the state", &packed)?;
+        let count = BlockCount::default();
+        let (bytes, still_ms) = write_file(path, &info(), b"the state", &packed, &count)?;
         assert_eq!(still_ms, 3);
+        assert_eq!(count.done.into_inner(), 18);
         Ok(bytes)
     }
 
@@ -588,7 +691,11 @@ mod tests {
 
         let state = StateToLoad::open(&path).unwrap();
         assert_eq!(state.file.info.title, 7);
-        state.fill_memory(&after, || Ok(())).unwrap();
+        let count = BlockCount::default();
+        state.fill_memory(&after, &count, || Ok(())).unwrap();
+        // The bar goes with what is read, not with the zeros: the 3 MiB lie in four of the blocks.
+        let (done, all) = (count.done.into_inner(), count.all.into_inner());
+        assert_eq!((done, all), (6, 6));
         let mut expected = all_of(&before);
         expected[..0x3000].fill(0);
         expected[22 << 20..(22 << 20) + 64].fill(0xDD);
@@ -599,7 +706,11 @@ mod tests {
         damaged[2000] ^= 1;
         fs::write(&path, damaged).unwrap();
         let broken = StateToLoad::open(&path).unwrap();
-        assert!(broken.fill_memory(&after, || Ok(())).is_err());
+        assert!(
+            broken
+                .fill_memory(&after, &BlockCount::default(), || Ok(()))
+                .is_err()
+        );
         fs::remove_dir_all(&folder).unwrap();
     }
 }

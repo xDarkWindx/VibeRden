@@ -19,8 +19,8 @@ use viberden_theme::{
     DIAG_GUEST_DEBUG, DIAG_VERIFY, GamepadLayout, GamepadSlot, GuiCpuBackend, GuiLogLevel,
     GuiSettings, KeyAction, LOG_GROUP_CPU, LOG_GROUP_FS, LOG_GROUP_GPU, LOG_GROUP_HOS,
     LOG_GROUP_MEMORY, LOG_GROUP_SHADERS, LibraryViewMode, MAX_GAMEPAD_DEADZONE_PCT,
-    MAX_LOG_WINDOW_SECS, MIN_GAMEPAD_DEADZONE_PCT, MIN_LOG_WINDOW_SECS, ThemeCatalog,
-    default_key_bindings, is_memory_layout_compatible_choice,
+    MAX_LOG_WINDOW_SECS, MIN_GAMEPAD_DEADZONE_PCT, MIN_LOG_WINDOW_SECS, OverlayAnchor,
+    ThemeCatalog, default_key_bindings, is_memory_layout_compatible_choice,
 };
 use viberden_types::Platform;
 
@@ -1113,6 +1113,31 @@ fn render_appearance_section(
             {
                 actions.save_settings = true;
             }
+            ui.end_row();
+
+            ui.label("Progresso de Save/Load State:");
+            ui.horizontal(|ui| {
+                let shown = &mut settings.show_state_overlay;
+                let mut changed = ui.checkbox(shown, "Mostrar em tela cheia").changed();
+                let corners = [
+                    (OverlayAnchor::TopLeft, "Canto superior esquerdo"),
+                    (OverlayAnchor::TopRight, "Canto superior direito"),
+                    (OverlayAnchor::BottomLeft, "Canto inferior esquerdo"),
+                    (OverlayAnchor::BottomRight, "Canto inferior direito"),
+                ];
+                let corner = &mut settings.state_overlay_corner;
+                let name = (corners.iter()).find(|(anchor, _)| anchor == corner);
+                ui.add_enabled_ui(settings.show_state_overlay, |ui| {
+                    egui::ComboBox::from_id_salt("state_overlay_corner")
+                        .selected_text(name.map_or(corner.id(), |(_, name)| name))
+                        .show_ui(ui, |ui| {
+                            for (anchor, name) in corners {
+                                changed |= ui.selectable_value(corner, anchor, name).changed();
+                            }
+                        });
+                });
+                actions.save_settings |= changed;
+            });
             ui.end_row();
 
             ui.label("Pasta de Temas Extras:");

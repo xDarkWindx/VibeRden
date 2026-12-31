@@ -14,6 +14,8 @@
 //! - Outbound `VRSH` (36 bytes): `magic[4] = b"VRSH"`, `building: u32`, `built: u64`, zeros.
 //! - Outbound `VRFW` (36 bytes): `magic[4] = b"VRFW"`, `missing: u32` (`FirmwareGaps` bits),
 //!   `has_firmware: u32`, zeros.
+//! - Outbound `VRSP` (36 bytes): `magic[4] = b"VRSP"`, `work: u32` (`0` nothing, `1` saving, `2` loading
+//!   a save state), `done: u32` and `all: u32` blocks, zeros.
 //! - Inbound `VRLC`: see [`viberden_session::LiveControl`].
 
 use std::io::{self, Read, Write};
@@ -74,6 +76,23 @@ pub(crate) fn encode_vrfw(missing: u32, has_firmware: bool) -> [u8; VRFR_HEADER_
     out[0..4].copy_from_slice(b"VRFW");
     out[4..8].copy_from_slice(&missing.to_le_bytes());
     out[8..12].copy_from_slice(&u32::from(has_firmware).to_le_bytes());
+    out
+}
+
+/// Encodes a `VRSP` packet: how far a save state is.
+#[must_use]
+pub(crate) fn encode_vrsp(step: crate::save_state::StateStep) -> [u8; VRFR_HEADER_SIZE] {
+    use crate::save_state::StateWork;
+    let work: u32 = match step.work {
+        StateWork::Nothing => 0,
+        StateWork::Saving => 1,
+        StateWork::Loading => 2,
+    };
+    let mut out = [0u8; VRFR_HEADER_SIZE];
+    out[0..4].copy_from_slice(b"VRSP");
+    out[4..8].copy_from_slice(&work.to_le_bytes());
+    out[8..12].copy_from_slice(&step.done.to_le_bytes());
+    out[12..16].copy_from_slice(&step.all.to_le_bytes());
     out
 }
 
@@ -967,6 +986,11 @@ impl FrameStreamWriter {
         self.send_metadata(&encode_vrvm(vram))
     }
 
+    /// Sends a `VRSP` packet. Returns `true` when the socket accepted it.
+    pub(crate) fn send_state_step(&mut self, step: crate::save_state::StateStep) -> bool {
+        !self.disconnect.is_disconnected() && self.send_metadata(&encode_vrsp(step))
+    }
+
     /// Sends a `VRFW` packet. Returns `true` when the socket accepted it.
     pub(crate) fn send_firmware_gaps(&mut self, missing: u32, has_firmware: bool) -> bool {
         !self.disconnect.is_disconnected()
@@ -1378,6 +1402,18 @@ mod tests {
             reused: 7,
         });
         assert_eq!(&packet[..16], b"VRSH\x03\0\0\0\x02\0\0\0\x01\0\0\0");
+        assert!(packet[16..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn state_step_packet_layout() {
+        use crate::save_state::{StateStep, StateWork};
+        let packet = encode_vrsp(StateStep {
+            work: StateWork::Loading,
+            done: 3,
+            all: 0x0102,
+        });
+        assert_eq!(&packet[..16], b"VRSP\x02\0\0\0\x03\0\0\0\x02\x01\0\0");
         assert!(packet[16..].iter().all(|b| *b == 0));
     }
 

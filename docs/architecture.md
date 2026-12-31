@@ -2367,13 +2367,19 @@ Um save state permite continuar com entradas novas. Não altera `.vrtrace` v1.
 - **Tipos:** `#[derive(SaveState)]` guarda campo a campo. `#[state(skip|host|shared|in_place)]` declara o que é da
   máquina, compartilhado ou mudado no lugar. O arquivo leva o desenho de cada tipo, e só o que mudou de forma recusa
   a carga, com o nome do tipo.
-- **Arquivo (`VRSTATE`, versão 2):** blocos de 1 MiB em LZ4, com índice e soma no fim. Oito threads compactam e leem. O jogo
+- **Arquivo (`VRSTATE`, versão 2):** blocos de 1 MiB em LZ4, com índice e soma no fim. Oito threads compactam. O jogo
   anda de novo assim que a RAM está compactada, e outra thread termina o disco.
 - **Carga:** abre uma sessão nova do mesmo título, versão e memória, e troca o processo antes da primeira instrução. Depois
   guarda a sessão de novo e compara com o arquivo: `[SaveState] loaded: … not_the_same=none` no log é a prova, e um campo
   diferente aparece pelo nome.
+- **Leitura:** todas as threads da máquina leem e desempacotam, primeiro os blocos de zeros, enquanto a thread da sessão repõe
+  o processo.
+- **Progresso (`VRSP`):** quem grava ou lê só conta blocos; uma thread que vive durante o trabalho manda a conta à GUI a cada
+  50 ms (`Teller`). Na carga só a leitura é contada: a abertura e o primeiro quadro são estimados pelo tempo
+  (`states.rs`, `Loading`). Aparece na barra de baixo e, em tela cheia, num canto (`show_state_overlay`, `state_overlay_corner`).
 - **O que uma carga refaz** é o que custa tempo: arquivos do jogo e dispositivo Vulkan abrem ao mesmo tempo que o resto, e as
-  texturas do heap são decodificadas em threads próprias enquanto a seguinte é lida (`heap_decoders.rs`).
+  texturas do heap são decodificadas em threads próprias, que também leem os bytes e devolvem os buffers para as próximas (`heap_decoders.rs`,
+  `spare_buffers.rs`). Os pipelines do driver ficam num arquivo por jogo: um arquivo só, de todos os jogos, custava 0,8 s.
 
 **O que falta em relação ao desenho abaixo:** 32 bits e um núcleo só; vínculo com o save normal do jogador (item 4);
 carga dentro do mesmo processo, que aproveitaria JIT, texturas e dispositivo; checkpoints em RAM; totais de `ZPass`;

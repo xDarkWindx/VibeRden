@@ -902,6 +902,33 @@ pub enum OverlayAnchor {
     BottomRight,
 }
 
+impl OverlayAnchor {
+    const IDS: [(Self, &'static str); 8] = [
+        (Self::TopLeft, "topLeft"),
+        (Self::Top, "top"),
+        (Self::TopRight, "topRight"),
+        (Self::Left, "left"),
+        (Self::Right, "right"),
+        (Self::BottomLeft, "bottomLeft"),
+        (Self::Bottom, "bottom"),
+        (Self::BottomRight, "bottomRight"),
+    ];
+
+    /// Its name in themes and settings.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        let named = Self::IDS.iter().find(|(anchor, _)| *anchor == self);
+        named.map_or("topLeft", |(_, id)| id)
+    }
+
+    /// The anchor with that name.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        let named = Self::IDS.iter().find(|(_, known)| *known == id);
+        named.map(|(anchor, _)| *anchor)
+    }
+}
+
 /// Position of the FPS graph inside the overlay (`THEMES.md §8`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GraphPosition {

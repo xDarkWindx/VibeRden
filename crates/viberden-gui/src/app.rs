@@ -40,7 +40,8 @@ use crate::settings_ui::{
 };
 use crate::skin::{Skin, style_from_sheet};
 use crate::standard_view::{RunningInput, StandardCommand, show_running_view, show_standard_view};
-use crate::states::{GameStates, StateCommand};
+use crate::state_bar::show_state_card;
+use crate::states::{GameNow, GameStates, StateCommand};
 use crate::themed_view::{
     ThemedCommand, ThemedInput, ThemedState, drag_window, draws_close_button, resize_by_edges,
     show_running_bar, show_themed_view, themed_layout, toggle_maximized, window_buttons,
@@ -53,6 +54,8 @@ const FULLSCREEN_HINT: std::time::Duration = std::time::Duration::from_secs(3);
 /// before it shows the window, which then stays white until the mouse moves over it.
 const STARTUP_REPAINT: std::time::Duration = std::time::Duration::from_secs(2);
 const STARTUP_REPAINT_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+/// Keeps the bar of a save state moving while the game shows nothing new.
+const STATE_REPAINT: std::time::Duration = std::time::Duration::from_millis(33);
 /// An idle window still draws at this pace, for its clock and to recover a lost first picture.
 const IDLE_REPAINT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -588,6 +591,7 @@ impl VibeRdenApp {
                 Some(path) => {
                     self.runner.set_next_state(path);
                     self.restart_game(ctx);
+                    self.states.starts_from_one(self.runner.is_stopping());
                 }
                 None => {
                     let place = place.saturating_add(1);
@@ -599,7 +603,21 @@ impl VibeRdenApp {
 
     /// Save states by key, unless the player gave the key to the controller, and what came of the
     /// last one.
-    fn follow_states(&mut self, ctx: &egui::Context) {
+    fn follow_states(&mut self, ctx: &egui::Context, telemetry: &crate::runner::LiveTelemetry) {
+        let game = if self.runner.is_stopping() {
+            GameNow::Ending
+        } else if !self.runner.is_running() {
+            GameNow::Gone
+        } else if telemetry.frame_num == 0 {
+            GameNow::Starting
+        } else {
+            GameNow::Shown
+        };
+        self.states
+            .follow(telemetry.state_step, game, std::time::Instant::now());
+        if self.states.progress().is_some() {
+            ctx.request_repaint_after(STATE_REPAINT);
+        }
         match self.states.poll() {
             Some(Ok(_)) => self.look_for_states(),
             Some(Err(err)) => self.status_banner = Some(format!("O estado não foi salvo: {err}")),
@@ -813,6 +831,9 @@ impl VibeRdenApp {
         );
         self.active_runtime = Some(runtime);
         self.play(play_key(&game));
+        if from_state {
+            self.states.starts_from_one(self.runner.is_stopping());
+        }
     }
 
     fn handle_game_menu(&mut self, idx: usize, action: GameMenuAction, ctx: &egui::Context) {
@@ -1385,7 +1406,7 @@ impl eframe::App for VibeRdenApp {
         let use_emuamp = self.settings.ui_theme == "emuamp" && self.catalog.get("emuamp").is_some();
         let live_before = live_control(&self.runtime_settings);
         self.follow_fullscreen(ctx);
-        self.follow_states(ctx);
+        self.follow_states(ctx, &telemetry);
         let playing = self.runner.is_running() || self.runner.is_stopping();
         let alone = self.fullscreen.filter(|_| playing);
         let video_rect = if let Some(since) = alone {
@@ -1420,6 +1441,14 @@ impl eframe::App for VibeRdenApp {
                 &telemetry,
                 self.settings.active_log_badge().as_deref(),
             );
+        }
+        // In the window the status line has it.
+        if self.settings.show_state_overlay
+            && alone.is_some()
+            && let Some(video) = video_rect
+            && let Some(progress) = self.states.progress()
+        {
+            show_state_card(ctx, video, self.settings.state_overlay_corner, progress);
         }
         if self.show_console_log {
             show_log_window(ctx, &mut self.show_console_log, &self.runner.log_lines);

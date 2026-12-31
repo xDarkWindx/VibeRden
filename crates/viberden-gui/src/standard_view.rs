@@ -18,7 +18,8 @@ use crate::library::{GameEntry, format_size, platform_label};
 use crate::nine_slice::{paint_contained_art, to_color32};
 use crate::runner::{CliRunner, LiveTelemetry, RuntimeSettings};
 use crate::settings_ui::library_view_label;
-use crate::states::GameStates;
+use crate::state_bar::{BAR_ROOM, show_state_bar};
+use crate::states::{GameStates, StateProgress};
 use crate::themed_view::browse_keys;
 
 const GRID_GAP: f32 = 12.0;
@@ -953,13 +954,9 @@ fn render_bottom_status_bar(
 
 pub(crate) const STATES_HINT: &str = "Salva o jogo neste instante, ou volta para um instante salvo";
 
-/// The button of the save states, which says when one is being written.
-pub(crate) const fn states_label(states: &GameStates) -> &'static str {
-    if states.is_saving() {
-        "Salvando..."
-    } else {
-        "Estados"
-    }
+/// The button of the save states, which says how far one is where there is no bar for that.
+pub(crate) fn states_label(states: &GameStates) -> String {
+    (states.progress()).map_or_else(|| String::from("Estados"), StateProgress::text)
 }
 
 fn bar_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
@@ -993,8 +990,7 @@ fn render_status_left(
         live.push(toggle_dock(runtime));
     }
     if running.runner.is_running() {
-        let label = states_label(running.states);
-        let button = bar_button(ui, label, pal.text).on_hover_text(STATES_HINT);
+        let button = bar_button(ui, "Estados", pal.text).on_hover_text(STATES_HINT);
         states_menu(ui, &button, running.states, &mut live);
     }
     if bar_button(
@@ -1023,6 +1019,19 @@ fn render_status_left(
         let warn = Color32::from_rgb(245, 195, 70);
         ui.add(line(RichText::new(shaders).size(12.0).strong(), warn))
             .on_hover_text("O jogo pode engasgar enquanto shaders novos são compilados");
+    }
+    if let Some(progress) = running.states.progress() {
+        // In the middle of what is left, or without the bar where that is not enough.
+        let spare = ui.available_width() - BAR_ROOM;
+        if spare >= 0.0 {
+            ui.add_space(spare / 2.0);
+            show_state_bar(ui, progress, [pal.text, pal.accent, pal.border], 1.0);
+        } else {
+            ui.add(line(
+                RichText::new(progress.text()).small().strong(),
+                pal.text,
+            ));
+        }
     }
     actions.extend(live.into_iter().map(StandardCommand::Live));
 }
@@ -1059,7 +1068,7 @@ fn render_status_right(
             ui.add(line(small(size), pal.muted))
                 .on_hover_text("Resolução em que o jogo desenha");
         }
-    } else {
+    } else if running.states.progress().is_none() {
         ui.add(line(small(String::from("Carregando")), pal.muted));
     }
 }

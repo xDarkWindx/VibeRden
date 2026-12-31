@@ -61,7 +61,7 @@ pub(crate) fn show_floating_overlay(
 }
 
 /// Point of `video` the card hangs from and which corner of the card touches it.
-fn anchor_in(video: Rect, anchor: OverlayAnchor, margin: f32) -> (Align2, Pos2) {
+pub(crate) fn anchor_in(video: Rect, anchor: OverlayAnchor, margin: f32) -> (Align2, Pos2) {
     let align = match anchor {
         OverlayAnchor::TopLeft => Align2::LEFT_TOP,
         OverlayAnchor::Top => Align2::CENTER_TOP,

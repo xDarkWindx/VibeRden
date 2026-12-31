@@ -142,6 +142,7 @@ impl Maxwell3dVkSession {
     #[track_caller]
     pub(super) fn end_active_render_pass(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         self.active_pass_fast = None;
+        self.deferred_fragment_barrier = false;
         if self.active_render_pass.take().is_some() {
             self.zpass.end_query(dev, cb);
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.
@@ -208,21 +209,48 @@ impl Maxwell3dVkSession {
         }
     }
 
-    /// Honors a guest 3D barrier (`WAIT_FOR_IDLE`, `FRAGMENT_BARRIER`, `TILED_CACHE_BARRIER`) by
-    /// ending any active render pass so subsequent draws observe prior attachment writes.
-    pub(crate) fn record_graphics_barrier(&mut self) -> Res<()> {
-        if self.active_render_pass.is_none() {
-            return Ok(());
+    /// Honors a guest 3D barrier (`WAIT_FOR_IDLE` or `FRAGMENT_BARRIER`). `FRAGMENT_BARRIER` is
+    /// deferred until a subsequent draw in the same pass actually samples an active attachment or
+    /// depends on shader stores; `WAIT_FOR_IDLE` closes any open pass and publishes pending writes.
+    pub(crate) fn record_graphics_barrier(&mut self, kind: super::GraphicsBarrierKind) -> Res<()> {
+        match kind {
+            super::GraphicsBarrierKind::Fragment => {
+                if self.active_render_pass.is_some()
+                    || self.gfx_wrote_general_surface
+                    || !self.gfx_dirty_ssbos.is_empty()
+                {
+                    self.deferred_fragment_barrier = true;
+                }
+                Ok(())
+            }
+            super::GraphicsBarrierKind::WaitForIdle => {
+                self.deferred_fragment_barrier = false;
+                let has_pending_writes = !self.cp_dirty_surfaces.is_empty()
+                    || !self.cp_dirty_ssbos.is_empty()
+                    || self.cp_dirty_any_inline
+                    || self.gfx_wrote_general_surface
+                    || !self.gfx_dirty_ssbos.is_empty()
+                    || !self.writes_unseen_by_draws.0.is_empty();
+                if self.active_render_pass.is_none() && !has_pending_writes {
+                    return Ok(());
+                }
+                if let Some(cb) = self.pending_cb {
+                    let dev = {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (_, dev) = dev_handles(ctx)?;
+                        dev.clone()
+                    };
+                    if self.active_render_pass.is_some() {
+                        super::resident_draw::record_rp_end_cause(0);
+                        self.end_active_render_pass(&dev, cb);
+                    }
+                    if has_pending_writes {
+                        self.flush_pending_cp_barriers_all(&dev, cb);
+                    }
+                }
+                Ok(())
+            }
         }
-        if let Some(cb) = self.pending_cb {
-            let dev = {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (_, dev) = dev_handles(ctx)?;
-                dev.clone()
-            };
-            self.end_active_render_pass(&dev, cb);
-        }
-        Ok(())
     }
 
     pub(super) fn apply_coherence_with_rollback_by_handle(
@@ -1008,7 +1036,7 @@ impl Maxwell3dVkSession {
         if has_cp {
             pending = (Stg::COMPUTE_SHADER, Acc::SHADER_WRITE);
         }
-        if self.gfx_wrote_general_surface {
+        if self.gfx_wrote_general_surface || !self.gfx_dirty_ssbos.is_empty() {
             pending.0 |= Stg::ALL_GRAPHICS;
             pending.1 |= Acc::SHADER_WRITE | self.capture_writes();
         }
@@ -1016,7 +1044,31 @@ impl Maxwell3dVkSession {
         self.cp_dirty_ssbos.clear();
         self.cp_dirty_any_inline = false;
         self.gfx_wrote_general_surface = false;
+        self.gfx_dirty_ssbos.clear();
         pending
+    }
+
+    /// Flushes pending write barriers needed before a graphics draw: always flushes compute,
+    /// storage-image, and unseen writes, while deferring per-SSBO graphics writes unless this draw
+    /// reads one of those dirty SSBOs via a non-RW path (VB/IB/UBO/indirect/texel/RO-SSBO).
+    pub(super) fn flush_pending_cp_barriers_for_draw(
+        &mut self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        non_rw_reads: &[u64],
+    ) {
+        let must_flush = !self.cp_dirty_surfaces.is_empty()
+            || !self.cp_dirty_ssbos.is_empty()
+            || self.cp_dirty_any_inline
+            || self.gfx_wrote_general_surface
+            || !self.writes_unseen_by_draws.0.is_empty()
+            || (!self.gfx_dirty_ssbos.is_empty()
+                && non_rw_reads
+                    .iter()
+                    .any(|id| self.gfx_dirty_ssbos.contains(id)));
+        if must_flush {
+            self.flush_pending_cp_barriers_all(dev, cb);
+        }
     }
 
     fn wait_for_writes(
@@ -1028,6 +1080,9 @@ impl Maxwell3dVkSession {
     ) {
         if writers.is_empty() {
             return;
+        }
+        if self.active_render_pass.is_some() {
+            super::resident_draw::record_rp_end_cause(1);
         }
         self.end_active_render_pass(dev, cb);
         let mem_bar = vk::MemoryBarrier::default()

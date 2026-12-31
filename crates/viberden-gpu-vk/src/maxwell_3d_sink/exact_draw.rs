@@ -632,10 +632,15 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.image.exact_clear(&cmd, bus)
     }
 
-    fn barrier(&mut self, _method: u16) -> Result<(), GpuExecError> {
-        if self.image.use_general_resident_layout() && self.image.worker.is_some() {
+    fn barrier(&mut self, method: u16) -> Result<(), GpuExecError> {
+        let Some(kind) = super::data_image_split::classify_graphics_barrier(method) else {
+            return Ok(());
+        };
+        if self.image.config.residency_mode != GpuResidencyMode::Exact
+            && self.image.worker.is_some()
+        {
             self.image
-                .send_async_worker_msg(WorkerMsg::GraphicsBarrier)?;
+                .send_async_worker_msg(WorkerMsg::GraphicsBarrier(kind))?;
         }
         Ok(())
     }

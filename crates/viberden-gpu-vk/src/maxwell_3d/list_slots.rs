@@ -324,6 +324,9 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             dev.clone()
         };
+        if self.active_render_pass.is_some() {
+            super::resident_draw::record_rp_end_cause(2);
+        }
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
         let dst = {
@@ -403,6 +406,9 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             dev.clone()
         };
+        if self.active_render_pass.is_some() {
+            super::resident_draw::record_rp_end_cause(2);
+        }
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
 
@@ -581,6 +587,9 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             dev.clone()
         };
+        if self.active_render_pass.is_some() {
+            super::resident_draw::record_rp_end_cause(2);
+        }
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
 

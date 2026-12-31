@@ -19,7 +19,7 @@ use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SL
 use viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSnapshot,
-    Maxwell3dSurfaceLayout, RENDER_REPORT_BYTES, RenderTest,
+    Maxwell3dSurfaceLayout, RENDER_REPORT_BYTES, RenderTest, maxwell3d_reg,
 };
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportWrite};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
@@ -62,7 +62,20 @@ use crate::fermi_2d_sink::{
 use crate::kepler_compute_sink::{
     ComputeDeviceLimits, ComputeImageContext, ComputeImageContextPerf, VkKeplerComputeSink,
 };
-use crate::maxwell_3d::{EarlyCopy, ListSnapshotSrc, Vk3dPerfAtomics, Vk3dPerfSnapshot};
+use crate::maxwell_3d::{
+    EarlyCopy, GraphicsBarrierKind, ListSnapshotSrc, Vk3dPerfAtomics, Vk3dPerfSnapshot,
+};
+
+/// Maps a Maxwell 3D barrier method word to a [`GraphicsBarrierKind`], returning `None` for
+/// `TILED_CACHE_BARRIER` (a Tegra on-chip tile-cache flush that is a no-op in Vulkan).
+#[inline]
+pub(super) const fn classify_graphics_barrier(method: u16) -> Option<GraphicsBarrierKind> {
+    match method {
+        maxwell3d_reg::TILED_CACHE_BARRIER => None,
+        maxwell3d_reg::FRAGMENT_BARRIER => Some(GraphicsBarrierKind::Fragment),
+        _ => Some(GraphicsBarrierKind::WaitForIdle),
+    }
+}
 use crate::maxwell_3d_state::{ListRestart, Maxwell3dSampleCount};
 use crate::{ValidationReport, VkBackendError};
 
@@ -190,6 +203,7 @@ enum ImageOpInner {
     },
     Barrier {
         op_seq: u64,
+        kind: GraphicsBarrierKind,
     },
     InlineCbufWritten {
         op_seq: u64,
@@ -1078,10 +1092,11 @@ impl SplitDataStage {
         ImageOp(ImageOpInner::ClearZPass { op_seq, counter })
     }
 
-    /// Prepares a `Barrier` op in stream order.
-    pub fn prepare_barrier(&mut self) -> ImageOp {
+    /// Prepares a `Barrier` op in stream order (`None` for no-op `TILED_CACHE_BARRIER`).
+    pub fn prepare_barrier(&mut self, method: u16) -> Option<ImageOp> {
+        let kind = classify_graphics_barrier(method)?;
         let op_seq = self.allocate_op_seq();
-        ImageOp(ImageOpInner::Barrier { op_seq })
+        Some(ImageOp(ImageOpInner::Barrier { op_seq, kind }))
     }
 
     /// Prepares a `ReadListSlots` op carrying a reply channel for synchronous SL-5 readback.
@@ -2261,9 +2276,12 @@ impl SplitImageStage {
                     }
                 }
             }
-            ImageOpInner::Barrier { .. } => {
-                if self.image.use_general_resident_layout() && self.image.worker.is_some() {
-                    self.image.send_async_worker_msg(WorkerMsg::GraphicsBarrier)
+            ImageOpInner::Barrier { kind, .. } => {
+                if self.image.config.residency_mode != GpuResidencyMode::Exact
+                    && self.image.worker.is_some()
+                {
+                    self.image
+                        .send_async_worker_msg(WorkerMsg::GraphicsBarrier(kind))
                 } else {
                     Ok(())
                 }
@@ -2589,9 +2607,12 @@ impl SplitImageStage {
                     }
                 }
             }
-            ImageOpInner::Barrier { .. } => {
-                if self.image.use_general_resident_layout() && self.image.worker.is_some() {
-                    self.image.send_async_worker_msg(WorkerMsg::GraphicsBarrier)
+            ImageOpInner::Barrier { kind, .. } => {
+                if self.image.config.residency_mode != GpuResidencyMode::Exact
+                    && self.image.worker.is_some()
+                {
+                    self.image
+                        .send_async_worker_msg(WorkerMsg::GraphicsBarrier(kind))
                 } else {
                     Ok(())
                 }

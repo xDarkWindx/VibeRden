@@ -10,8 +10,11 @@ use crate::resident_surfaces::{FxHashSet, ResidentSurfaceKey};
 /// Reads since the last barrier that a compute program waits behind.
 #[derive(Default)]
 pub(super) struct PendingReads {
-    /// Buffers that draws read, by content.
+    /// All buffers that draws read (including RW SSBOs, used for compute WAR hazards).
     draw_buffers: FxHashSet<u64>,
+    /// Buffers that draws read via non-RW paths (VB/IB/UBO/indirect/texel/RO-SSBO, used for
+    /// graphics SSBO write WAR hazards without serializing consecutive RW-SSBO draws).
+    draw_non_rw_buffers: FxHashSet<u64>,
     /// Draws may read any surface through the bindless heap.
     drew: bool,
     dispatch_buffers: FxHashSet<u64>,
@@ -25,9 +28,48 @@ pub(super) struct PendingReads {
 }
 
 impl PendingReads {
+    #[cfg(test)]
     pub(super) fn draw(&mut self, buffers: impl IntoIterator<Item = u64>) {
         self.drew = true;
-        self.draw_buffers.extend(buffers);
+        for buf in buffers {
+            self.draw_buffers.insert(buf);
+            self.draw_non_rw_buffers.insert(buf);
+        }
+    }
+
+    pub(super) fn draw_split(
+        &mut self,
+        all_buffers: impl IntoIterator<Item = u64>,
+        non_rw_buffers: impl IntoIterator<Item = u64>,
+    ) {
+        self.drew = true;
+        self.draw_buffers.extend(all_buffers);
+        self.draw_non_rw_buffers.extend(non_rw_buffers);
+    }
+
+    /// Whether any prior non-RW draw read, compute dispatch, or CPU copy may still be reading any
+    /// buffer in `buffers` (requiring a WAR barrier before a draw writes those SSBOs).
+    pub(super) fn has_non_rw_buffer_readers(
+        &self,
+        buffers: impl IntoIterator<Item = u64>,
+    ) -> bool {
+        if self.draw_non_rw_buffers.is_empty()
+            && self.dispatch_buffers.is_empty()
+            && self.copied_buffers.is_empty()
+        {
+            return false;
+        }
+        buffers.into_iter().any(|buf| {
+            self.draw_non_rw_buffers.contains(&buf)
+                || self.dispatch_buffers.contains(&buf)
+                || self.copied_buffers.contains(&buf)
+        })
+    }
+
+    /// Clears non-RW graphics buffer readers after `wait_for_ssbo_readers` drains them before
+    /// graphics shader writes.
+    pub(super) fn on_wait_for_ssbo_readers(&mut self) {
+        self.draw_non_rw_buffers.clear();
     }
 
     pub(super) fn dispatch<'a>(
@@ -86,6 +128,7 @@ impl PendingReads {
         }
         if stages.intersects(Stg::ALL_GRAPHICS | Stg::VERTEX_INPUT) {
             self.draw_buffers.clear();
+            self.draw_non_rw_buffers.clear();
             self.drew = false;
         }
         if stages.contains(Stg::COMPUTE_SHADER) {

@@ -41,7 +41,8 @@ use super::{
     TranslatedStage, VkMaxwell3dSinkConfig,
 };
 use crate::maxwell_3d::{
-    DirtySurfaceReadback, DrawKind, FusedDrawRequest, HandOverReq, HeapDrawInput, ListSnapshotSrc,
+    DirtySurfaceReadback, DrawKind, FusedDrawRequest, GraphicsBarrierKind, HandOverReq,
+    HeapDrawInput, ListSnapshotSrc,
     MAX_COLOR_ATTACHMENTS, MaxIndexScan, Maxwell3dClearColor, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup,
     Maxwell3dStorageImageInput, Maxwell3dTessellationStages, Maxwell3dTopology,
@@ -815,9 +816,8 @@ pub(super) enum WorkerMsg {
         evict_content_ids: Vec<u64>,
         clear_heap_bindings: bool,
     },
-    /// Guest 3D engine synchronization barrier (`WAIT_FOR_IDLE` / `FRAGMENT_BARRIER` /
-    /// `TILED_CACHE_BARRIER`) — closes any active render pass so subsequent draws see writes.
-    GraphicsBarrier,
+    /// Guest 3D engine synchronization barrier (`WAIT_FOR_IDLE` or `FRAGMENT_BARRIER`).
+    GraphicsBarrier(GraphicsBarrierKind),
     /// SL-5: snapshot `count` indirect list words into device-local slot `slot`.
     SnapshotListWordsAsync {
         target: ActiveSessionKey,
@@ -3985,9 +3985,9 @@ impl WorkerState {
                 };
                 let _ = reply.send(res);
             }
-            WorkerMsg::GraphicsBarrier => {
+            WorkerMsg::GraphicsBarrier(kind) => {
                 if let Some(session) = self.session.as_mut()
-                    && let Err(err) = session.record_graphics_barrier()
+                    && let Err(err) = session.record_graphics_barrier(kind)
                 {
                     let mut slot = self
                         .async_error
@@ -4593,7 +4593,11 @@ mod kind_name_tests {
 
     #[test]
     fn kind_name_is_the_name_of_the_variant() {
-        assert_eq!(WorkerMsg::GraphicsBarrier.kind_name(), "GraphicsBarrier");
+        assert_eq!(
+            WorkerMsg::GraphicsBarrier(crate::maxwell_3d::GraphicsBarrierKind::WaitForIdle)
+                .kind_name(),
+            "GraphicsBarrier"
+        );
         assert_eq!(
             WorkerMsg::EndSubmitEagerLand.kind_name(),
             "EndSubmitEagerLand"

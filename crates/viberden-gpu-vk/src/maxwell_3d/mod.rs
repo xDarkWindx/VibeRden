@@ -422,7 +422,35 @@ const fn finished_err() -> E {
 
 const LOCAL_PIPE_FAST_SLOTS: usize = 1024;
 const LOCAL_PIPE_FAST_MASK: usize = LOCAL_PIPE_FAST_SLOTS - 1;
-const SAMPLER_L1_SLOTS: usize = 32;
+const SAMPLER_L1_SLOTS: usize = 64;
+
+/// Kind of guest 3D engine synchronization barrier forwarded to the Vulkan session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphicsBarrierKind {
+    /// Full 3D wait-for-idle (`WAIT_FOR_IDLE`): ends any open pass and publishes shader writes.
+    WaitForIdle,
+    /// Fragment barrier (`FRAGMENT_BARRIER`): deferred until a subsequent draw in the same pass
+    /// actually depends on prior stores or samples an active attachment.
+    Fragment,
+}
+
+/// O(1) L1 cache entry for steady-state [`Maxwell3dVkSession::prepare_mip_chain_assemble`] hits.
+pub(super) struct MipChainL1Hit {
+    pub(super) slices: Arc<[MipChainSlice]>,
+    pub(super) bounds: (u64, u64),
+    pub(super) seen: u64,
+    pub(super) mip_levels: u32,
+    pub(super) array_layers: u32,
+    pub(super) cube_compatible: bool,
+    pub(super) view_key: (
+        vk::Format,
+        vk::ImageAspectFlags,
+        [vk::ComponentSwizzle; 4],
+        vk::ImageViewType,
+    ),
+    pub(super) image: vk::Image,
+    pub(super) view: vk::ImageView,
+}
 
 /// Compact per-`content_id` list of resident texture keys so content-ID evictions are O(1)
 /// instead of scanning every entry in `resident_textures`.
@@ -639,6 +667,8 @@ pub struct Maxwell3dVkSession {
     heap_images: HeapImages,
     feedback_copy_cache: CopyCache<FeedbackCopyKey, CachedFeedbackImage>,
     mip_chain_cache: CopyCache<MipChainCacheKey, CachedMipChainImage>,
+    mip_chain_l1: [Option<MipChainL1Hit>; 4],
+    mip_chain_l1_next: usize,
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
     cached_surface_snapshots: Option<(u64, SurfaceList)>,
@@ -652,6 +682,12 @@ pub struct Maxwell3dVkSession {
     cp_dirty_ssbos: FxHashSet<u64>,
     cp_dirty_any_inline: bool,
     gfx_wrote_general_surface: bool,
+    /// Resident SSBO content IDs written by graphics draws in the current pass/batch whose writes
+    /// have not yet been published by a barrier (allows consecutive RW-SSBO draws to share a pass).
+    gfx_dirty_ssbos: FxHashSet<u64>,
+    /// Deferred `FRAGMENT_BARRIER`: only closes the active pass when a later draw in the same pass
+    /// samples a bound attachment or follows shader stores.
+    deferred_fragment_barrier: bool,
     /// Writes that only dispatches have waited for.
     writes_unseen_by_draws: (vk::PipelineStageFlags, vk::AccessFlags),
     pending_reads: PendingReads,
@@ -917,6 +953,8 @@ impl Maxwell3dVkSession {
             heap_images: HeapImages::default(),
             feedback_copy_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
             mip_chain_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
+            mip_chain_l1: [None, None, None, None],
+            mip_chain_l1_next: 0,
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
             cached_surface_snapshots: None,
@@ -930,6 +968,8 @@ impl Maxwell3dVkSession {
             cp_dirty_ssbos: FxHashSet::default(),
             cp_dirty_any_inline: false,
             gfx_wrote_general_surface: false,
+            gfx_dirty_ssbos: FxHashSet::default(),
+            deferred_fragment_barrier: false,
             writes_unseen_by_draws: Default::default(),
             pending_reads: PendingReads::default(),
             pool,
@@ -1328,6 +1368,7 @@ impl Maxwell3dVkSession {
         for cached in self.feedback_copy_cache.remove_all(|_| true) {
             cached.fb.destroy(dev);
         }
+        self.mip_chain_l1 = [None, None, None, None];
         for cached in self.mip_chain_cache.remove_all(|_| true) {
             cached.fb.destroy(dev);
         }

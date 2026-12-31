@@ -248,6 +248,24 @@ impl Maxwell3dVkSession {
         copies: &mut Vec<MipChainCopy>,
     ) -> Res<(vk::Image, vk::ImageView)> {
         self.device_limits.check_view(req.view_type)?;
+        let want_view_key = (req.vk_format, req.aspect, req.swizzle, req.view_type);
+        // O(1) L1 hit: avoids 270-slice scans, surface lookups, and cache hashing when the same
+        // `Arc<[MipChainSlice]>` is sampled repeatedly across draws with no overlapping writes.
+        if self.deferred_rests.is_empty() && req.guest_levels.is_empty() {
+            let written = self.resident_surfaces.written();
+            for hit in self.mip_chain_l1.iter_mut().flatten() {
+                if Arc::ptr_eq(&hit.slices, req.slices)
+                    && hit.mip_levels == req.mip_levels
+                    && hit.array_layers == req.array_layers
+                    && hit.cube_compatible == req.cube_compatible
+                    && hit.view_key == want_view_key
+                    && !written.any_since(hit.seen, hit.bounds)
+                {
+                    hit.seen = written.now();
+                    return Ok((hit.image, hit.view));
+                }
+            }
+        }
         if !self.deferred_rests.is_empty() {
             for slice in req.slices.iter() {
                 if let Some(conv) = &slice.converted {
@@ -335,16 +353,33 @@ impl Maxwell3dVkSession {
                     .iter()
                     .all(|l| cached.holds(l.layer, l.mip, &LevelContent::Guest(l.content_id)))
             {
-                if let Some(last) = &mut cached.copied {
+                let bounds_opt = cached.copied.as_mut().map(|last| {
                     last.seen = written.now();
-                }
+                    (last.bounds, last.seen)
+                });
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
-                let view = cached.fb.get_or_create_view(
-                    dev,
-                    (req.vk_format, req.aspect, req.swizzle, req.view_type),
-                )?;
-                return Ok((cached.fb.image, view));
+                let view = cached.fb.get_or_create_view(dev, want_view_key)?;
+                let image = cached.fb.image;
+                if self.deferred_rests.is_empty()
+                    && req.guest_levels.is_empty()
+                    && let Some((bounds, seen)) = bounds_opt
+                {
+                    let slot = self.mip_chain_l1_next & 3;
+                    self.mip_chain_l1_next = self.mip_chain_l1_next.wrapping_add(1);
+                    self.mip_chain_l1[slot] = Some(super::MipChainL1Hit {
+                        slices: Arc::clone(req.slices),
+                        bounds,
+                        seen,
+                        mip_levels: req.mip_levels,
+                        array_layers: req.array_layers,
+                        cube_compatible: req.cube_compatible,
+                        view_key: want_view_key,
+                        image,
+                        view,
+                    });
+                }
+                return Ok((image, view));
             }
         } else {
             self.perf.wk_mc_misses.fetch_add(1, Ordering::Relaxed);
@@ -365,6 +400,9 @@ impl Maxwell3dVkSession {
             let heap = self.bindless_heap.as_ref();
             let in_heap = |kept: &CachedMipChainImage| is_in_heap(heap, &kept.fb);
             let evicted = (self.mip_chain_cache).insert(cache_key.clone(), chain, in_heap);
+            if !evicted.is_empty() {
+                self.mip_chain_l1 = [None, None, None, None];
+            }
             (self.perf.wk_mc_evicts).fetch_add(evicted.len() as u64, Ordering::Relaxed);
             (transient.pooled_feedback_images).extend(evicted.into_iter().map(|old| old.fb));
             self.note_kept_copies();

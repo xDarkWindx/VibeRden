@@ -1784,6 +1784,9 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
             let dev = dev.clone();
+            if self.active_render_pass.is_some() {
+                super::resident_draw::record_rp_end_cause(6);
+            }
             self.end_active_render_pass(&dev, cb);
         }
         let prof_haz_mask: u32;
@@ -1792,7 +1795,7 @@ impl Maxwell3dVkSession {
             // dispatch reads or writes a surface/SSBO dirtied by an earlier compute dispatch
             // (or binds the bindless heap while a compute-written surface is pending).
             let haz_inline = self.cp_dirty_any_inline;
-            let haz_gfx = self.gfx_wrote_general_surface;
+            let haz_gfx = self.gfx_wrote_general_surface || !self.gfx_dirty_ssbos.is_empty();
             let haz_heap = heap_set.is_some()
                 && !self.cp_dirty_surfaces.is_empty()
                 && self.bindless_heap.as_ref().is_some_and(|h| {

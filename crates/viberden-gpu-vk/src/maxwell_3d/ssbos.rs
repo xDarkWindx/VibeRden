@@ -580,11 +580,18 @@ impl ResidentSsboBuffers {
         }
     }
 
-    /// The buffers of guest memory that the draw to come reads as storage or constants.
-    pub(super) fn bound_contents(&self) -> impl Iterator<Item = u64> + '_ {
+    /// The buffers of guest memory that the draw to come reads as storage.
+    pub(super) fn bound_ssbo_contents(&self) -> impl Iterator<Item = u64> + '_ {
         self.draw_resident_bindings
             .iter()
-            .chain(self.draw_resident_ubos.iter())
+            .map(|&(_, _, content_id, ..)| content_id)
+            .filter(|&id| id != NULL_SSBO_CONTENT_ID && id != SCRATCH_SSBO_CONTENT_ID)
+    }
+
+    /// The buffers of guest memory that the draw to come reads as resident constants (UBOs).
+    pub(super) fn bound_ubo_contents(&self) -> impl Iterator<Item = u64> + '_ {
+        self.draw_resident_ubos
+            .iter()
             .map(|&(_, _, content_id, ..)| content_id)
             .filter(|&id| id != NULL_SSBO_CONTENT_ID && id != SCRATCH_SSBO_CONTENT_ID)
     }
@@ -613,6 +620,9 @@ impl ResidentSsboBuffers {
 
     #[inline]
     pub(super) fn buffer_for_content_id(&self, content_id: u64) -> Option<(vk::Buffer, u64)> {
+        if let Some(hit) = self.geom_buf_cache.get(content_id) {
+            return Some(hit);
+        }
         let buf = self.buffers.get(&content_id)?;
         Some((buf.entry.buffer, buf.entry.size_bytes))
     }

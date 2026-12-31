@@ -1794,7 +1794,7 @@ impl Maxwell3dVkSession {
             // dispatch reads or writes a surface/SSBO dirtied by an earlier compute dispatch
             // (or binds the bindless heap while a compute-written surface is pending).
             let haz_inline = self.cp_dirty_any_inline;
-            let haz_gfx = self.gfx_wrote_general_surface;
+            let haz_gfx = self.gfx_wrote_general_surface || !self.gfx_dirty_ssbos.is_empty();
             let haz_heap = heap_set.is_some()
                 && !self.cp_dirty_surfaces.is_empty()
                 && self.bindless_heap.as_ref().is_some_and(|h| {

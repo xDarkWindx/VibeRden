@@ -185,8 +185,10 @@ pub(super) struct ResidentDrawScratch {
     vbs: Vec<(u32, vk::Buffer, u64, u64)>,
     tex_uploads: Vec<FusedTexUpload>,
     ubo_gpu_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>,
-    /// The buffers of guest memory that the draw reads.
+    /// The buffers of guest memory that the draw reads (all bound SSBOs/UBOs/VB/IB/indirect/texels).
     read_buffers: Vec<u64>,
+    /// Subset of `read_buffers` read via non-RW paths (excludes SSBOs written by this draw).
+    non_rw_read_buffers: Vec<u64>,
     /// Reusable batch arrays for `vkCmdBindVertexBuffers2` coalescing (avoids 384-byte stack
     /// zero-initialization on every draw).
     vb_run_bufs: [vk::Buffer; 16],
@@ -1143,7 +1145,19 @@ impl Maxwell3dVkSession {
         let t_desc = self.perf.start_timer();
         scratch.ubo_gpu_copies.clear();
         scratch.read_buffers.clear();
-        (scratch.read_buffers).extend(self.resident_ssbos.bound_contents());
+        scratch.non_rw_read_buffers.clear();
+        for cid in self.resident_ssbos.bound_ssbo_contents() {
+            scratch.read_buffers.push(cid);
+            if req.written_ssbos.is_empty()
+                || !req.written_ssbos.iter().any(|&(wcid, ..)| wcid == cid)
+            {
+                scratch.non_rw_read_buffers.push(cid);
+            }
+        }
+        for cid in self.resident_ssbos.bound_ubo_contents() {
+            scratch.read_buffers.push(cid);
+            scratch.non_rw_read_buffers.push(cid);
+        }
         if let DrawKind::Indexed {
             indirect_slot: Some(slot),
             ..
@@ -1151,9 +1165,13 @@ impl Maxwell3dVkSession {
             && let Some(cid) = self.list_slots.direct_indexed_content_id(slot)
         {
             scratch.read_buffers.push(cid);
+            scratch.non_rw_read_buffers.push(cid);
         }
         let texels = (req.normal_textures.iter()).filter_map(|(.., upload, _)| upload.texel_window);
-        (scratch.read_buffers).extend(texels.map(|window| window.content_id));
+        for window in texels {
+            scratch.read_buffers.push(window.content_id);
+            scratch.non_rw_read_buffers.push(window.content_id);
+        }
         let desc_set = if let Some(ref p) = pipe {
             let ubo_ring_safe_end = self.ensure_ubo_ring_headroom(1024 * 1024)?;
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
@@ -1189,6 +1207,7 @@ impl Maxwell3dVkSession {
                     {
                         if is_shared_geometry(cid) {
                             scratch.read_buffers.push(cid);
+                            scratch.non_rw_read_buffers.push(cid);
                         }
                         scratch.vbs.push((stream.binding, buf, b_off, b_sz));
                         continue;
@@ -1218,6 +1237,7 @@ impl Maxwell3dVkSession {
             {
                 if is_shared_geometry(cid) {
                     scratch.read_buffers.push(cid);
+                    scratch.non_rw_read_buffers.push(cid);
                 }
                 transient.ib = Some((buf, b_off));
             } else if let Some(ib_bytes) = prepared_ib {
@@ -1356,8 +1376,38 @@ impl Maxwell3dVkSession {
                 },
             )
         };
-        self.flush_pending_cp_barriers_all(&dev, cb);
-        (self.pending_reads).draw(scratch.read_buffers.iter().copied());
+        if self.deferred_fragment_barrier {
+            let has_stores = self.gfx_wrote_general_surface || !self.gfx_dirty_ssbos.is_empty();
+            let samples_active_att = !direct_tex_transitions.is_empty()
+                && direct_tex_transitions
+                    .iter()
+                    .any(|&(h, _)| rt_handles.contains(&Some(h)) || zeta_handle == Some(h));
+            let heap_samples_active_att = !has_stores
+                && !samples_active_att
+                && pipe.as_ref().is_some_and(|p| p.uses_bindless_heap())
+                && self.bindless_heap.as_ref().is_some_and(|bh| {
+                    rt_handles
+                        .iter()
+                        .flatten()
+                        .chain(zeta_handle.iter())
+                        .any(|&h| {
+                            self.resident_surfaces
+                                .get_by_handle(h)
+                                .is_some_and(|e| e.views.values().any(|v| bh.active_contains_view(*v)))
+                        })
+                });
+            if has_stores || samples_active_att || heap_samples_active_att {
+                if self.active_render_pass.is_some() {
+                    record_rp_end_cause(0);
+                    self.end_active_render_pass(&dev, cb);
+                }
+                if has_stores {
+                    self.flush_pending_cp_barriers_all(&dev, cb);
+                }
+                self.deferred_fragment_barrier = false;
+            }
+        }
+        self.flush_pending_cp_barriers_for_draw(&dev, cb, &scratch.non_rw_read_buffers);
         if !req.written_ssbos.is_empty() {
             if self.list_slots.has_direct_indexed() {
                 let cur_slot = match req.kind {
@@ -1368,14 +1418,25 @@ impl Maxwell3dVkSession {
                     self.materialize_direct_list_slots_except(Some(cid), cur_slot)?;
                 }
             }
-            if self.active_render_pass.is_some() {
-                record_rp_end_cause(3);
+            if self
+                .pending_reads
+                .has_non_rw_buffer_readers(req.written_ssbos.iter().map(|&(cid, ..)| cid))
+            {
+                if self.active_render_pass.is_some() {
+                    record_rp_end_cause(3);
+                }
+                self.end_active_render_pass(&dev, cb);
+                self.wait_for_ssbo_readers(&dev, cb);
+                self.pending_reads.on_wait_for_ssbo_readers();
             }
-            self.end_active_render_pass(&dev, cb);
-            self.wait_for_ssbo_readers(&dev, cb);
-            // Whatever comes next waits for what this draw writes.
-            self.gfx_wrote_general_surface = true;
+            for &(cid, _, _) in req.written_ssbos {
+                self.gfx_dirty_ssbos.insert(cid);
+            }
         }
+        (self.pending_reads).draw_split(
+            scratch.read_buffers.iter().copied(),
+            scratch.non_rw_read_buffers.iter().copied(),
+        );
         {
             let any_direct_tex_barrier = direct_tex_transitions.iter().any(|&(h, _)| {
                 self.resident_surfaces

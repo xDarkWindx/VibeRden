@@ -12688,12 +12688,15 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
         self.skipped.record(label)
     }
 
-    fn barrier(&mut self, _method: u16) -> Result<(), GpuExecError> {
-        let op = self
+    fn barrier(&mut self, method: u16) -> Result<(), GpuExecError> {
+        let Some(op) = self
             .data
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
-            .prepare_barrier();
+            .prepare_barrier(method)
+        else {
+            return Ok(());
+        };
         self.emit_op(op)
     }
 

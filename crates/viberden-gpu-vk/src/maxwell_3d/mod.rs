@@ -422,6 +422,16 @@ const LOCAL_PIPE_FAST_SLOTS: usize = 1024;
 const LOCAL_PIPE_FAST_MASK: usize = LOCAL_PIPE_FAST_SLOTS - 1;
 const SAMPLER_L1_SLOTS: usize = 64;
 
+/// Kind of guest 3D engine synchronization barrier forwarded to the Vulkan session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphicsBarrierKind {
+    /// Full 3D wait-for-idle (`WAIT_FOR_IDLE`): ends any open pass and publishes shader writes.
+    WaitForIdle,
+    /// Fragment barrier (`FRAGMENT_BARRIER`): deferred until a subsequent draw in the same pass
+    /// actually depends on prior stores or samples an active attachment.
+    Fragment,
+}
+
 /// O(1) L1 cache entry for steady-state [`Maxwell3dVkSession::prepare_mip_chain_assemble`] hits.
 pub(super) struct MipChainL1Hit {
     pub(super) slices: Arc<[MipChainSlice]>,
@@ -666,6 +676,12 @@ pub struct Maxwell3dVkSession {
     cp_dirty_ssbos: FxHashSet<u64>,
     cp_dirty_any_inline: bool,
     gfx_wrote_general_surface: bool,
+    /// Resident SSBO content IDs written by graphics draws in the current pass/batch whose writes
+    /// have not yet been published by a barrier (allows consecutive RW-SSBO draws to share a pass).
+    gfx_dirty_ssbos: FxHashSet<u64>,
+    /// Deferred `FRAGMENT_BARRIER`: only closes the active pass when a later draw in the same pass
+    /// samples a bound attachment or follows shader stores.
+    deferred_fragment_barrier: bool,
     /// Writes that only dispatches have waited for.
     writes_unseen_by_draws: (vk::PipelineStageFlags, vk::AccessFlags),
     pending_reads: PendingReads,
@@ -943,6 +959,8 @@ impl Maxwell3dVkSession {
             cp_dirty_ssbos: FxHashSet::default(),
             cp_dirty_any_inline: false,
             gfx_wrote_general_surface: false,
+            gfx_dirty_ssbos: FxHashSet::default(),
+            deferred_fragment_barrier: false,
             writes_unseen_by_draws: Default::default(),
             pending_reads: PendingReads::default(),
             pool,

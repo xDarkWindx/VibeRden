@@ -450,6 +450,10 @@ impl ServiceSet {
         // Who shows the frames is a matter of this program, and it has none to show yet.
         let _ = vi()?.set_async_present_mode(beside);
         r.give(self.firmware.clone());
+        let nvdrv = (self.nvdrv_state.lock())
+            .map_err(|_| viberden_state::StateError::MissingHost("the video decoder"))?;
+        r.give(Arc::clone(&nvdrv.video_backend));
+        drop(nvdrv);
         r.give(
             self.hwopus_state
                 .lock()

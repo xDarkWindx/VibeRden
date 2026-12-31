@@ -5,6 +5,8 @@
 //! the objects share is in [`ServiceSet`], which is filled first: an object that is read afterwards
 //! finds the same parts ([`viberden_state::SaveShared`]).
 
+use std::ops::ControlFlow;
+
 use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 
 use super::{IpcRouter, RefCountedHandler, ServiceHandler};
@@ -301,11 +303,6 @@ impl IpcRouter {
 
     /// Writes every open service with what they share. The guest and the GPU stand still.
     pub fn save_state(&self, w: &mut StateWriter) -> Result<(), StateError> {
-        if !self.video_waits.is_empty() {
-            return Err(StateError::Unsupported(
-                "a video that is being decoded".to_owned(),
-            ));
-        }
         if self.pending_stop_request.is_some() {
             return Err(StateError::Unsupported(
                 "a session that is ending".to_owned(),
@@ -327,7 +324,19 @@ impl IpcRouter {
         self.hid_shared_memory_paddr.save(w)?;
         self.time_shared_memory_paddr.save(w)?;
         w.at_field("storage_free_tick");
-        self.storage_free_tick.save(w)
+        self.storage_free_tick.save(w)?;
+        w.at_field("video_waits");
+        self.video_waits.save(w)
+    }
+
+    /// Has every service stop, or go on with, what it does beside the calls of the guest.
+    pub fn stand_still(&self, still: bool) {
+        let _ = self.handlers.try_for_each(|_, entry| {
+            if let Some(handler) = &entry.handler {
+                handler.stand_still(still);
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
 
     /// Replaces the services of a session that has not run yet by those in the file.
@@ -349,6 +358,7 @@ impl IpcRouter {
         self.hid_shared_memory_paddr = SaveState::load(r)?;
         self.time_shared_memory_paddr = SaveState::load(r)?;
         self.storage_free_tick = SaveState::load(r)?;
+        self.video_waits = SaveState::load(r)?;
         self.last_polled_syncpoint_gen = 0;
         Ok(())
     }

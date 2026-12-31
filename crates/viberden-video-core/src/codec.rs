@@ -1,7 +1,7 @@
 //! Codec selection from the name buffer a client passes to `Configure`, and H.264 framing.
 
 /// A video bitstream format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum Codec {
     /// AV1 temporal units.
     Av1,

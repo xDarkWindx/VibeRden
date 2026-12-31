@@ -42,33 +42,30 @@ fn fence_bytes(f: Fence) -> Vec<u8> {
     raw.resize(32, 0);
     raw
 }
-#[derive(Debug)]
+/// Saved while it stands still ([`ServiceHandler::stand_still`]).
+#[derive(Debug, viberden_state::SaveState)]
 pub(crate) struct VideoCodec {
     images: Arc<Mutex<NativeImageRegistry>>,
     nv: Arc<Mutex<NvDrvState>>,
     encoder: bool,
     /// Before `session`: they end first.
+    #[state(
+        skip,
+        reason = "threads of the host, which start again with the service"
+    )]
     ahead: Option<AheadThreads>,
     session: Arc<VideoCell>,
     memory: Option<(KernelObjectHandle, u64)>,
     event: Option<KernelObjectHandle>,
     targets: BTreeMap<u32, (u32, u64, u64)>,
 }
-/// The pictures that a decoder still refers to live in the host's decoder, and nothing can read them
-/// back. A game opens its decoder for a film and closes it after.
-impl viberden_state::SaveState for VideoCodec {
-    fn save(&self, _w: &mut viberden_state::StateWriter) -> Result<(), viberden_state::StateError> {
-        Err(viberden_state::StateError::Unsupported(
-            "a video that is playing".to_owned(),
-        ))
-    }
-    fn load(_r: &mut viberden_state::StateReader<'_>) -> Result<Self, viberden_state::StateError> {
-        Err(viberden_state::StateError::Unsupported(
-            "a video that is playing".to_owned(),
-        ))
-    }
-}
 impl VideoCodec {
+    /// Decodes beside the calls, where the host has room for that.
+    fn work_ahead(&mut self) {
+        let sink = self.nv.lock().ok().and_then(|nv| nv.video_frame_sink());
+        self.ahead =
+            sink.and_then(|sink| AheadThreads::start(&self.session, &self.nv, &self.images, &sink));
+    }
     pub(super) fn new(c: &VideoContext) -> Self {
         Self {
             images: c.images.clone(),
@@ -198,10 +195,7 @@ impl VideoCodec {
                 }
                 self.event = Some(ev);
                 drop(session);
-                let sink = self.nv.lock().map_err(|_| STATE)?.video_frame_sink();
-                self.ahead = sink.and_then(|sink| {
-                    AheadThreads::start(&self.session, &self.nv, &self.images, &sink)
-                });
+                self.work_ahead();
                 return Ok(IpcResponse::ok_raw(vec![0; 8]));
             }
             3 if raw.is_empty() => {
@@ -362,6 +356,22 @@ impl ServiceHandler for VideoCodec {
             )
         })
     }
+    fn stand_still(&self, still: bool) {
+        // A session that a panic left behind is refused when it is saved.
+        if let Some(session) = self.session.quiesce()
+            && !still
+        {
+            self.session.resume(session);
+        }
+    }
+    fn state_loaded(&mut self) {
+        // It is held since it was saved. A session that worked beside the calls does that again,
+        // and one that did not begins with it, where this program works like that.
+        let is_open = self.session.lock().is_some_and(|s| s.configured());
+        if is_open {
+            self.work_ahead();
+        }
+    }
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         // Best effort, like every other service's close: the session dies with the handle.
         let _ = self.finish(ctx);
@@ -374,7 +384,7 @@ enum Action {
     Release(u32, Option<Fence>),
 }
 /// Step 3 owns guest memory. A cloned writeback must never decode a packet twice.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub(crate) struct PendingVideo {
     session: Weak<VideoCell>,
     images: Weak<Mutex<NativeImageRegistry>>,
@@ -382,6 +392,7 @@ pub(crate) struct PendingVideo {
     nv: Arc<Mutex<NvDrvState>>,
     event: KernelObjectHandle,
     size: u64,
+    #[state(skip, reason = "taken by the call, which is over")]
     action: Arc<Mutex<Option<Action>>>,
 }
 impl PendingVideo {
@@ -470,7 +481,7 @@ impl PendingVideo {
 }
 
 /// One wait per decoder, cancelled by dropping its session on close/finalize.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub(crate) struct VideoWait {
     video: PendingVideo,
     /// What the reference path waits for; `None` where the decoder works beside the calls.

@@ -34,10 +34,13 @@ pub trait VideoFrameSink: Send + Sync + fmt::Debug {
 }
 
 /// A session with what its threads and the calls of the guest wait on.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
+#[state(shared)]
 pub(super) struct VideoCell {
     session: Mutex<VideoSession>,
+    #[state(skip, reason = "threads of the host wait here")]
     changed: Condvar,
+    #[state(skip, reason = "a service that ends is not saved")]
     closing: AtomicBool,
     /// The decoder did something that events or parked GPU channels wait for.
     progress: AtomicBool,

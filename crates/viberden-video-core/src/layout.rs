@@ -4,7 +4,7 @@
 //! measured the graphics supervisor's own size calculation over a grid of sizes.
 
 /// How a pool stores its images.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub enum ImageFormat {
     /// Kind `1`: two-plane 8-bit 4:2:0, pitch linear; luma at `0`, interleaved chroma at
     /// `chroma_offset`, both with `row_bytes` pitch.
@@ -21,7 +21,7 @@ pub enum ImageFormat {
 }
 
 /// Geometry of one pool, from its 16-word preference and image count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct ImageLayout {
     /// Pixel width of every image.
     pub width: u32,

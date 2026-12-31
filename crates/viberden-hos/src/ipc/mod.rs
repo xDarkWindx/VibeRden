@@ -358,6 +358,8 @@ pub trait ServiceHandler: Send {
     /// Invoked **exactly once** when this handler's refcount reaches `0`
     /// (`CloseVirtualHandle`, `Close`/`TipcClose`, `reclaim_session`, or step-3 rollback).
     fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {}
+    /// Stops what this service does beside the calls of the guest, and has it go on (`false`).
+    fn stand_still(&self, _still: bool) {}
     /// Runs once on a service that came out of a save state, for what other parts of the session
     /// have to know about it.
     fn state_loaded(&mut self) {}
@@ -2106,6 +2108,9 @@ pub trait IpcBridge {
     ) -> bool {
         false
     }
+
+    /// Has the services stop what they do beside the calls of the guest, or go on with it.
+    fn stand_still(&self, _still: bool) {}
 
     /// Writes the services into a save state.
     fn save_state(&self, _w: &mut StateWriter) -> Result<(), StateError> {
@@ -4820,6 +4825,10 @@ impl IpcBridge for IpcRouter {
         self.last_polled_syncpoint_gen = new_gen;
         self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
         true
+    }
+
+    fn stand_still(&self, still: bool) {
+        Self::stand_still(self, still);
     }
 
     fn save_state(&self, w: &mut StateWriter) -> Result<(), StateError> {

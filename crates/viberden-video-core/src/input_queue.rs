@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 pub const REFUSE_AT: usize = 24;
 
 /// One submitted packet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct PendingInput {
     /// Bitstream bytes (empty for a bare end of stream).
     pub bytes: Vec<u8>,
@@ -34,7 +34,7 @@ pub struct SubmitOutcome {
 }
 
 /// The bounded input queue.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct InputQueue {
     inputs: VecDeque<PendingInput>,
     pending_bytes: u64,

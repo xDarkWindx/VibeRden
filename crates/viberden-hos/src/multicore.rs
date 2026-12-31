@@ -532,7 +532,9 @@ where
     if st.parked.iter().all(|&parked| parked) {
         let tick = clock.now_ticks();
         let _ = st.kernel.set_system_tick(tick);
+        st.ipc.stand_still(true);
         cut(Ok(&mut *st as &mut dyn GuestCut));
+        st.ipc.stand_still(false);
         clock.restart_at(tick);
     } else {
         cut(Err(StateError::Unsupported(
@@ -1150,6 +1152,8 @@ where
         if let Ok(mut st) = shared.lock() {
             st.ipc
                 .set_async_gpu_wake_condvar(Some(Arc::clone(&timer_cv)));
+            // Services out of a save state still stand still.
+            st.ipc.stand_still(false);
         }
         let clock = Arc::clone(&self.clock);
         let known_code = self.known_code;

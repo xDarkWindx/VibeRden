@@ -6,7 +6,7 @@ use std::fmt;
 use crate::codec::Codec;
 
 /// A decoded 8-bit 4:2:0 picture with tightly packed rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct Picture {
     /// Width in pixels.
     pub width: u32,
@@ -21,7 +21,7 @@ pub struct Picture {
 }
 
 /// Plane storage of a [`Picture`]; chroma is `ceil(width / 2) x ceil(height / 2)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub enum PicturePlanes {
     /// Y, U and V planes.
     Yuv420 {

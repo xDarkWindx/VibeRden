@@ -3352,6 +3352,7 @@ name = "viberden-video-core"
 version = "0.1.0"
 dependencies = [
  "viberden-gpu-core",
+ "viberden-state",
 ]
 
 [[package]]

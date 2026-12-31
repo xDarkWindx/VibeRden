@@ -17,11 +17,15 @@
 //! - Stop and Finalize reach every fence handed out;
 //! - an image whose client release fence has not passed is never written: the session waits.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 
 use crate::backend::{BackendError, Picture, StreamDecoder, VideoBackend};
 use crate::codec::{Codec, CodecSelection, avcc_to_annex_b, select_codec, to_annex_b};
 use crate::convert::{ConvertError, ConvertScratch, write_picture};
+use crate::feed::DecoderFeed;
 use crate::input_queue::{InputQueue, PendingInput};
 use crate::layout::ImageLayout;
 
@@ -34,7 +38,7 @@ const MAX_TIMESTAMPS: usize = 64;
 const MAX_DECODED_AHEAD: usize = 4;
 
 /// Why a call failed; the service maps each to its HOS result code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SaveState)]
 pub enum VideoError {
     /// Called in the wrong state.
     InvalidState,
@@ -55,7 +59,7 @@ pub enum VideoError {
 }
 
 /// `Configure` parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SaveState)]
 pub struct VideoConfig {
     /// Stream width.
     pub width: u32,
@@ -68,7 +72,7 @@ pub struct VideoConfig {
 }
 
 /// `InitializeByTransferMemory` parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SaveState)]
 pub struct VideoInit {
     /// Work memory size.
     pub memory_size: u64,
@@ -77,7 +81,7 @@ pub struct VideoInit {
 }
 
 /// Where an image's bytes live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SaveState)]
 pub struct ImageTarget {
     /// Pool layout.
     pub layout: ImageLayout,
@@ -86,7 +90,7 @@ pub struct ImageTarget {
 }
 
 /// A fence: syncpoint id and value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SaveState)]
 pub struct Fence {
     /// Syncpoint id.
     pub syncpoint: u32,
@@ -133,7 +137,7 @@ pub struct VideoCounters {
     pub fences_completed_on_stop: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, SaveState)]
 struct Image {
     id: u32,
     target: ImageTarget,
@@ -143,7 +147,7 @@ struct Image {
     release_fence: Option<Fence>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, SaveState)]
 struct Decoded {
     picture: Option<Picture>,
     timestamp: u64,
@@ -155,34 +159,102 @@ struct Decoded {
 struct Stream {
     decoder: Box<dyn StreamDecoder>,
     codec: Codec,
+    /// What the decoder was opened with.
+    extradata: Vec<u8>,
     timestamps: BTreeMap<u64, u64>,
+    feed: DecoderFeed,
+    /// After a save state was loaded: pictures that came out of this decoder before they had come
+    /// out of the one that was saved, and the other way round.
+    early: Vec<Picture>,
+    delivered: BTreeSet<u64>,
+}
+
+/// In place of the decoder goes what it was fed.
+impl SaveState for Stream {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.feed.packets().map(drop)?;
+        self.codec.save(w)?;
+        self.extradata.save(w)?;
+        self.timestamps.save(w)?;
+        self.feed.save(w)
+    }
+
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let (codec, extradata) = (Codec::load(r)?, Vec::load(r)?);
+        let timestamps = BTreeMap::<u64, u64>::load(r)?;
+        let feed = DecoderFeed::load(r)?;
+        let backend = r.host::<Arc<dyn VideoBackend>>()?;
+        let mut decoder = (backend.open(codec, &extradata))
+            .map_err(|err| StateError::Unsupported(format!("the video ({err})")))?;
+        let (mut early, mut delivered) = (Vec::new(), BTreeSet::new());
+        for packet in feed.packets()? {
+            // What the decoder did not like then, it does not like now, and the session knows.
+            let _ = decoder.decode(&packet.bytes, packet.submission_id, &mut early);
+            if !timestamps.contains_key(&packet.submission_id) {
+                delivered.insert(packet.submission_id);
+            }
+        }
+        early.retain(|picture| !delivered.remove(&picture.submission_id));
+        Ok(Self {
+            decoder,
+            codec,
+            extradata,
+            timestamps,
+            feed,
+            early,
+            delivered,
+        })
+    }
 }
 
 impl Stream {
+    fn new(decoder: Box<dyn StreamDecoder>, codec: Codec, extradata: &[u8]) -> Self {
+        Self {
+            decoder,
+            codec,
+            extradata: extradata.to_vec(),
+            timestamps: BTreeMap::new(),
+            feed: DecoderFeed::default(),
+            early: Vec::new(),
+            delivered: BTreeSet::new(),
+        }
+    }
+
     fn flush(&mut self) {
         self.timestamps.clear();
         self.decoder.flush();
+        self.starts_clean();
+    }
+
+    fn starts_clean(&mut self) {
+        self.feed.clear();
+        self.early.clear();
+        self.delivered.clear();
     }
 
     fn decode(&mut self, input: &PendingInput) -> Result<Vec<Decoded>, VideoError> {
-        let mut pictures = Vec::new();
+        let mut pictures = std::mem::take(&mut self.early);
         let result = if input.eos {
-            self.decoder.drain(&mut pictures)
+            let drained = self.decoder.drain(&mut pictures);
+            pictures.retain(|picture| !self.delivered.remove(&picture.submission_id));
+            self.starts_clean();
+            drained
         } else {
             while self.timestamps.len() >= MAX_TIMESTAMPS {
                 self.timestamps.pop_first();
             }
             self.timestamps.insert(input.submission_id, input.timestamp);
-            if self.codec == Codec::H264 {
-                self.decoder.decode(
-                    &to_annex_b(&input.bytes),
-                    input.submission_id,
-                    &mut pictures,
-                )
+            let packet = if self.codec == Codec::H264 {
+                to_annex_b(&input.bytes)
             } else {
-                self.decoder
-                    .decode(&input.bytes, input.submission_id, &mut pictures)
-            }
+                input.bytes.clone()
+            };
+            let decoded = self
+                .decoder
+                .decode(&packet, input.submission_id, &mut pictures);
+            self.feed.push(self.codec, packet, input.submission_id);
+            pictures.retain(|picture| !self.delivered.remove(&picture.submission_id));
+            decoded
         };
         result.map_err(|error| match error {
             BackendError::Unsupported(_) => VideoError::NotImplemented,
@@ -275,8 +347,8 @@ pub enum FillStep {
     Job(FillJob),
 }
 
-/// One decoder session.
-#[derive(Debug, Default)]
+/// One decoder session. It is saved while it is held and no job is out.
+#[derive(Debug, Default, SaveState)]
 pub struct VideoSession {
     init: Option<VideoInit>,
     /// Absent while a [`DecodeJob`] has it.
@@ -306,7 +378,9 @@ pub struct VideoSession {
     held: bool,
     /// What went wrong beside the guest's calls; the next one reports it.
     failure: Option<VideoError>,
+    #[state(skip, reason = "room for work")]
     scratch: ConvertScratch,
+    #[state(skip, reason = "only a report")]
     counters: VideoCounters,
 }
 
@@ -403,18 +477,16 @@ impl VideoSession {
         // Decoders take parameter sets as Annex B; an `avcC` record is rewritten to it.
         let annex_b = avcc_to_annex_b(extradata);
         let extradata = annex_b.as_deref().unwrap_or(extradata);
-        let decoder = match backend.open(codec, extradata) {
-            Ok(decoder) => decoder,
-            Err(first) if !extradata.is_empty() => backend
-                .open(codec, &[])
-                .map_err(|e| ConfigureFailure::backend(&first, &e))?,
+        let (decoder, extradata) = match backend.open(codec, extradata) {
+            Ok(decoder) => (decoder, extradata),
+            Err(first) if !extradata.is_empty() => {
+                let decoder = (backend.open(codec, &[]))
+                    .map_err(|e| ConfigureFailure::backend(&first, &e))?;
+                (decoder, &[][..])
+            }
             Err(error) => return Err(ConfigureFailure::backend(&error, &error)),
         };
-        self.stream = Some(Stream {
-            decoder,
-            codec,
-            timestamps: BTreeMap::new(),
-        });
+        self.stream = Some(Stream::new(decoder, codec, extradata));
         self.codec = Some(codec);
         self.config = Some(config);
         Ok(codec)
@@ -1008,5 +1080,131 @@ mod reached_tests {
         assert!(reached(2, u32::MAX));
         assert!(reached(0x7FFF_FFFF, 0));
         assert!(!reached(0x8000_0000, 0));
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use crate::backend::PicturePlanes;
+
+    /// Every picture depends on all packets since the key frame, and `held_back` of them stay
+    /// inside.
+    #[derive(Debug)]
+    struct Chained {
+        held_back: usize,
+        sum: u8,
+        inside: VecDeque<Picture>,
+    }
+
+    impl StreamDecoder for Chained {
+        fn decode(
+            &mut self,
+            packet: &[u8],
+            submission_id: u64,
+            out: &mut Vec<Picture>,
+        ) -> Result<(), BackendError> {
+            let is_key = packet[0] & 1 == 0;
+            self.sum = if is_key { 0 } else { self.sum }.wrapping_mul(31) ^ packet[1];
+            self.inside.push_back(Picture {
+                width: 1,
+                height: 1,
+                full_range: false,
+                submission_id,
+                planes: PicturePlanes::Nv12 {
+                    y: vec![self.sum],
+                    uv: vec![0; 2],
+                },
+            });
+            let ready = self.inside.len().saturating_sub(self.held_back);
+            out.extend(self.inside.drain(..ready));
+            Ok(())
+        }
+        fn drain(&mut self, out: &mut Vec<Picture>) -> Result<(), BackendError> {
+            out.extend(self.inside.drain(..));
+            Ok(())
+        }
+        fn flush(&mut self) {
+            self.inside.clear();
+        }
+    }
+
+    #[derive(Debug)]
+    struct Backend(usize);
+
+    impl VideoBackend for Backend {
+        fn name(&self) -> String {
+            String::from("test")
+        }
+        fn open(&self, _: Codec, _: &[u8]) -> Result<Box<dyn StreamDecoder>, BackendError> {
+            Ok(Box::new(Chained {
+                held_back: self.0,
+                sum: 0,
+                inside: VecDeque::new(),
+            }))
+        }
+    }
+
+    /// What comes out of a VP8 stream of 100 packets that is saved and loaded before `cut`, by a
+    /// decoder that holds back `then` pictures instead of `first`.
+    fn pictures(first: usize, then: usize, cut: Option<u64>) -> Vec<(u64, Option<u8>, bool)> {
+        let decoder = Backend(first).open(Codec::Vp8, &[]).unwrap();
+        let mut stream = Stream::new(decoder, Codec::Vp8, &[]);
+        let mut out = Vec::new();
+        for id in 0..=100_u64 {
+            if cut == Some(id) {
+                let mut w = StateWriter::new();
+                stream.save(&mut w).unwrap();
+                let file = w.finish();
+                let mut r = StateReader::new(&file).unwrap();
+                r.give::<Arc<dyn VideoBackend>>(Arc::new(Backend(then)));
+                stream = Stream::load(&mut r).unwrap();
+                // What was loaded is what was saved.
+                let mut again = StateWriter::new();
+                stream.save(&mut again).unwrap();
+                assert_eq!(again.finish(), file);
+            }
+            let byte = u8::try_from(id).unwrap();
+            let input = PendingInput {
+                bytes: vec![u8::from(id % 40 != 0), byte.wrapping_mul(7)],
+                submission_id: id + 1,
+                timestamp: id * 1000,
+                eos: id == 100,
+            };
+            let decoded = stream.decode(&input).unwrap();
+            out.extend(decoded.into_iter().map(|d| {
+                let picture = d.picture.map(|picture| match picture.planes {
+                    PicturePlanes::Nv12 { y, .. } | PicturePlanes::Yuv420 { y, .. } => y[0],
+                });
+                (d.timestamp, picture, d.eos)
+            }));
+        }
+        out
+    }
+
+    #[test]
+    fn a_video_goes_on_after_a_save_state_as_if_nothing_had_happened() {
+        let all = pictures(3, 3, None);
+        assert_eq!(all.len(), 100);
+        for cut in [0, 1, 2, 5, 39, 40, 41, 43, 71, 72, 75, 99, 100] {
+            assert_eq!(pictures(3, 3, Some(cut)), all, "{cut}");
+        }
+    }
+
+    #[test]
+    fn a_decoder_that_holds_back_more_or_less_gives_every_picture_once() {
+        // The end of the stream comes with the last picture, or alone when that is out already.
+        let shown = |all: Vec<(u64, Option<u8>, bool)>| -> Vec<(u64, u8)> {
+            assert_eq!(all.iter().filter(|(.., eos)| *eos).count(), 1);
+            let shown = all.into_iter().filter_map(|(time, y, _)| Some((time, y?)));
+            shown.collect()
+        };
+        let all = shown(pictures(3, 3, None));
+        for (first, then) in [(3, 0), (0, 3), (5, 1), (1, 5)] {
+            for cut in [2, 40, 57, 100] {
+                let after = shown(pictures(first, then, Some(cut)));
+                assert_eq!(after, all, "{first} {then} {cut}");
+            }
+        }
     }
 }

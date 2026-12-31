@@ -9,6 +9,7 @@ description = "Guest video session contract: codec selection, image pools, fence
 
 [dependencies]
 viberden-gpu-core = { path = "../viberden-gpu-core" }
+viberden-state = { path = "../viberden-state" }
 
 [lints]
 workspace = true

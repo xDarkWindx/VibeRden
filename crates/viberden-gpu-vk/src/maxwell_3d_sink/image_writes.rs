@@ -911,6 +911,9 @@ pub fn global_image_write_wait_causes() -> (u64, u64, u64) {
 #[derive(Debug)]
 pub struct SharedImageWrites {
     active_count: AtomicU64,
+    /// Monotonic counter bumped whenever a new known range, report, or unknown-range write is
+    /// recorded (used by `DataGpuMemoryBus` to memoize non-overlapping constant-buffer pages).
+    write_gen: AtomicU64,
     unknown_op: AtomicU64,
     min_pa: AtomicU64,
     max_pa: AtomicU64,
@@ -1042,6 +1045,7 @@ impl SharedImageWrites {
     pub fn new() -> Self {
         Self {
             active_count: AtomicU64::new(0),
+            write_gen: AtomicU64::new(1),
             unknown_op: AtomicU64::new(0),
             min_pa: AtomicU64::new(u64::MAX),
             max_pa: AtomicU64::new(0),
@@ -1518,6 +1522,7 @@ impl SharedImageWrites {
             .report_runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        self.write_gen.fetch_add(1, Ordering::Release);
         let inner = &mut *guard;
         Self::push_report_run_unlocked(
             &mut inner.all,
@@ -1809,6 +1814,14 @@ impl SharedImageWrites {
         (m0 | m1 | m2 | m3) != 0
     }
 
+    /// Lock-free monotonic generation bumped whenever any new known range, report, or
+    /// unknown-range write enters this table.
+    #[inline]
+    #[must_use]
+    pub fn write_gen(&self) -> u64 {
+        self.write_gen.load(Ordering::Acquire)
+    }
+
     /// Lock-free check for an unconsumed unknown-range write (`op_seq > images_seq`).
     #[inline]
     #[must_use]
@@ -1846,6 +1859,7 @@ impl SharedImageWrites {
         inner.insert_unknown(op_seq);
         self.unknown_op
             .store(inner.unknown_write_op_seq, Ordering::Release);
+        self.write_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Records an unknown-range write at `op_seq` and publishes the new watermark.
@@ -1922,8 +1936,12 @@ impl SharedImageWrites {
         );
         if cover_changed {
             self.publish_from(&inner);
+            self.write_gen.fetch_add(1, Ordering::Release);
         } else {
             self.publish_hot_back_locked(&inner);
+            if !newly.is_empty() {
+                self.write_gen.fetch_add(1, Ordering::Release);
+            }
         }
         newly
     }

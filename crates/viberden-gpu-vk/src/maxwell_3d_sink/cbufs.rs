@@ -952,7 +952,7 @@ pub(crate) struct CbufReadCache {
     pub(super) local_arc_count: usize,
     pub(super) phys_index: super::image_writes::PhysChunkIndex<u32>,
     pub(super) inval_scratch: Vec<u32>,
-    pub(super) inval_sig_cache: [(u64, u64); 64],
+    pub(super) inval_sig_cache: Box<[(u64, u64); 256]>,
     /// Physical 4 KiB pages that suffered RO-arm false-sharing invalidations `(strikes, last_inval_frame)`.
     /// Pages with `>= 2` strikes pause RO-arming for 180 frames (permanent at `>= 6` strikes),
     /// unblocking load-time static pages while keeping truly dynamic pages unarmed.
@@ -984,7 +984,7 @@ impl Default for CbufReadCache {
             local_arc_count: 0,
             phys_index: super::image_writes::PhysChunkIndex::new(),
             inval_scratch: Vec::new(),
-            inval_sig_cache: [(0, 0); 64],
+            inval_sig_cache: Box::new([(0, 0); 256]),
             hot_cbuf_pages: FxHashMap::default(),
             ahead_counters: super::constants_ahead::LocalBackAheadCounters::default(),
             diag: CbufCacheDiag::default(),
@@ -1474,7 +1474,7 @@ impl CbufReadCache {
     ) -> bool {
         let cur_gen = self.phys_index.insert_gen();
         let slot_idx = if sig != 0 {
-            let idx = usize::try_from(sig.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58).unwrap_or(0);
+            let idx = usize::try_from(sig.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56).unwrap_or(0);
             if self.inval_sig_cache[idx] == (sig, cur_gen) {
                 return false;
             }

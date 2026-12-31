@@ -46,11 +46,10 @@ use super::{
 use crate::bindless_heap::HEAP_BIND_STAGE;
 use crate::cmd_ops::cmd_image_barrier;
 use crate::maxwell_3d_state::{
-    BlendState, BoundTexFastHit, DEPTH_LAYERS, DepthBiasMode, Maxwell3dMipCopyRegion,
-    Maxwell3dTextureUpload, MaxwellDepthFormat, ResidentImageViewKey, ResidentTextureImage,
-    ResidentTextureKey, STENCIL_LAYERS, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
-    cmd_image_barrier_range, cmd_tex_to_shader_read_range, depth_attachment_ops,
-    tex_target_to_vk_types,
+    BlendState, BoundTexFastHit, DEPTH_LAYERS, DepthBiasMode, ImageBarriers,
+    Maxwell3dMipCopyRegion, Maxwell3dTextureUpload, MaxwellDepthFormat, ResidentImageViewKey,
+    ResidentTextureImage, ResidentTextureKey, STENCIL_LAYERS, cmd_depth_barrier,
+    cmd_depth_barrier_to_attachment, depth_attachment_ops, tex_target_to_vk_types,
 };
 use crate::resident_surfaces::{FxHashSet, ResidentSurfaceEntry};
 use crate::resources::{VkBufferEntry, dev_handles};
@@ -2530,6 +2529,11 @@ impl Maxwell3dVkSession {
         transient: &mut DrawTransient,
     ) -> Res<()> {
         let mut astc_items: Vec<crate::astc_gpu::AstcGpuUploadItem<'_>> = Vec::new();
+        let mut plain: Vec<(&FusedTexUpload, vk::Buffer, u64)> = Vec::new();
+        // All images change layout together: the card stands still at every barrier, and a scene
+        // that comes in brings thousands of textures.
+        let mut before = ImageBarriers::default();
+        let mut after = ImageBarriers::default();
         for up in tex_uploads {
             let full_range = vk::ImageSubresourceRange {
                 aspect_mask: up.aspect,
@@ -2540,9 +2544,7 @@ impl Maxwell3dVkSession {
             };
             let Some((staging_buf, staging_off)) = up.staging else {
                 // Metadata-only (`TXQ` query-only) image: transition directly without staging copy.
-                cmd_image_barrier_range(
-                    dev,
-                    cb,
+                before.push(
                     up.image,
                     full_range,
                     Lay::UNDEFINED,
@@ -2563,14 +2565,22 @@ impl Maxwell3dVkSession {
                 });
                 continue;
             }
-            cmd_image_barrier_range(
-                dev,
-                cb,
+            before.push(
                 up.image,
                 full_range,
                 Lay::UNDEFINED,
                 Lay::TRANSFER_DST_OPTIMAL,
             );
+            after.push(
+                up.image,
+                full_range,
+                Lay::TRANSFER_DST_OPTIMAL,
+                Lay::SHADER_READ_ONLY_OPTIMAL,
+            );
+            plain.push((up, staging_buf, staging_off));
+        }
+        before.record(dev, cb);
+        for (up, staging_buf, staging_off) in plain {
             let copies: Vec<vk::BufferImageCopy> = up
                 .mip_regions
                 .iter()
@@ -2602,8 +2612,8 @@ impl Maxwell3dVkSession {
                     &copies,
                 );
             }
-            cmd_tex_to_shader_read_range(dev, cb, up.image, full_range);
         }
+        after.record(dev, cb);
         if !astc_items.is_empty() {
             let transcoder = match astc_gpu {
                 Some(t) => t,

@@ -1622,28 +1622,60 @@ pub(crate) fn cmd_image_barrier_range(
     old_layout: Lay,
     new_layout: Lay,
 ) {
-    let (src_stage, src_access, dst_stage, dst_access) =
-        image_barrier_range_sync(old_layout, new_layout);
-    let bar = [vk::ImageMemoryBarrier::default()
-        .src_access_mask(src_access)
-        .dst_access_mask(dst_access)
-        .old_layout(old_layout)
-        .new_layout(new_layout)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(range)];
-    // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
-    unsafe {
-        dev.cmd_pipeline_barrier(
-            cb,
-            src_stage,
-            dst_stage,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &bar,
+    let mut barriers = ImageBarriers::default();
+    barriers.push(image, range, old_layout, new_layout);
+    barriers.record(dev, cb);
+}
+
+/// Layout changes of several images that the card makes in one stop.
+#[derive(Default)]
+pub(crate) struct ImageBarriers {
+    from: Stg,
+    to: Stg,
+    images: Vec<vk::ImageMemoryBarrier<'static>>,
+}
+
+impl ImageBarriers {
+    pub(crate) fn push(
+        &mut self,
+        image: vk::Image,
+        range: vk::ImageSubresourceRange,
+        old_layout: Lay,
+        new_layout: Lay,
+    ) {
+        let (src_stage, src_access, dst_stage, dst_access) =
+            image_barrier_range_sync(old_layout, new_layout);
+        self.from |= src_stage;
+        self.to |= dst_stage;
+        self.images.push(
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+                .old_layout(old_layout)
+                .new_layout(new_layout)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range),
         );
+    }
+
+    pub(crate) fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        if self.images.is_empty() {
+            return;
+        }
+        // SAFETY: `cb` is recording outside a render pass and the images belong to `dev`.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                self.from,
+                self.to,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &self.images,
+            );
+        }
     }
 }
 

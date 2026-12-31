@@ -24,7 +24,7 @@ use super::requests::{
     ResidentComputeOutput, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
 };
 use super::texel_buffers::{TexelBufferUse, view_of_texels};
-use super::{DirtySurfaceRanges, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
+use super::{DirtySurfaceRanges, Maxwell3dVkSession, Res, finished_err};
 use crate::context_probe::vk_err;
 use crate::crash_trail::Step;
 use crate::kepler_compute_sink::{TransientImage, TransientTexelBuffer};
@@ -360,7 +360,9 @@ impl Maxwell3dVkSession {
         } else {
             bind_stack.get_mut(..bind_len).unwrap_or(&mut [])
         };
-        bindings.sort_unstable_by_key(|&(b, _)| b);
+        if bindings.len() > 1 && bindings.windows(2).any(|w| w[0].0 > w[1].0) {
+            bindings.sort_unstable_by_key(|&(b, _)| b);
+        }
 
         let pipe_hash_u64 = u64::from_le_bytes([
             req.spirv_hash[0],
@@ -485,15 +487,21 @@ impl Maxwell3dVkSession {
         for img in &req.storage_images {
             let mut found = None;
             if let Some(ref k) = img.resident_surface {
+                found = self
+                    .resident_surfaces
+                    .find_with_id(k, img.resident_handle, img.resident_image_id);
                 if has_deferred_rests
-                    && self
-                        .resident_surfaces
-                        .get(k)
-                        .is_some_and(|e| e.deferred_leftover)
+                    && found.is_some_and(|h| {
+                        self.resident_surfaces
+                            .get_by_handle(h)
+                            .is_some_and(|e| e.deferred_leftover)
+                    })
                 {
                     self.materialize_deferred_leftover(k)?;
+                    found = self
+                        .resident_surfaces
+                        .find_with_id(k, img.resident_handle, img.resident_image_id);
                 }
-                found = self.resident_surfaces.find(k, None);
                 if let Some(h) = found {
                     protected.push(h);
                 }
@@ -503,32 +511,71 @@ impl Maxwell3dVkSession {
         for tex in &req.sampled_textures {
             let mut found = None;
             if let Some(ref k) = tex.resident_surface {
+                found = self
+                    .resident_surfaces
+                    .find_with_id(k, tex.resident_handle, tex.resident_image_id);
                 if has_deferred_rests
-                    && self
-                        .resident_surfaces
-                        .get(k)
-                        .is_some_and(|e| e.deferred_leftover)
+                    && found.is_some_and(|h| {
+                        self.resident_surfaces
+                            .get_by_handle(h)
+                            .is_some_and(|e| e.deferred_leftover)
+                    })
                 {
                     self.materialize_deferred_leftover(k)?;
+                    found = self
+                        .resident_surfaces
+                        .find_with_id(k, tex.resident_handle, tex.resident_image_id);
                 }
-                found = self.resident_surfaces.find(k, None);
                 if let Some(h) = found {
                     protected.push(h);
                 }
             }
             sampled_handles.push(found);
             if let Some(ref asm) = tex.resident_assemble {
-                for k in asm.slices.iter().flat_map(MipChainSlice::surfaces) {
-                    if has_deferred_rests
-                        && self
-                            .resident_surfaces
-                            .get(k)
-                            .is_some_and(|e| e.deferred_leftover)
-                    {
-                        self.materialize_deferred_leftover(k)?;
-                    }
-                    if let Some(h) = self.resident_surfaces.find(k, None) {
-                        protected.push(h);
+                for slice in asm.slices.iter() {
+                    if let Some(ref conv) = slice.converted {
+                        for part in &conv.plan.sources {
+                            if has_deferred_rests
+                                && self
+                                    .resident_surfaces
+                                    .get(&part.key)
+                                    .is_some_and(|e| e.deferred_leftover)
+                            {
+                                self.materialize_deferred_leftover(&part.key)?;
+                            }
+                        }
+                        for &id in &conv.source_image_ids {
+                            if let Some(h) = self
+                                .resident_surfaces
+                                .find_by_image_id(id)
+                                .and_then(|e| e.handle)
+                            {
+                                protected.push(h);
+                            }
+                        }
+                    } else {
+                        let mut h_opt = self.resident_surfaces.find_with_id(
+                            &slice.surface,
+                            slice.handle,
+                            slice.image_id,
+                        );
+                        if has_deferred_rests
+                            && h_opt.is_some_and(|h| {
+                                self.resident_surfaces
+                                    .get_by_handle(h)
+                                    .is_some_and(|e| e.deferred_leftover)
+                            })
+                        {
+                            self.materialize_deferred_leftover(&slice.surface)?;
+                            h_opt = self.resident_surfaces.find_with_id(
+                                &slice.surface,
+                                slice.handle,
+                                slice.image_id,
+                            );
+                        }
+                        if let Some(h) = h_opt {
+                            protected.push(h);
+                        }
                     }
                 }
             }
@@ -762,7 +809,7 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             let mut all_ubos_persistent = true;
             if !req.ubos.is_empty() {
-                for (binding, ubo) in &req.ubos {
+                for (binding_idx, (binding, ubo)) in req.ubos.iter().enumerate() {
                     match ubo {
                         ResidentComputeUbo::Inline(data, cbuf_id) => {
                             let padded;
@@ -779,7 +826,8 @@ impl Maxwell3dVkSession {
                             let miss_set = if *cbuf_id != 0
                                 && let Some(slen) = size_u32
                             {
-                                match self.uniform_keep_cache.get_or_set_idx(
+                                match self.uniform_keep_cache.get_or_set_idx_for_binding(
+                                    binding_idx,
                                     *cbuf_id,
                                     slen,
                                     self.ubo_ring.head_abs(),
@@ -804,7 +852,13 @@ impl Maxwell3dVkSession {
                             {
                                 if let Some((set_idx, slen)) = miss_set {
                                     self.uniform_keep_cache
-                                        .insert_at_set_after_miss(set_idx, *cbuf_id, slen, pos_abs);
+                                        .insert_at_set_after_miss_for_binding(
+                                            binding_idx,
+                                            set_idx,
+                                            *cbuf_id,
+                                            slen,
+                                            pos_abs,
+                                        );
                                 }
                                 (buf, off)
                             } else {
@@ -1085,7 +1139,13 @@ impl Maxwell3dVkSession {
                         .get(img_idx)
                         .copied()
                         .flatten()
-                        .or_else(|| self.resident_surfaces.find(surface_key, None))
+                        .or_else(|| {
+                            self.resident_surfaces.find_with_id(
+                                surface_key,
+                                img.resident_handle,
+                                img.resident_image_id,
+                            )
+                        })
                         .ok_or_else(finished_err)?;
                     let entry = self
                         .resident_surfaces
@@ -1177,7 +1237,13 @@ impl Maxwell3dVkSession {
                         .get(tex_idx)
                         .copied()
                         .flatten()
-                        .or_else(|| self.resident_surfaces.find(surface_key, None))
+                        .or_else(|| {
+                            self.resident_surfaces.find_with_id(
+                                surface_key,
+                                tex.resident_handle,
+                                tex.resident_image_id,
+                            )
+                        })
                         .ok_or_else(finished_err)?;
                     let entry = self
                         .resident_surfaces

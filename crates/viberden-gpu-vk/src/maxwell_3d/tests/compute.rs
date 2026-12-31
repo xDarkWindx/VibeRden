@@ -107,6 +107,8 @@ fn texture(binding: u32, content_id: u64) -> ComputeSampledTextureReq {
         sample_grid: None,
         sampler: Maxwell3dSamplerConfig::default(),
         resident_surface: None,
+        resident_handle: None,
+        resident_image_id: None,
         resident_assemble: None,
         content_id,
         texel_window: None,
@@ -156,6 +158,8 @@ fn image(binding: u32, phys: u64) -> ComputeStorageImageReq {
         writable: false,
         pixels: Vec::new(),
         resident_surface: Some(key.clone()),
+        resident_handle: None,
+        resident_image_id: None,
         promote: Some(ResidentStorageImagePromote {
             key,
             image_id: None,

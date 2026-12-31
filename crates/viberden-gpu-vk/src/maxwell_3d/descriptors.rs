@@ -2530,6 +2530,7 @@ fn stage_or_alloc_cbuf_miss(
     data: &[u8],
     upload_usize: usize,
     cbuf_id: u64,
+    binding_idx: usize,
     miss_set: Option<(usize, u32)>,
     cbuf_align: u64,
     safe_end: u64,
@@ -2544,7 +2545,7 @@ fn stage_or_alloc_cbuf_miss(
         *ring_buf = b;
         *min_reuse = (*min_reuse).min(pos_abs);
         if let Some((set_idx, ulen)) = miss_set {
-            cache.insert_at_set_after_miss(set_idx, cbuf_id, ulen, pos_abs);
+            cache.insert_at_set_after_miss_for_binding(binding_idx, set_idx, cbuf_id, ulen, pos_abs);
         }
         return Ok((b, off));
     }
@@ -2922,6 +2923,7 @@ pub(super) fn prepare_descriptors(
                                         data.as_slice(),
                                         upload_usize,
                                         cbuf_id,
+                                        binding_idx,
                                         Some((set_idx, ulen)),
                                         cbuf_align,
                                         safe_end,
@@ -2947,6 +2949,7 @@ pub(super) fn prepare_descriptors(
                                 data.as_slice(),
                                 upload_usize,
                                 cbuf_id,
+                                binding_idx,
                                 miss_set,
                                 cbuf_align,
                                 safe_end,
@@ -3007,6 +3010,7 @@ pub(super) fn prepare_descriptors(
                                         data,
                                         upload_usize,
                                         cbuf_id,
+                                        binding_idx,
                                         Some((set_idx, ulen)),
                                         cbuf_align,
                                         safe_end,
@@ -3032,6 +3036,7 @@ pub(super) fn prepare_descriptors(
                                 data,
                                 upload_usize,
                                 cbuf_id,
+                                binding_idx,
                                 miss_set,
                                 cbuf_align,
                                 safe_end,
@@ -3126,7 +3131,12 @@ pub(super) fn prepare_descriptors(
                         && ring_buf != vk::Buffer::null()
                         && let Ok(ulen) = u32::try_from(upload_u64)
                     {
-                        match cache.get_or_set_idx(cbuf_id, ulen, ring.head_abs()) {
+                        match cache.get_or_set_idx_for_binding(
+                            binding_idx,
+                            cbuf_id,
+                            ulen,
+                            ring.head_abs(),
+                        ) {
                             Ok((off, pos_abs)) => {
                                 min_reuse = min_reuse.min(pos_abs);
                                 (ring_buf, off)
@@ -3143,6 +3153,7 @@ pub(super) fn prepare_descriptors(
                                 data.as_slice(),
                                 upload_usize,
                                 cbuf_id,
+                                binding_idx,
                                 Some((set_idx, ulen)),
                                 cbuf_align,
                                 safe_end,
@@ -3166,6 +3177,7 @@ pub(super) fn prepare_descriptors(
                             data.as_slice(),
                             upload_usize,
                             cbuf_id,
+                            binding_idx,
                             miss_set,
                             cbuf_align,
                             safe_end,
@@ -3209,7 +3221,12 @@ pub(super) fn prepare_descriptors(
                         && ring_buf != vk::Buffer::null()
                         && let Ok(ulen) = u32::try_from(upload_u64)
                     {
-                        match cache.get_or_set_idx(cbuf_id, ulen, ring.head_abs()) {
+                        match cache.get_or_set_idx_for_binding(
+                            binding_idx,
+                            cbuf_id,
+                            ulen,
+                            ring.head_abs(),
+                        ) {
                             Ok((off, pos_abs)) => {
                                 min_reuse = min_reuse.min(pos_abs);
                                 (ring_buf, off)
@@ -3226,6 +3243,7 @@ pub(super) fn prepare_descriptors(
                                 data,
                                 upload_usize,
                                 cbuf_id,
+                                binding_idx,
                                 Some((set_idx, ulen)),
                                 cbuf_align,
                                 safe_end,
@@ -3249,6 +3267,7 @@ pub(super) fn prepare_descriptors(
                             data,
                             upload_usize,
                             cbuf_id,
+                            binding_idx,
                             miss_set,
                             cbuf_align,
                             safe_end,

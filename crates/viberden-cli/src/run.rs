@@ -64,7 +64,7 @@ use viberden_hos::loader::{
     load_exefs_into_page_table, load_nro_into_page_table, plan_exefs_load, plan_nro_load,
 };
 use viberden_hos::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 use viberden_hos::multicore::{MultiCoreCpuEnv, MultiCoreGuestMachine, SharedGuestClock};
 use viberden_hos::page_table::{
     DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_32, HOS_ASLR_START_39, HOS_MAP_SMALL_END_32,
@@ -102,7 +102,7 @@ use viberden_hos::services::{
 use viberden_hos::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 use viberden_host_mem::{DeviceMemory, FastmemArena};
 use viberden_host_mem::{
     GuestAddressTranslator, GuestMappedSegment, GuestPagePerms, HostCpuMemoryAdapter, HostMemory,
@@ -120,11 +120,13 @@ use viberden_policy::{
     CpuAccuracyMode, CpuColdCodeMode, CpuThreadingMode, GpuResidencyMode, MemoryLayoutMode,
     PolicyId, PolicyOrigin, PolicyProblem, PolicySet, ProducerCpuWriteMode,
 };
+#[cfg(any(feature = "dynarmic", guest_nce))]
+use viberden_policy::GuestMemoryMode;
 #[cfg(feature = "dynarmic")]
-use viberden_policy::{GuestMemoryMode, PageRewatchMode};
+use viberden_policy::PageRewatchMode;
 use viberden_state::file::StateInfo;
 use viberden_state::{SaveState, StateError, StateReader, StateWriter};
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 use viberden_types::CpuInterruptHandle;
 use viberden_types::{
     ByteLen, ChannelHandle, CodeStats, ContentEpoch, CpuContext, CpuContextA32, CpuCore,
@@ -134,7 +136,11 @@ use viberden_types::{
     WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
-use viberden_types::{HaltReason, InterruptMask};
+use viberden_types::HaltReason;
+#[cfg(any(feature = "dynarmic", guest_nce))]
+use viberden_types::HostPageSize;
+#[cfg(any(test, feature = "dynarmic", guest_nce))]
+use viberden_types::InterruptMask;
 
 #[cfg(feature = "dynarmic")]
 use viberden_cpu_dynarmic::{
@@ -145,7 +151,10 @@ use viberden_cpu_dynarmic::{
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
-#[cfg(feature = "dynarmic")]
+#[cfg(guest_nce)]
+mod nce;
+
+#[cfg(any(feature = "dynarmic", guest_nce))]
 use crate::code_list::CodeList;
 use crate::control_server::{ControlServerHandle, ControlSessionState, LiveControlMetrics};
 use crate::host_romfs::HostDirRomFsStorage;
@@ -1060,7 +1069,7 @@ impl ProducerLander for DynamicGpuProducerLander {
 type LandingRequest = (Vec<(u64, u64)>, bool, bool);
 
 /// What a session returned, with its fastmem and producer access counters.
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 type HostSessionOutcome<T> = (T, FastmemSessionDiag, (u64, u64, u64, u64));
 
 pub(crate) type CliHostMemory = HostMemory<PublishedTranslator, DynamicGpuProducerLander>;
@@ -1943,12 +1952,12 @@ impl HostThreadPlacement {
     }
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 struct CoreIpcMemoryView<'a> {
     guard: HostMemoryAccessGuard<'a, PublishedTranslator, DynamicGpuProducerLander>,
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 impl GuestMemoryAccess for CoreIpcMemoryView<'_> {
     fn read_bytes(
         &mut self,
@@ -1990,7 +1999,7 @@ impl GuestMemoryAccess for CoreIpcMemoryView<'_> {
     }
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 struct HostMultiCoreCpuEnv<'a> {
     cpu: HostCpuMemoryAdapter<'a, PublishedTranslator, DynamicGpuProducerLander>,
     hle_ipc: Option<CoreIpcMemoryView<'a>>,
@@ -2000,7 +2009,7 @@ struct HostMultiCoreCpuEnv<'a> {
     placement: HostThreadPlacement,
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 impl<'a> HostMultiCoreCpuEnv<'a> {
     fn new(
         host: &'a CliHostMemory,
@@ -2027,7 +2036,7 @@ impl<'a> HostMultiCoreCpuEnv<'a> {
     }
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 impl CpuEnv for HostMultiCoreCpuEnv<'_> {
     fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
         self.cpu.read_code(addr)
@@ -2149,7 +2158,7 @@ impl CpuEnv for HostMultiCoreCpuEnv<'_> {
     }
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 impl MultiCoreCpuEnv for HostMultiCoreCpuEnv<'_> {
     fn set_ticks_remaining(&mut self, ticks: u64) {
         self.cpu.set_ticks_remaining(ticks);
@@ -2253,6 +2262,22 @@ fn create_host_memory_with_fastmem_for_cores_bits(
     cpu_core_count: u8,
     address_space_bits: u32,
 ) -> Result<CliHostMemory, String> {
+    create_host_memory_with_arena(dram_bytes, rewatch, cpu_core_count, |len, page_size| {
+        DeviceMemory::new_shared_with_fastmem(len, page_size, address_space_bits)
+    })
+}
+
+/// Memory of a session whose CPU goes through the arena that comes with it from `new_memory`.
+#[cfg(any(feature = "dynarmic", guest_nce))]
+fn create_host_memory_with_arena(
+    dram_bytes: u64,
+    rewatch: PageRewatchConfig,
+    cpu_core_count: u8,
+    new_memory: impl FnOnce(
+        ByteLen,
+        HostPageSize,
+    ) -> Result<(DeviceMemory, Arc<FastmemArena>), HostMemoryError>,
+) -> Result<CliHostMemory, String> {
     let host_page_size =
         probe_host_page_size().map_err(|err| format!("failed to probe host page size: {err}"))?;
     let config = HostMemoryConfig {
@@ -2264,12 +2289,8 @@ fn create_host_memory_with_fastmem_for_cores_bits(
         write_log_capacity_per_writer: WRITE_LOG_CAPACITY_PER_WRITER,
         max_land_revalidation_retries: 8,
     };
-    let (device_mem, arena) = DeviceMemory::new_shared_with_fastmem(
-        config.dram_bytes,
-        host_page_size,
-        address_space_bits,
-    )
-    .map_err(|err| format!("failed to allocate shared fastmem DRAM: {err}"))?;
+    let (device_mem, arena) = new_memory(config.dram_bytes, host_page_size)
+        .map_err(|err| format!("failed to allocate shared fastmem DRAM: {err}"))?;
     let raw_host = HostMemory::with_fastmem(
         config,
         device_mem,
@@ -17219,7 +17240,7 @@ struct BootedProcess {
     service_set: ServiceSet,
     cheats: Option<viberden_hos::CheatEngine>,
     /// Which code is where, unless nothing names it.
-    #[cfg(feature = "dynarmic")]
+    #[cfg(any(feature = "dynarmic", guest_nce))]
     code_version: Option<u64>,
 }
 
@@ -17238,7 +17259,7 @@ impl BootedGuest {
             vi_state: self.vi_state,
             service_set: self.service_set,
             cheats: None,
-            #[cfg(feature = "dynarmic")]
+            #[cfg(any(feature = "dynarmic", guest_nce))]
             code_version: None,
         }
     }
@@ -18598,13 +18619,13 @@ fn boot_exefs_guest_with_resources<P: MappingPublisher>(
         vi_state,
         service_set,
         cheats,
-        #[cfg(feature = "dynarmic")]
+        #[cfg(any(feature = "dynarmic", guest_nce))]
         code_version: Some(code_version(&plan)),
     })
 }
 
 /// Tells apart the versions of a program: the modules that it has and where they are.
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 fn code_version(plan: &viberden_hos::loader::ExefsLoadPlan) -> u64 {
     let modules = plan.modules.iter().flat_map(|module| {
         let at = module.base_va.get().to_le_bytes();
@@ -22313,11 +22334,17 @@ fn run_with_multicore_host_fastmem<T, F>(
 where
     F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
-    let host = Arc::new(create_host_memory_with_fastmem_for_cores(
-        dram_bytes,
-        rewatch,
-        cpu_core_count,
-    )?);
+    let host = create_host_memory_with_fastmem_for_cores(dram_bytes, rewatch, cpu_core_count)?;
+    run_on_multicore_host(host, cpu_core_count, f)
+}
+
+#[cfg(any(feature = "dynarmic", guest_nce))]
+fn run_on_multicore_host<T>(
+    host: CliHostMemory,
+    cpu_core_count: u8,
+    f: impl for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
+) -> Result<HostSessionOutcome<T>, String> {
+    let host = Arc::new(host);
     let run_result = f(&host);
     let counters = host.counters();
     let fastmem_diag = FastmemSessionDiag::from_counters(&counters);
@@ -22330,7 +22357,7 @@ where
     }
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 #[expect(
     clippy::too_many_arguments,
     reason = "binds host memory, guest image, platform, DRAM layout, policies, CLI args, SD FS, host resources, runtime hooks, and multicore constructor"
@@ -22339,7 +22366,7 @@ where
     clippy::too_many_lines,
     reason = "single setup sequence for the guest cores"
 )]
-fn execute_multicore_cpu_on_host_with_resources<'a>(
+fn execute_multicore_cpu_on_host_with_resources<'a, C: CpuCore<HostMultiCoreCpuEnv<'a>> + Send>(
     host: &'a Arc<CliHostMemory>,
     image: &GuestImage<'_>,
     platform: Platform,
@@ -22351,10 +22378,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     sd_fs: Box<dyn VirtualSdFs>,
     resources: BootHostResources<'_>,
     mut opts: SingleCpuRuntimeOptions<'_>,
-    make_cores: impl FnOnce(
-        PlatformFacts,
-        u8,
-    ) -> Result<Vec<DynarmicA64<HostMultiCoreCpuEnv<'a>>>, String>,
+    make_cores: impl FnOnce(PlatformFacts, u8) -> Result<Vec<C>, String>,
 ) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String> {
     let mut publisher = HostMappingPublisher::new(host.as_ref());
     let program_index = resources.program.map_or(0, |program| program.start.index);
@@ -22702,7 +22726,7 @@ where
 }
 
 /// Has the memory of the session backed as `guest_memory` says.
-#[cfg(feature = "dynarmic")]
+#[cfg(any(feature = "dynarmic", guest_nce))]
 fn prepare_guest_memory(host: &CliHostMemory, policies: &PolicySet) -> Result<(), String> {
     match policies.guest_memory_mode() {
         GuestMemoryMode::OnTouch => Ok(()),
@@ -22722,7 +22746,7 @@ struct FastmemSessionDiag {
 }
 
 impl FastmemSessionDiag {
-    #[cfg(feature = "dynarmic")]
+    #[cfg(any(feature = "dynarmic", guest_nce))]
     const fn from_counters(c: &viberden_host_mem::HostMemoryCounters) -> Self {
         Self {
             splits: c.fastmem_splits,
@@ -24157,6 +24181,7 @@ const fn cpu_backend_to_policy_mode(cpu: CpuBackend) -> &'static str {
         CpuBackend::Dynarmic => "dynarmic-base",
         CpuBackend::DynarmicFast => "dynarmic-fast",
         CpuBackend::VerifyBase => "verify-base",
+        CpuBackend::Nce => "nce",
     }
 }
 
@@ -24166,8 +24191,9 @@ fn policy_mode_to_cpu_backend(mode: &str) -> Result<CpuBackend, String> {
         "dynarmic-base" => Ok(CpuBackend::Dynarmic),
         "dynarmic-fast" => Ok(CpuBackend::DynarmicFast),
         "verify-base" => Ok(CpuBackend::VerifyBase),
+        "nce" => Ok(CpuBackend::Nce),
         other => Err(format!(
-            "VIBERDEN_POLICY: cpu_backend={other} is not supported by `viberden-cli run` (supported: interp | dynarmic-base | dynarmic-fast | verify-base)"
+            "VIBERDEN_POLICY: cpu_backend={other} is not supported by `viberden-cli run` (supported: interp | dynarmic-base | dynarmic-fast | verify-base | nce)"
         )),
     }
 }
@@ -24317,6 +24343,18 @@ pub(crate) fn resolve_run_config(
         ));
     }
 
+    if cpu == CpuBackend::Nce {
+        if !cfg!(guest_nce) {
+            return Err(String::from("`--cpu nce` needs an ARM64 host with Linux or Android"));
+        }
+        if policies.cpu_threading_mode() != CpuThreadingMode::Multicore || args.max_steps.is_some()
+        {
+            return Err(String::from(
+                "`--cpu nce` needs `cpu_threading=multicore` and cannot count for `--max-steps`",
+            ));
+        }
+    }
+
     // `None` (auto) boots as Switch 1 until `apply_program` reads the program's NPDM.
     let platform = args.platform.unwrap_or(Platform::Switch1);
     let dram_layout = dram_layout_for_platform(platform, &policies)?;
@@ -24363,7 +24401,7 @@ fn why_the_gpu_runs_in_step(args: &RunArgs, policies: &PolicySet) -> Option<&'st
 fn runs_on_several_cores(policies: &PolicySet) -> bool {
     matches!(
         policies.mode_name(PolicyId::CpuBackend),
-        "dynarmic-base" | "dynarmic-fast"
+        "dynarmic-base" | "dynarmic-fast" | "nce"
     )
 }
 
@@ -24408,7 +24446,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
     {
         let _ = policies.downgrade_to_exact(
             PolicyId::CpuThreading,
-            "only cpu_backend=dynarmic-base and dynarmic-fast run on several cores",
+            "only cpu_backend=dynarmic-base, dynarmic-fast and nce run on several cores",
         );
     }
     if policies.mode_name(PolicyId::CpuThreading) != "multicore" {
@@ -24430,7 +24468,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             PolicyId::CpuBackend => {
                 matches!(
                     selected,
-                    "interp" | "dynarmic-base" | "dynarmic-fast" | "verify-base"
+                    "interp" | "dynarmic-base" | "dynarmic-fast" | "verify-base" | "nce"
                 )
             }
             PolicyId::PresentFilter => {
@@ -24817,6 +24855,9 @@ fn json_escape(raw: &str) -> String {
 }
 
 const fn resolved_uses_fastmem(resolved: &ResolvedRunConfig) -> bool {
+    if matches!(resolved.cpu, CpuBackend::Nce) {
+        return cfg!(guest_nce);
+    }
     cfg!(feature = "dynarmic")
         && matches!(
             resolved.cpu,
@@ -24826,6 +24867,7 @@ const fn resolved_uses_fastmem(resolved: &ResolvedRunConfig) -> bool {
 
 fn fastmem_page_table_enabled(resolved: &ResolvedRunConfig) -> bool {
     resolved_uses_fastmem(resolved)
+        && resolved.cpu != CpuBackend::Nce
         && resolved.policies.cpu_accuracy_mode() != viberden_policy::CpuAccuracyMode::Exact
         && matches!(
             resolved.policies.fastmem_fault_site_mode(),
@@ -26324,7 +26366,7 @@ impl PeriodicStatsState {
         }
     }
 
-    #[cfg(feature = "dynarmic")]
+    #[cfg(any(feature = "dynarmic", guest_nce))]
     fn with_diagnostics(mut self, diagnostics: Arc<viberden_hos::GuestDiagnostics>) -> Self {
         self.diagnostics = Some(diagnostics);
         self
@@ -29179,6 +29221,11 @@ fn execute_run_guest_backend_a32(
                 0,
             ))
         }
+        CpuBackend::Nce => {
+            let _ = (runtime, sd_display);
+            let err = "`--cpu nce` runs 64-bit games only: use `--cpu interp` for this one";
+            Err((String::from(err), 0))
+        }
     }
 }
 
@@ -29193,7 +29240,7 @@ fn execute_run_guest_backend(
     let cores_beside_each_other = params.guest_arch == GuestArch::A64
         && matches!(
             params.resolved.cpu,
-            CpuBackend::Dynarmic | CpuBackend::DynarmicFast
+            CpuBackend::Dynarmic | CpuBackend::DynarmicFast | CpuBackend::Nce
         )
         && params.resolved.policies.cpu_threading_mode() == CpuThreadingMode::Multicore;
     if !cores_beside_each_other && params.runtime.states.has_one_to_load() {
@@ -29454,6 +29501,18 @@ fn execute_run_guest_backend(
                     ),
                     0,
                 ))
+            }
+        }
+        CpuBackend::Nce => {
+            #[cfg(guest_nce)]
+            {
+                nce::run(args, resolved, image, dram_bytes, sd_fs, resources, runtime)
+                    .map_err(|err| (err, 0))
+            }
+            #[cfg(not(guest_nce))]
+            {
+                let _ = runtime;
+                Err((String::from("`--cpu nce` needs an ARM64 host"), 0))
             }
         }
     }

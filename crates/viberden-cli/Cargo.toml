@@ -33,6 +33,9 @@ viberden-state = { path = "../viberden-state" }
 viberden-theme = { path = "../viberden-theme" }
 viberden-types = { path = "../viberden-types" }
 
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))'.dependencies]
+viberden-cpu-nce = { path = "../viberden-cpu-nce" }
+
 [dev-dependencies]
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 viberden-gpu-vk = { path = "../viberden-gpu-vk", features = ["test-hooks"] }

@@ -37,6 +37,7 @@ const CPU_BACKEND_SPEC: PolicySpec = PolicySpec {
             false,
         ),
         PolicyModeSpec::alternative("dynarmic-arm64", false),
+        PolicyModeSpec::alternative("nce", false),
         PolicyModeSpec::verify("verify-base"),
         PolicyModeSpec::verify("verify-fast"),
     ],

@@ -81,6 +81,8 @@ pub(crate) enum CpuBackend {
     Dynarmic,
     DynarmicFast,
     VerifyBase,
+    /// The host runs the code of the guest itself.
+    Nce,
 }
 
 impl CpuBackend {
@@ -90,6 +92,7 @@ impl CpuBackend {
             Self::Dynarmic => "dynarmic",
             Self::DynarmicFast => "dynarmic-fast",
             Self::VerifyBase => "verify-base",
+            Self::Nce => "nce",
         }
     }
 }
@@ -319,7 +322,7 @@ pub(crate) struct ReplayArgs {
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
      viberden-cli run (<file.nro> | <file.nup> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
-     [--cpu interp|dynarmic|dynarmic-fast|verify-base] [--policy <spec>] [--perf-preset exact|fast] \\\n    \
+     [--cpu interp|dynarmic|dynarmic-fast|verify-base|nce] [--policy <spec>] [--perf-preset exact|fast] \\\n    \
      [--sd-dir <dir>] [--save-dir <dir>] [--cache-dir <dir>] \\\n    \
      [--load-state <file>] [--shared-font-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--max-frames <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
@@ -407,8 +410,9 @@ fn parse_cpu_backend(raw: &str) -> Result<CpuBackend, String> {
         "dynarmic" | "dynarmic-base" => Ok(CpuBackend::Dynarmic),
         "dynarmic-fast" => Ok(CpuBackend::DynarmicFast),
         "verify-base" => Ok(CpuBackend::VerifyBase),
+        "nce" => Ok(CpuBackend::Nce),
         other => Err(format!(
-            "invalid `--cpu` `{other}` (expected interp | dynarmic | dynarmic-fast | verify-base)"
+            "invalid `--cpu` `{other}` (expected interp | dynarmic | dynarmic-fast | verify-base | nce)"
         )),
     }
 }
@@ -1827,6 +1831,7 @@ mod tests {
         assert_eq!(CpuBackend::Interp.as_str(), "interp");
         assert_eq!(CpuBackend::Dynarmic.as_str(), "dynarmic");
         assert_eq!(CpuBackend::VerifyBase.as_str(), "verify-base");
+        assert_eq!(CpuBackend::Nce.as_str(), "nce");
 
         let full = parse_args(&args(&[
             "run",

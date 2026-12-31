@@ -48,6 +48,13 @@ fn cargo_env_present(key: &str) -> bool {
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    // The host can run the code of the guest itself (`viberden-cpu-nce`).
+    println!("cargo::rustc-check-cfg=cfg(guest_nce)");
+    if cargo_env("CARGO_CFG_TARGET_ARCH") == "aarch64"
+        && matches!(cargo_env("CARGO_CFG_TARGET_OS").as_str(), "linux" | "android")
+    {
+        println!("cargo::rustc-cfg=guest_nce");
+    }
 
     let pkg_name = cargo_env("CARGO_PKG_NAME");
     let profile = cargo_env("PROFILE");

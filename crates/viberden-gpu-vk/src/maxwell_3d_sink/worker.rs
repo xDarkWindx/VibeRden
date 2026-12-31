@@ -421,7 +421,9 @@ pub(super) const INLINE_CBUF_CAP: usize = CbufData::INLINE;
 /// bandwidth by 60% while `FoundConstants::bytes` retains 64-byte inline storage on `gpu-front`.
 #[derive(Debug, Clone)]
 pub(crate) enum CbufData {
-    Found(Arc<FoundConstants>),
+    /// Carries cached `bytes.len()` in the 8-byte enum padding so `vk-maxwell3d` checks lengths on
+    /// `UniformKeepCache` hits without dereferencing `Arc<FoundConstants>` across CPU cores.
+    Found(Arc<FoundConstants>, u32),
     Shared(Arc<[u8]>),
     Inline {
         len: u16,
@@ -432,10 +434,12 @@ pub(crate) enum CbufData {
 impl CbufData {
     pub(crate) const INLINE: usize = 16;
 
-    pub(crate) const EMPTY: Self = Self::Inline {
-        len: 0,
-        data: [0; Self::INLINE],
-    };
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_found(found: Arc<FoundConstants>) -> Self {
+        let len = u32::try_from(found.bytes.len()).unwrap_or(u32::MAX);
+        Self::Found(found, len)
+    }
 
     #[inline]
     #[must_use]
@@ -454,9 +458,19 @@ impl CbufData {
 
     #[inline]
     #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Found(_, len) => *len as usize,
+            Self::Shared(arc) => arc.len(),
+            Self::Inline { len, .. } => usize::from(*len),
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Found(arc) => arc.bytes.as_slice(),
+            Self::Found(arc, _) => arc.bytes.as_slice(),
             Self::Shared(arc) => arc.as_ref(),
             Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
         }
@@ -1289,13 +1303,23 @@ fn reset_draw_req_for_pool(
         false
     };
     req.cached_rt_zeta = None;
-    req.rts.clear();
-    req.zeta = None;
-    req.resident_textures.clear();
+    if !req.rts.is_empty() {
+        req.rts.clear();
+    }
+    if req.zeta.is_some() {
+        req.zeta = None;
+    }
+    if !req.resident_textures.is_empty() {
+        req.resident_textures.clear();
+    }
     req.resident_tex_banks = [None, None];
     req.normal_tex_banks = [None, None];
-    req.normal_textures.clear();
-    req.evict_texture_content_ids.clear();
+    if !req.normal_textures.is_empty() {
+        req.normal_textures.clear();
+    }
+    if !req.evict_texture_content_ids.is_empty() {
+        req.evict_texture_content_ids.clear();
+    }
     // Cached-preamble draws (99.5% of draws) never populate optional stages, pretranslated
     // shaders, or `vertex_layout`, so skip touching those 10 fields on the hot path.
     if !had_cached_preamble {
@@ -1310,39 +1334,62 @@ fn reset_draw_req_for_pool(
         req.vertex_layout.streams.clear();
         req.vertex_layout.attributes.clear();
     }
-    req.vertex_buffers.clear();
+    if !req.vertex_buffers.is_empty() {
+        req.vertex_buffers.clear();
+    }
     req.resident_vbs.clear();
     req.resident_ib = None;
     req.cached_max_index = None;
     if local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS {
-        for (_, _, data) in &mut req.cbufs {
-            if let CbufData::Shared(arc) = data
+        for (_, _, data) in req.cbufs.drain(..) {
+            if let CbufData::Shared(mut arc) = data
+                && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
                 && arc.len() <= MAX_RECYCLED_CBUF_LEN
-                && Arc::get_mut(arc).is_some()
+                && Arc::get_mut(&mut arc).is_some()
             {
-                if let CbufData::Shared(owned) = std::mem::replace(data, CbufData::EMPTY) {
-                    local_cbuf_arcs.push(owned);
-                    if local_cbuf_arcs.len() >= MAX_RECYCLED_CBUF_ARCS {
-                        break;
-                    }
-                }
+                local_cbuf_arcs.push(arc);
             }
         }
+    } else {
+        req.cbufs.clear();
     }
-    req.cbufs.clear();
     req.cbuf_ids.clear();
-    req.indirect_ubo_patches.clear();
-    req.resident_ubos.clear();
-    req.ssbos.clear();
-    req.ssbo_updates.clear();
-    req.shared_ssbo_groups.clear();
-    req.storage_images.clear();
-    req.xfb_config = None;
-    req.written_ssbos.clear();
-    req.early_copies.clear();
-    req.xfb_buffers.clear();
-    req.resident_storage_images.clear();
-    req.blend_states.clear();
+    if !req.indirect_ubo_patches.is_empty() {
+        req.indirect_ubo_patches.clear();
+    }
+    if !req.resident_ubos.is_empty() {
+        req.resident_ubos.clear();
+    }
+    if !req.ssbos.is_empty() {
+        req.ssbos.clear();
+    }
+    if !req.ssbo_updates.is_empty() {
+        req.ssbo_updates.clear();
+    }
+    if !req.shared_ssbo_groups.is_empty() {
+        req.shared_ssbo_groups.clear();
+    }
+    if !req.storage_images.is_empty() {
+        req.storage_images.clear();
+    }
+    if req.xfb_config.is_some() {
+        req.xfb_config = None;
+    }
+    if !req.written_ssbos.is_empty() {
+        req.written_ssbos.clear();
+    }
+    if !req.early_copies.is_empty() {
+        req.early_copies.clear();
+    }
+    if !req.xfb_buffers.is_empty() {
+        req.xfb_buffers.clear();
+    }
+    if !req.resident_storage_images.is_empty() {
+        req.resident_storage_images.clear();
+    }
+    if !req.blend_states.is_empty() {
+        req.blend_states.clear();
+    }
 }
 
 #[expect(clippy::vec_box, reason = "the boxes themselves are recycled")]
@@ -1463,33 +1510,6 @@ pub(super) fn should_publish_resident_snapshot(
     after_rev: Option<u64>,
 ) -> bool {
     is_err || session_recreated || after_rev != before_rev
-}
-
-fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64) {
-    (
-        tex.stage,
-        tex.slot,
-        Maxwell3dTextureUpload {
-            vk_format: tex.vk_format,
-            is_bc: tex.is_bc,
-            aspect: tex.aspect,
-            target: tex.target,
-            width: tex.width,
-            height: tex.height,
-            depth: tex.depth,
-            array_layers: tex.array_layers,
-            view_layers: tex.view_layers,
-            mip_levels: tex.mip_levels,
-            swizzle: tex.swizzle,
-            mip_regions: &tex.mip_regions,
-            data: &tex.pixels,
-            astc_gpu_block_dims: tex.astc_gpu_block_dims,
-            sampler: tex.sampler,
-            is_texel_buffer: tex.is_texel_buffer,
-            texel_window: tex.texel_window,
-        },
-        tex.content_id,
-    )
 }
 
 const EAGER_END_SUBMIT_MIN_OPS: u32 = 256;
@@ -2078,125 +2098,6 @@ impl WorkerState {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "builds the session request from one draw message"
-    )]
-    fn handle_resident_draw(
-        &mut self,
-        req: &mut WorkerResidentDrawReq,
-        force_flush: bool,
-    ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let total_norm_tex = req
-            .normal_tex_banks
-            .iter()
-            .flatten()
-            .map(|b| b.len())
-            .sum::<usize>()
-            .saturating_add(req.normal_textures.len());
-        if total_norm_tex == 0 {
-            return self.handle_resident_draw_inner(req, &[], force_flush);
-        }
-        self.handle_resident_draw_with_norm_textures(req, total_norm_tex, force_flush)
-    }
-
-    #[inline(never)]
-    fn handle_resident_draw_with_norm_textures(
-        &mut self,
-        req: &mut WorkerResidentDrawReq,
-        total_norm_tex: usize,
-        force_flush: bool,
-    ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let banks = std::mem::take(&mut req.normal_tex_banks);
-        let norm = std::mem::take(&mut req.normal_textures);
-        let mut tex_iter = banks
-            .iter()
-            .flatten()
-            .flat_map(|b| b.iter())
-            .chain(norm.iter());
-        let tex_1: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 1];
-        let tex_2: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 2];
-        let tex_3: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 3];
-        let tex_4: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 4];
-        let mut tex_8: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 8];
-        let tex_heap: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>;
-        let textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)] = match total_norm_tex
-        {
-            0 => &[],
-            1 => {
-                if let Some(t0) = tex_iter.next() {
-                    tex_1 = [make_tex(t0)];
-                    &tex_1
-                } else {
-                    &[]
-                }
-            }
-            2 => {
-                if let (Some(t0), Some(t1)) = (tex_iter.next(), tex_iter.next()) {
-                    tex_2 = [make_tex(t0), make_tex(t1)];
-                    &tex_2
-                } else {
-                    &[]
-                }
-            }
-            3 => {
-                if let (Some(t0), Some(t1), Some(t2)) =
-                    (tex_iter.next(), tex_iter.next(), tex_iter.next())
-                {
-                    tex_3 = [make_tex(t0), make_tex(t1), make_tex(t2)];
-                    &tex_3
-                } else {
-                    &[]
-                }
-            }
-            4 => {
-                if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_4 = [make_tex(t0), make_tex(t1), make_tex(t2), make_tex(t3)];
-                    &tex_4
-                } else {
-                    &[]
-                }
-            }
-            5..=8 => {
-                if let Some(first) = tex_iter.next() {
-                    tex_8 = [make_tex(first); 8];
-                    let mut n = 1usize;
-                    for t in tex_iter {
-                        if let Some(slot) = tex_8.get_mut(n) {
-                            *slot = make_tex(t);
-                            n = n.saturating_add(1);
-                        }
-                    }
-                    tex_8.get(..n).unwrap_or(&tex_8)
-                } else {
-                    &[]
-                }
-            }
-            _ => {
-                let mut v = Vec::with_capacity(total_norm_tex);
-                for bank in banks.iter().flatten() {
-                    for t in bank.iter() {
-                        v.push(make_tex(t));
-                    }
-                }
-                for t in &norm {
-                    v.push(make_tex(t));
-                }
-                tex_heap = v;
-                &tex_heap
-            }
-        };
-        let res = self.handle_resident_draw_inner(req, textures, force_flush);
-        req.normal_tex_banks = banks;
-        req.normal_textures = norm;
-        res
-    }
-
     #[cold]
     #[inline(never)]
     fn collect_inline_ssbos<'a>(
@@ -2211,89 +2112,13 @@ impl WorkerState {
         out
     }
 
-    #[inline(never)]
-    fn handle_resident_draw_cbuf36(
-        &mut self,
-        req: &mut WorkerResidentDrawReq,
-        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
-        force_flush: bool,
-    ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let cbufs = std::mem::take(&mut req.cbufs);
-        let mut cbuf_36 = [(ShaderStage::Vertex, 0, &[][..]); 36];
-        let mut n = 0usize;
-        for (st, slot, bytes) in &cbufs {
-            if let Some(dst) = cbuf_36.get_mut(n) {
-                *dst = (*st, *slot, bytes.as_slice());
-                n = n.saturating_add(1);
-            }
-        }
-        let res = self.handle_resident_draw_with_cbufs(
-            req,
-            textures,
-            cbuf_36.get(..n).unwrap_or(&[]),
-            force_flush,
-        );
-        req.cbufs = cbufs;
-        res
-    }
-
-    fn handle_resident_draw_inner(
-        &mut self,
-        req: &mut WorkerResidentDrawReq,
-        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
-        force_flush: bool,
-    ) -> Result<ResidentDrawOutput, VkBackendError> {
-        if req.cbufs.is_empty() {
-            return self.handle_resident_draw_with_cbufs(req, textures, &[], force_flush);
-        }
-        if req.cbufs.len() > 16 && req.cbufs.len() <= 36 {
-            return self.handle_resident_draw_cbuf36(req, textures, force_flush);
-        }
-        let cbufs = std::mem::take(&mut req.cbufs);
-        let mut cbuf_4: [(ShaderStage, u32, &[u8]); 4];
-        let mut cbuf_16: [(ShaderStage, u32, &[u8]); 16];
-        let cbuf_heap: Vec<(ShaderStage, u32, &[u8])>;
-        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if cbufs.len() <= 4 {
-            cbuf_4 = [(ShaderStage::Vertex, 0, &[]); 4];
-            let mut n = 0usize;
-            for (st, slot, bytes) in &cbufs {
-                if let Some(dst) = cbuf_4.get_mut(n) {
-                    *dst = (*st, *slot, bytes.as_slice());
-                    n = n.saturating_add(1);
-                }
-            }
-            cbuf_4.get(..n).unwrap_or(&[])
-        } else if cbufs.len() <= 16 {
-            cbuf_16 = [(ShaderStage::Vertex, 0, &[]); 16];
-            let mut n = 0usize;
-            for (st, slot, bytes) in &cbufs {
-                if let Some(dst) = cbuf_16.get_mut(n) {
-                    *dst = (*st, *slot, bytes.as_slice());
-                    n = n.saturating_add(1);
-                }
-            }
-            cbuf_16.get(..n).unwrap_or(&[])
-        } else {
-            cbuf_heap = cbufs
-                .iter()
-                .map(|(st, slot, bytes)| (*st, *slot, bytes.as_slice()))
-                .collect();
-            &cbuf_heap
-        };
-        let res = self.handle_resident_draw_with_cbufs(req, textures, cbuf_refs, force_flush);
-        req.cbufs = cbufs;
-        res
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "builds the session request from one draw message"
     )]
-    fn handle_resident_draw_with_cbufs(
+    fn handle_resident_draw(
         &mut self,
         req: &mut WorkerResidentDrawReq,
-        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
-        cbuf_refs: &[(ShaderStage, u32, &[u8])],
         force_flush: bool,
     ) -> Result<ResidentDrawOutput, VkBackendError> {
         let diag_tick = self.draw_diag_tick;
@@ -2361,7 +2186,7 @@ impl WorkerState {
             topology: req.topology,
             vertex_layout: vertex_layout_ref,
             vertex_buffers: vb_refs,
-            cbufs: cbuf_refs,
+            cbufs: &[],
             viewport: req.viewport,
             scissor: req.scissor,
             depth_state: req.depth_state,
@@ -2465,6 +2290,10 @@ impl WorkerState {
             Some(p) if req.blend_states.is_empty() => p.preamble_id,
             _ => 0,
         };
+        let stream_attr_ends = req
+            .cached_preamble
+            .as_deref()
+            .map(|p| &p.stream_attr_ends);
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
         let out = session.execute_resident_draw(
             &ResidentDrawRequest {
@@ -2480,10 +2309,12 @@ impl WorkerState {
                         .as_deref()
                         .map_or(&[][..], Vec::as_slice),
                 ],
-                normal_textures: textures,
+                decoded_tex_banks: &req.normal_tex_banks,
+                decoded_textures: &req.normal_textures,
                 evict_texture_content_ids: &req.evict_texture_content_ids,
                 heap,
                 desc: &desc,
+                owned_cbufs: Some(req.cbufs.as_slice()),
                 cbuf_ids: &req.cbuf_ids,
                 indirect_ubo_patches: &req.indirect_ubo_patches,
                 vs_digest: vs_digest_val,
@@ -2504,6 +2335,7 @@ impl WorkerState {
                 resident_storage_images: &req.resident_storage_images,
                 resident_vbs: &req.resident_vbs,
                 resident_ib: req.resident_ib,
+                stream_attr_ends,
                 cached_max_index: req.cached_max_index,
                 xfb_config: req.xfb_config.as_ref(),
                 xfb_buffers: &req.xfb_buffers,

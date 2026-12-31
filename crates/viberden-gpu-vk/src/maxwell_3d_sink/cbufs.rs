@@ -3497,7 +3497,7 @@ fn fetch_stage_cbufs_cached(
                     expected = Some(found);
                 } else {
                     let id = found.id;
-                    out.push((stage, cbuf.binding, CbufData::Found(found)));
+                    out.push((stage, cbuf.binding, CbufData::from_found(found)));
                     out_ids.push(id);
                     continue;
                 }
@@ -3878,7 +3878,7 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
     for (p, opt_f) in plan.iter().zip(ahead.found.iter_mut()) {
         if let Some(found) = opt_f.take() {
             let id = found.id;
-            cbufs.push((p.stage, u32::from(p.slot), CbufData::Found(found)));
+            cbufs.push((p.stage, u32::from(p.slot), CbufData::from_found(found)));
             cbuf_ids.push(id);
         }
     }

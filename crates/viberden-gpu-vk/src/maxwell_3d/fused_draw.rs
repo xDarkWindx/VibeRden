@@ -13,9 +13,10 @@ use viberden_shader::{DRAW_INSTANCE_OFFSET_PUSH_CONSTANT, ShaderStage};
 
 use super::barriers::make_readback_host_barrier;
 use super::descriptors::{
-    GEOMETRY_UPLOAD_ALIGN, Maxwell3dStorageImageInput, PreparedSet0, alloc_transient_buffer,
-    bind_bindless_heap, cmd_ssbo_write_barrier_if_needed, prepare_descriptors,
-    record_storage_images_readback, record_storage_images_upload, upload_transient_vertex_buffers,
+    CbufSlices, GEOMETRY_UPLOAD_ALIGN, Maxwell3dStorageImageInput, PreparedSet0,
+    alloc_transient_buffer, bind_bindless_heap, cmd_ssbo_write_barrier_if_needed,
+    prepare_descriptors, record_storage_images_readback, record_storage_images_upload,
+    upload_transient_vertex_buffers,
 };
 use super::pipeline::{
     Maxwell3dTessellationStages, Maxwell3dVkPipeline, cmd_set_depth_bias_with_repr,
@@ -1296,7 +1297,7 @@ impl Maxwell3dVkSession {
             ctx,
             dev,
             pipe,
-            desc.cbufs,
+            CbufSlices::Raw(desc.cbufs),
             &[],
             ssbos,
             shared_ssbos,
@@ -1471,12 +1472,23 @@ impl Maxwell3dVkSession {
                     .checked_add(u64::from(instance_count))
                     .ok_or_else(oob)?
                     .checked_sub(1);
-                for stream in &layout.streams {
-                    let Some(vb_len) = vb_len_for(stream.binding) else {
+                for (stream_idx, stream) in layout.streams.iter().enumerate() {
+                    let vb_len = if let Some(&(b, _, _, sz)) = req.resident_vbs.get(stream_idx)
+                        && b == stream.binding
+                    {
+                        sz
+                    } else if let Some(sz) = vb_len_for(stream.binding) {
+                        sz
+                    } else {
                         return Ok(false);
                     };
-                    let max_attr_end =
-                        stream_max_attr_end(layout, stream.binding).ok_or_else(oob)?;
+                    let max_attr_end = if let Some(ends) = req.stream_attr_ends
+                        && let Some(&end) = ends.get(stream.binding as usize)
+                    {
+                        end
+                    } else {
+                        stream_max_attr_end(layout, stream.binding).ok_or_else(oob)?
+                    };
                     if max_attr_end == 0 {
                         continue;
                     }
@@ -1918,6 +1930,242 @@ impl Maxwell3dVkSession {
     }
 
     #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "plans all uploads of a draw directly from decoded texture banks with O(1) Arc bank skip"
+    )]
+    pub(super) fn prepare_resident_texture_uploads_into(
+        &mut self,
+        decoded_tex_banks: &[Option<Arc<[crate::maxwell_3d_sink::DecodedTexture2d]>>; 2],
+        decoded_textures: &[crate::maxwell_3d_sink::DecodedTexture2d],
+        heap: Option<&HeapDrawInput<'_>>,
+        transient: &mut DrawTransient,
+        mut transient_bound_keys: Option<&mut Vec<(u8, u32)>>,
+        allow_chunked_flush: bool,
+        uploads: &mut Vec<FusedTexUpload>,
+    ) -> Res<bool> {
+        uploads.clear();
+        let mut chunk_bytes: u64 = 0;
+        let mut has_texel_window = false;
+        if let Some(heap) = heap
+            && !heap.resident_only
+        {
+            self.retain_heap_bound_textures(heap);
+        }
+        for (bank_idx, opt_bank) in decoded_tex_banks.iter().enumerate() {
+            let Some(bank) = opt_bank else {
+                continue;
+            };
+            if bank.is_empty() {
+                continue;
+            }
+            if let Some(cached) = &self.last_norm_tex_banks[bank_idx]
+                && Arc::ptr_eq(&cached.bank, bank)
+                && cached.evict_gen == self.resident_texture_evict_gen
+                && (self.bound_textures.touched_since_bank(bank_idx) & cached.slot_mask) == 0
+            {
+                continue;
+            }
+            let first_stage = bank[0].stage.as_u8();
+            let mut same_stage = usize::from(first_stage) < 5;
+            let mut slot_mask = 0u128;
+            let mut bank_cacheable = true;
+            let evict_before = self.resident_texture_evict_gen;
+            for tex in bank.iter() {
+                if tex.texel_window.is_some() {
+                    has_texel_window = true;
+                    bank_cacheable = false;
+                }
+                if tex.stage.as_u8() != first_stage || tex.slot >= crate::maxwell_3d_state::MAX_TEXTURE_2D_SLOTS {
+                    same_stage = false;
+                } else {
+                    slot_mask |= 1u128 << tex.slot;
+                }
+                let cached_ok = self.prepare_one_decoded_texture(
+                    tex,
+                    transient,
+                    &mut transient_bound_keys,
+                    allow_chunked_flush,
+                    uploads,
+                    &mut chunk_bytes,
+                )?;
+                bank_cacheable &= cached_ok;
+            }
+            if bank_cacheable && same_stage && evict_before == self.resident_texture_evict_gen {
+                self.bound_textures.arm_bank_watch(bank_idx, first_stage);
+                self.last_norm_tex_banks[bank_idx] = Some(super::NormTexBankCacheEntry {
+                    bank: Arc::clone(bank),
+                    slot_mask,
+                    evict_gen: self.resident_texture_evict_gen,
+                });
+            }
+        }
+        for tex in decoded_textures {
+            if tex.texel_window.is_some() {
+                has_texel_window = true;
+            }
+            self.prepare_one_decoded_texture(
+                tex,
+                transient,
+                &mut transient_bound_keys,
+                allow_chunked_flush,
+                uploads,
+                &mut chunk_bytes,
+            )?;
+        }
+        if let Some(heap) = heap {
+            for (tic, upload, content_id) in heap.textures {
+                self.prepare_one_texture_upload(
+                    ShaderStage::Fragment,
+                    0,
+                    (HEAP_BIND_STAGE, *tic),
+                    upload,
+                    *content_id,
+                    transient,
+                    &mut transient_bound_keys,
+                    allow_chunked_flush,
+                    uploads,
+                    &mut chunk_bytes,
+                )?;
+            }
+        }
+        Ok(has_texel_window)
+    }
+
+    #[inline]
+    fn decoded_tex_to_upload(
+        tex: &crate::maxwell_3d_sink::DecodedTexture2d,
+    ) -> Maxwell3dTextureUpload<'_> {
+        Maxwell3dTextureUpload {
+            vk_format: tex.vk_format,
+            is_bc: tex.is_bc,
+            aspect: tex.aspect,
+            target: tex.target,
+            width: tex.width,
+            height: tex.height,
+            depth: tex.depth,
+            array_layers: tex.array_layers,
+            view_layers: tex.view_layers,
+            mip_levels: tex.mip_levels,
+            swizzle: tex.swizzle,
+            mip_regions: &tex.mip_regions,
+            data: &tex.pixels,
+            astc_gpu_block_dims: tex.astc_gpu_block_dims,
+            sampler: tex.sampler,
+            is_texel_buffer: tex.is_texel_buffer,
+            texel_window: tex.texel_window,
+        }
+    }
+
+    /// Processes one [`DecodedTexture2d`], returning `true` when it resolved cleanly to a
+    /// persistent resident `BoundTextureSlot` (`fast_hit: Some`) without uploading or adding
+    /// transient keys.
+    #[inline]
+    fn prepare_one_decoded_texture(
+        &mut self,
+        tex: &crate::maxwell_3d_sink::DecodedTexture2d,
+        transient: &mut DrawTransient,
+        transient_bound_keys: &mut Option<&mut Vec<(u8, u32)>>,
+        allow_chunked_flush: bool,
+        uploads: &mut Vec<FusedTexUpload>,
+        chunk_bytes: &mut u64,
+    ) -> Res<bool> {
+        let map_key = (tex.stage.as_u8(), tex.slot);
+        if !tex.is_texel_buffer && tex.content_id != 0 {
+            let res_key = ResidentTextureKey::from_fields(
+                0,
+                1,
+                tex.content_id,
+                tex.width,
+                tex.height,
+                tex.depth,
+                tex.mip_levels,
+                tex.array_layers,
+                tex.vk_format,
+                tex.target,
+            );
+            let (_, view_type, _) = tex_target_to_vk_types(tex.target);
+            let view_key = ResidentImageViewKey {
+                view_type,
+                vk_format: tex.vk_format,
+                aspect: tex.aspect,
+                mip_levels: tex.mip_levels,
+                array_layers: tex.view_layers,
+                swizzle: tex.swizzle,
+            };
+            let want_fast = BoundTexFastHit {
+                res_key,
+                view_key,
+                sampler: tex.sampler,
+                evict_gen: self.resident_texture_evict_gen,
+            };
+            if let Some(bound_slot) = self.bound_textures.get(&map_key)
+                && bound_slot.fast_hit == Some(want_fast)
+            {
+                return Ok(true);
+            }
+            let stage_slot_ok = matches!(
+                tex.stage,
+                ShaderStage::Vertex
+                    | ShaderStage::TessControl
+                    | ShaderStage::TessEval
+                    | ShaderStage::Geometry
+                    | ShaderStage::Task
+                    | ShaderStage::Mesh
+                    | ShaderStage::Fragment
+            ) && tex.slot < crate::maxwell_3d_state::MAX_TEXTURE_2D_SLOTS;
+            let sampler_ok = self.device_limits.sampler_mirror_clamp_to_edge
+                || (!matches!(
+                    tex.sampler.address_u,
+                    crate::maxwell_3d_state::Maxwell3dAddressMode::MirrorClampToEdge
+                ) && !matches!(
+                    tex.sampler.address_v,
+                    crate::maxwell_3d_state::Maxwell3dAddressMode::MirrorClampToEdge
+                ) && !matches!(
+                    tex.sampler.address_w,
+                    crate::maxwell_3d_state::Maxwell3dAddressMode::MirrorClampToEdge
+                ));
+            let l1_idx = super::resident_tex_l1_idx(&res_key, &view_key);
+            if stage_slot_ok
+                && sampler_ok
+                && let Some(Some(l1)) = self.resident_tex_l1.get(l1_idx)
+                && l1.evict_gen == self.resident_texture_evict_gen
+                && l1.res_key == res_key
+                && l1.view_key == view_key
+            {
+                let image = l1.image;
+                let view = l1.view;
+                let sampler = self.get_or_create_sampler(tex.sampler)?;
+                self.bound_textures.insert(
+                    map_key,
+                    crate::maxwell_3d_state::BoundTextureSlot {
+                        image,
+                        view,
+                        buffer_view: vk::BufferView::null(),
+                        sampler,
+                        layout: Lay::SHADER_READ_ONLY_OPTIMAL,
+                        fast_hit: Some(want_fast),
+                    },
+                );
+                return Ok(true);
+            }
+        }
+        let upload = Self::decoded_tex_to_upload(tex);
+        self.prepare_one_texture_upload(
+            tex.stage,
+            tex.slot,
+            map_key,
+            &upload,
+            tex.content_id,
+            transient,
+            transient_bound_keys,
+            allow_chunked_flush,
+            uploads,
+            chunk_bytes,
+        )
+    }
+
+    #[expect(
         clippy::too_many_lines,
         reason = "plans all uploads of a draw before recording any of them"
     )]
@@ -1930,11 +2178,6 @@ impl Maxwell3dVkSession {
         allow_chunked_flush: bool,
         uploads: &mut Vec<FusedTexUpload>,
     ) -> Res<()> {
-        const TEX_CHUNK_MAX_COUNT: usize = 128;
-        const TEX_CHUNK_MAX_BYTES: u64 = 48 * 1024 * 1024;
-        const TEX_UPLOAD_ALIGN: u64 = 256;
-
-        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         uploads.clear();
         let mut chunk_bytes: u64 = 0;
         if let Some(heap) = heap
@@ -1959,6 +2202,45 @@ impl Maxwell3dVkSession {
                 )
             }));
         for (stage, slot, map_key, upload, content_id) in items {
+            self.prepare_one_texture_upload(
+                stage,
+                slot,
+                map_key,
+                upload,
+                content_id,
+                transient,
+                &mut transient_bound_keys,
+                allow_chunked_flush,
+                uploads,
+                &mut chunk_bytes,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "plans upload/cache binding for one texture slot"
+    )]
+    fn prepare_one_texture_upload(
+        &mut self,
+        stage: ShaderStage,
+        slot: u32,
+        map_key: (u8, u32),
+        upload: &Maxwell3dTextureUpload<'_>,
+        content_id: u64,
+        transient: &mut DrawTransient,
+        transient_bound_keys: &mut Option<&mut Vec<(u8, u32)>>,
+        allow_chunked_flush: bool,
+        uploads: &mut Vec<FusedTexUpload>,
+        chunk_bytes: &mut u64,
+    ) -> Res<bool> {
+        const TEX_CHUNK_MAX_COUNT: usize = 128;
+        const TEX_CHUNK_MAX_BYTES: u64 = 48 * 1024 * 1024;
+        const TEX_UPLOAD_ALIGN: u64 = 256;
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        {
             if upload.is_texel_buffer {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let buffer_view = if let Some(window) = upload.texel_window {
@@ -1994,7 +2276,7 @@ impl Maxwell3dVkSession {
                         fast_hit: None,
                     },
                 );
-                continue;
+                return Ok(false);
             }
             let res_key = ResidentTextureKey::from_upload(0, 1, content_id, upload);
             let (_, view_type, _) = tex_target_to_vk_types(upload.target);
@@ -2016,30 +2298,56 @@ impl Maxwell3dVkSession {
                 && let Some(bound_slot) = self.bound_textures.get(&map_key)
                 && bound_slot.fast_hit == Some(want_fast)
             {
-                continue;
+                return Ok(true);
             }
-            Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
-            let sampler = self.get_or_create_sampler(upload.sampler)?;
+            let stage_slot_ok = matches!(
+                stage,
+                ShaderStage::Vertex
+                    | ShaderStage::TessControl
+                    | ShaderStage::TessEval
+                    | ShaderStage::Geometry
+                    | ShaderStage::Task
+                    | ShaderStage::Mesh
+                    | ShaderStage::Fragment
+            ) && slot < crate::maxwell_3d_state::MAX_TEXTURE_2D_SLOTS;
+            let sampler_ok = self.device_limits.sampler_mirror_clamp_to_edge
+                || (!matches!(
+                    upload.sampler.address_u,
+                    crate::maxwell_3d_state::Maxwell3dAddressMode::MirrorClampToEdge
+                ) && !matches!(
+                    upload.sampler.address_v,
+                    crate::maxwell_3d_state::Maxwell3dAddressMode::MirrorClampToEdge
+                ) && !matches!(
+                    upload.sampler.address_w,
+                    crate::maxwell_3d_state::Maxwell3dAddressMode::MirrorClampToEdge
+                ));
             let l1_idx = super::resident_tex_l1_idx(&res_key, &view_key);
             if content_id != 0
+                && stage_slot_ok
+                && sampler_ok
                 && let Some(Some(l1)) = self.resident_tex_l1.get(l1_idx)
                 && l1.evict_gen == self.resident_texture_evict_gen
                 && l1.res_key == res_key
                 && l1.view_key == view_key
             {
+                let image = l1.image;
+                let view = l1.view;
+                let sampler = self.get_or_create_sampler(upload.sampler)?;
                 self.bound_textures.insert(
                     map_key,
                     crate::maxwell_3d_state::BoundTextureSlot {
-                        image: l1.image,
-                        view: l1.view,
+                        image,
+                        view,
                         buffer_view: vk::BufferView::null(),
                         sampler,
                         layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                         fast_hit: Some(want_fast),
                     },
                 );
-                continue;
+                return Ok(true);
             }
+            Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
+            let sampler = self.get_or_create_sampler(upload.sampler)?;
             if content_id != 0
                 && let Some(entry) = self.resident_textures.get_mut(&res_key)
             {
@@ -2069,7 +2377,7 @@ impl Maxwell3dVkSession {
                         fast_hit: Some(want_fast),
                     },
                 );
-                continue;
+                return Ok(true);
             }
             if content_id != 0
                 && let Some((_, pending_tex)) = transient
@@ -2092,7 +2400,7 @@ impl Maxwell3dVkSession {
                         fast_hit: None,
                     },
                 );
-                continue;
+                return Ok(false);
             }
             if upload.data.is_empty() != upload.mip_regions.is_empty() {
                 return Err(E::ReadbackError(format!(
@@ -2119,7 +2427,7 @@ impl Maxwell3dVkSession {
             if allow_chunked_flush
                 && !uploads.is_empty()
                 && (uploads.len() >= TEX_CHUNK_MAX_COUNT
-                    || chunk_bytes.saturating_add(data_len) > TEX_CHUNK_MAX_BYTES
+                    || (*chunk_bytes).saturating_add(data_len) > TEX_CHUNK_MAX_BYTES
                     || arena_full)
             {
                 let cb = self.acquire_batched_command_buffer()?;
@@ -2141,7 +2449,7 @@ impl Maxwell3dVkSession {
                     )?;
                 }
                 uploads.clear();
-                chunk_bytes = 0;
+                *chunk_bytes = 0;
                 let pending_now = std::mem::take(&mut transient.pending_textures);
                 for (k, img) in pending_now {
                     self.insert_resident_texture(k, img, &mut transient.retired_textures);
@@ -2209,7 +2517,7 @@ impl Maxwell3dVkSession {
             if let Some(buf) = owned_staging {
                 transient.tex_stagings.push(buf);
             }
-            chunk_bytes = chunk_bytes.saturating_add(data_len);
+            *chunk_bytes = (*chunk_bytes).saturating_add(data_len);
             if content_id != 0 {
                 transient.pending_textures.push((res_key, tex));
             } else {
@@ -2239,7 +2547,7 @@ impl Maxwell3dVkSession {
                 astc_gpu_block_dims: upload.astc_gpu_block_dims,
             });
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn prepare_fused_readback_plan(
@@ -2377,7 +2685,7 @@ impl Maxwell3dVkSession {
             ctx,
             dev,
             p,
-            req.desc.cbufs,
+            CbufSlices::Raw(req.desc.cbufs),
             &[],
             req.ssbos,
             req.shared_ssbos,

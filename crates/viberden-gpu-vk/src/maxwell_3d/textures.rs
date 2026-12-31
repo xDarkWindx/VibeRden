@@ -39,6 +39,10 @@ pub(super) struct BoundTextureMap {
     fast: Box<[Option<BoundTextureSlot>]>,
     fast_occupied: Vec<u16>,
     overflow: FxHashMap<(u8, u32), BoundTextureSlot>,
+    /// Stage watched for each cached `normal_tex_banks[0..2]` slot (`u8::MAX` = unarmed).
+    bank_stage: [u8; 2],
+    /// Bitmask of slots `0..128` mutated in `bank_stage[i]` since `arm_bank_watch(i, stage)`.
+    touched_since_bank: [u128; 2],
 }
 
 impl Default for BoundTextureMap {
@@ -53,6 +57,40 @@ impl BoundTextureMap {
             fast: vec![None; BOUND_TEX_FAST_LEN].into_boxed_slice(),
             fast_occupied: Vec::with_capacity(32),
             overflow: FxHashMap::default(),
+            bank_stage: [u8::MAX; 2],
+            touched_since_bank: [u128::MAX; 2],
+        }
+    }
+
+    #[inline]
+    pub(super) fn arm_bank_watch(&mut self, bank_idx: usize, stage: u8) {
+        if let (Some(st), Some(mask)) = (
+            self.bank_stage.get_mut(bank_idx),
+            self.touched_since_bank.get_mut(bank_idx),
+        ) {
+            *st = stage;
+            *mask = 0;
+        }
+    }
+
+    #[inline]
+    pub(super) fn touched_since_bank(&self, bank_idx: usize) -> u128 {
+        self.touched_since_bank
+            .get(bank_idx)
+            .copied()
+            .unwrap_or(u128::MAX)
+    }
+
+    #[inline]
+    fn mark_slot_mutated(&mut self, stage: u8, slot: u32) {
+        if slot < MAX_TEXTURE_2D_SLOTS {
+            let bit = 1u128 << slot;
+            if self.bank_stage[0] == stage {
+                self.touched_since_bank[0] |= bit;
+            }
+            if self.bank_stage[1] == stage {
+                self.touched_since_bank[1] |= bit;
+            }
         }
     }
 
@@ -87,6 +125,7 @@ impl BoundTextureMap {
         val: BoundTextureSlot,
     ) -> Option<BoundTextureSlot> {
         if let Some(idx) = Self::fast_idx(stage, slot) {
+            self.mark_slot_mutated(stage, slot);
             let cell = self.fast.get_mut(idx)?;
             let prev = cell.replace(val);
             if prev.is_none()
@@ -108,11 +147,13 @@ impl BoundTextureMap {
     pub(super) fn remove(&mut self, &(stage, slot): &(u8, u32)) -> Option<BoundTextureSlot> {
         if let Some(idx) = Self::fast_idx(stage, slot) {
             let prev = self.fast.get_mut(idx).and_then(Option::take);
-            if prev.is_some()
-                && let Ok(idx16) = u16::try_from(idx)
-                && let Some(pos) = self.fast_occupied.iter().position(|&i| i == idx16)
-            {
-                self.fast_occupied.swap_remove(pos);
+            if prev.is_some() {
+                self.mark_slot_mutated(stage, slot);
+                if let Ok(idx16) = u16::try_from(idx)
+                    && let Some(pos) = self.fast_occupied.iter().position(|&i| i == idx16)
+                {
+                    self.fast_occupied.swap_remove(pos);
+                }
             }
             prev
         } else {
@@ -124,6 +165,8 @@ impl BoundTextureMap {
     where
         F: FnMut(&(u8, u32), &mut BoundTextureSlot) -> bool,
     {
+        let bank_stage = self.bank_stage;
+        let mut touched = self.touched_since_bank;
         self.fast_occupied.retain(|&idx16| {
             let idx = usize::from(idx16);
             let Some(cell) = self.fast.get_mut(idx) else {
@@ -138,9 +181,19 @@ impl BoundTextureMap {
                 true
             } else {
                 *cell = None;
+                if slot < MAX_TEXTURE_2D_SLOTS {
+                    let bit = 1u128 << slot;
+                    if bank_stage[0] == stage {
+                        touched[0] |= bit;
+                    }
+                    if bank_stage[1] == stage {
+                        touched[1] |= bit;
+                    }
+                }
                 false
             }
         });
+        self.touched_since_bank = touched;
         self.overflow.retain(f);
     }
 
@@ -152,6 +205,7 @@ impl BoundTextureMap {
         }
         self.fast_occupied.clear();
         self.overflow.clear();
+        self.touched_since_bank = [u128::MAX; 2];
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &BoundTextureSlot> {

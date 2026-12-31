@@ -250,11 +250,14 @@ impl Maxwell3dVkSession {
         self.device_limits.check_view(req.view_type)?;
         let want_view_key = (req.vk_format, req.aspect, req.swizzle, req.view_type);
         // O(1) L1 hit: avoids 270-slice scans, surface lookups, and cache hashing when the same
-        // `Arc<[MipChainSlice]>` is sampled repeatedly across draws with no overlapping writes.
-        if self.deferred_rests.is_empty() && req.guest_levels.is_empty() {
+        // `Arc<[MipChainSlice]>` is sampled repeatedly across draws with no overlapping writes and
+        // no new `deferred_rests` inserted since this slice list was last verified.
+        if req.guest_levels.is_empty() {
             let written = self.resident_surfaces.written();
+            let cur_deferred_gen = self.deferred_rests_gen;
             for hit in self.mip_chain_l1.iter_mut().flatten() {
-                if Arc::ptr_eq(&hit.slices, req.slices)
+                if hit.deferred_gen == cur_deferred_gen
+                    && Arc::ptr_eq(&hit.slices, req.slices)
                     && hit.mip_levels == req.mip_levels
                     && hit.array_layers == req.array_layers
                     && hit.cube_compatible == req.cube_compatible
@@ -361,23 +364,36 @@ impl Maxwell3dVkSession {
                 let (_, dev) = dev_handles(ctx)?;
                 let view = cached.fb.get_or_create_view(dev, want_view_key)?;
                 let image = cached.fb.image;
-                if self.deferred_rests.is_empty()
-                    && req.guest_levels.is_empty()
+                if req.guest_levels.is_empty()
                     && let Some((bounds, seen)) = bounds_opt
                 {
-                    let slot = self.mip_chain_l1_next & 3;
-                    self.mip_chain_l1_next = self.mip_chain_l1_next.wrapping_add(1);
-                    self.mip_chain_l1[slot] = Some(super::MipChainL1Hit {
+                    let new_hit = super::MipChainL1Hit {
                         slices: Arc::clone(req.slices),
                         bounds,
                         seen,
+                        deferred_gen: self.deferred_rests_gen,
                         mip_levels: req.mip_levels,
                         array_layers: req.array_layers,
                         cube_compatible: req.cube_compatible,
                         view_key: want_view_key,
                         image,
                         view,
-                    });
+                    };
+                    if let Some(existing) = self.mip_chain_l1.iter_mut().find(|entry| {
+                        entry.as_ref().is_some_and(|h| {
+                            Arc::ptr_eq(&h.slices, req.slices)
+                                && h.mip_levels == req.mip_levels
+                                && h.array_layers == req.array_layers
+                                && h.cube_compatible == req.cube_compatible
+                                && h.view_key == want_view_key
+                        })
+                    }) {
+                        *existing = Some(new_hit);
+                    } else {
+                        let slot = self.mip_chain_l1_next & (super::MIP_CHAIN_L1_SLOTS - 1);
+                        self.mip_chain_l1_next = self.mip_chain_l1_next.wrapping_add(1);
+                        self.mip_chain_l1[slot] = Some(new_hit);
+                    }
                 }
                 return Ok((image, view));
             }
@@ -401,7 +417,9 @@ impl Maxwell3dVkSession {
             let in_heap = |kept: &CachedMipChainImage| is_in_heap(heap, &kept.fb);
             let evicted = (self.mip_chain_cache).insert(cache_key.clone(), chain, in_heap);
             if !evicted.is_empty() {
-                self.mip_chain_l1 = [None, None, None, None];
+                for slot in &mut self.mip_chain_l1 {
+                    *slot = None;
+                }
             }
             (self.perf.wk_mc_evicts).fetch_add(evicted.len() as u64, Ordering::Relaxed);
             (transient.pooled_feedback_images).extend(evicted.into_iter().map(|old| old.fb));

@@ -40,6 +40,7 @@ use crate::settings_ui::{
 };
 use crate::skin::{Skin, style_from_sheet};
 use crate::standard_view::{RunningInput, StandardCommand, show_running_view, show_standard_view};
+use crate::states::{GameStates, StateCommand};
 use crate::themed_view::{
     ThemedCommand, ThemedInput, ThemedState, drag_window, draws_close_button, resize_by_edges,
     show_running_bar, show_themed_view, themed_layout, toggle_maximized, window_buttons,
@@ -231,6 +232,7 @@ macro_rules! running_input {
             input_label: $input_label,
             live_texture: $app.live_texture.as_ref(),
             log_open: $app.show_console_log,
+            states: &$app.states,
         }
     };
 }
@@ -270,6 +272,7 @@ pub(crate) struct VibeRdenApp {
     /// Whether a game was on the last frame.
     game_was_running: bool,
     status_banner: Option<String>,
+    states: GameStates,
     firmware_notice: FirmwareNotice,
     diagnostics: Vec<String>,
     game_props: GamePropsWindow,
@@ -406,6 +409,7 @@ impl VibeRdenApp {
             fullscreen: None,
             started_at: std::time::Instant::now(),
             game_was_running: false,
+            states: GameStates::default(),
             status_banner: load_err.or(runtime_load_err).or(play_problem),
             firmware_notice: FirmwareNotice::default(),
             diagnostics,
@@ -536,7 +540,7 @@ impl VibeRdenApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
-    fn apply_live_command(&mut self, command: LiveCommand) {
+    fn apply_live_command(&mut self, command: LiveCommand, ctx: &egui::Context) {
         match command {
             LiveCommand::Control { control, persist } => {
                 let game = self
@@ -566,7 +570,50 @@ impl VibeRdenApp {
                 self.settings_tab = SettingsTab::Controls;
                 self.settings_open = true;
             }
+            LiveCommand::State(command) => self.apply_state_command(command, ctx),
         }
+    }
+
+    /// Saves the running game into a place, or starts it again from there.
+    fn apply_state_command(&mut self, command: StateCommand, ctx: &egui::Context) {
+        match command {
+            StateCommand::Save(place) => {
+                if let Some(pipe) = self.runner.control_pipe() {
+                    self.states.save(place, pipe, ctx);
+                }
+            }
+            StateCommand::Load(place) => match self.states.load(place) {
+                Some(path) => {
+                    self.runner.set_next_state(path);
+                    self.restart_game(ctx);
+                }
+                None => {
+                    let place = place.saturating_add(1);
+                    self.status_banner = Some(format!("Não há estado na posição {place}"));
+                }
+            },
+        }
+    }
+
+    /// Save states by key, unless the player gave the key to the controller, and what came of the
+    /// last one.
+    fn follow_states(&mut self, ctx: &egui::Context) {
+        if let Some(Err(err)) = self.states.poll() {
+            self.status_banner = Some(format!("O estado não foi salvo: {err}"));
+        }
+        if !self.runner.is_running() || self.remapping_action.is_some() {
+            return;
+        }
+        let pressed =
+            |key: egui::Key| !self.compiled_keys.uses(key) && ctx.input(|i| i.key_pressed(key));
+        let command = if pressed(egui::Key::F5) {
+            StateCommand::Save(self.states.last())
+        } else if pressed(egui::Key::F9) {
+            StateCommand::Load(self.states.last())
+        } else {
+            return;
+        };
+        self.apply_state_command(command, ctx);
     }
 
     /// What the user should know: a failed action, a game that ended with an error, or one that
@@ -728,7 +775,7 @@ impl VibeRdenApp {
             ctx,
         );
         self.active_runtime = Some(runtime);
-        self.playing = Some(play_key(&game));
+        self.play(play_key(&game));
     }
 
     fn handle_game_menu(&mut self, idx: usize, action: GameMenuAction, ctx: &egui::Context) {
@@ -824,12 +871,9 @@ impl VibeRdenApp {
             self.game_props = GamePropsWindow::default();
             self.active_runtime = Some(self.runtime_settings.clone());
             // Counted with the library's record when the file is in it.
-            self.playing = Some(
-                self.games
-                    .iter()
-                    .find(|g| g.path == path)
-                    .map_or_else(|| path.to_string_lossy().into_owned(), play_key),
-            );
+            let known = self.games.iter().find(|g| g.path == path);
+            let key = known.map_or_else(|| path.to_string_lossy().into_owned(), play_key);
+            self.play(key);
             let present_hwnd = self.present_hwnd();
             self.runner.launch(
                 &title,
@@ -933,7 +977,7 @@ impl VibeRdenApp {
                 EmuAmpCommand::AddFolder => self.add_folder_dialog(ctx),
                 EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
                 EmuAmpCommand::GameMenu(idx, action) => self.handle_game_menu(idx, action, ctx),
-                EmuAmpCommand::Live(command) => self.apply_live_command(command),
+                EmuAmpCommand::Live(command) => self.apply_live_command(command, ctx),
             }
         }
     }
@@ -972,7 +1016,7 @@ impl VibeRdenApp {
                 StandardCommand::GameMenu(idx, action) => {
                     self.handle_game_menu(idx, action, ctx);
                 }
-                StandardCommand::Live(command) => self.apply_live_command(command),
+                StandardCommand::Live(command) => self.apply_live_command(command, ctx),
             }
         }
     }
@@ -1165,6 +1209,12 @@ impl VibeRdenApp {
         actions
     }
 
+    /// What was just launched, for its play time and its save states.
+    fn play(&mut self, key: String) {
+        self.states = GameStates::of(&self.user_dirs.state_dir(), &key);
+        self.playing = Some(key);
+    }
+
     /// Leaves full screen with the game, by F11 or by a double click on the picture.
     fn follow_fullscreen(&mut self, ctx: &egui::Context) {
         let playing = self.runner.is_running() || self.runner.is_stopping();
@@ -1294,6 +1344,7 @@ impl eframe::App for VibeRdenApp {
         let use_emuamp = self.settings.ui_theme == "emuamp" && self.catalog.get("emuamp").is_some();
         let live_before = live_control(&self.runtime_settings);
         self.follow_fullscreen(ctx);
+        self.follow_states(ctx);
         let playing = self.runner.is_running() || self.runner.is_stopping();
         let alone = self.fullscreen.filter(|_| playing);
         let video_rect = if let Some(since) = alone {

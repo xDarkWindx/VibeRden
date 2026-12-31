@@ -427,6 +427,13 @@ pub(crate) struct CompiledKeyBindings {
 }
 
 impl CompiledKeyBindings {
+    /// Whether a button or a stick has this key.
+    pub(crate) fn uses(&self, key: egui::Key) -> bool {
+        let buttons = self.buttons.iter().map(|&(key, _)| key);
+        let sticks = self.l_stick.iter().chain(&self.r_stick).copied();
+        buttons.chain(sticks).any(|used| used == Some(key))
+    }
+
     /// Compiles a fixed key lookup table from persisted key bindings (falling back to defaults).
     #[must_use]
     pub(crate) fn from_bindings(bindings: &BTreeMap<KeyAction, String>) -> Self {

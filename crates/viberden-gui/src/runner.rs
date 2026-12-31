@@ -462,6 +462,8 @@ struct PendingLaunch {
     runtime: RuntimeSettings,
     present_hwnd: Option<u64>,
     egui_ctx: egui::Context,
+    /// The save state to go on from.
+    load_state: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -597,6 +599,7 @@ pub(crate) struct CliRunner {
     active_control_pipe: Option<String>,
     active_log_file: Option<PathBuf>,
     next_run: Option<crate::RunOptions>,
+    next_state: Option<PathBuf>,
     /// Set right before a hard kill so the exit watcher does not report it as a crash.
     killed_by_gui: Arc<AtomicBool>,
     /// Signals the active `VRFR` / `VRTM` TCP receiver thread to exit cleanly.
@@ -730,6 +733,7 @@ impl Default for CliRunner {
             active_control_pipe: None,
             active_log_file: None,
             next_run: None,
+            next_state: None,
             killed_by_gui: Arc::new(AtomicBool::new(false)),
             receiver_stop: Arc::new(AtomicBool::new(false)),
             using_native_swapchain: false,
@@ -954,6 +958,7 @@ impl CliRunner {
             runtime: runtime.clone(),
             present_hwnd,
             egui_ctx: egui_ctx.clone(),
+            load_state: self.next_state.take(),
         };
         if self.is_stopping() {
             self.pending_launch = Some(req);
@@ -1071,6 +1076,7 @@ impl CliRunner {
             update_path: req.update_path,
             dlc_path: req.dlc_path,
             shader_dump_dir: shader_dump_dir(&req.title, &req.settings, &user_dirs),
+            load_state: req.load_state,
         };
 
         let cli_bin = locate_cli_binary();
@@ -1193,6 +1199,18 @@ impl CliRunner {
             let _ = handle.join();
         }
         self.poll();
+    }
+
+    /// The next launch goes on from the save state in `path`.
+    pub(crate) fn set_next_state(&mut self, path: PathBuf) {
+        self.next_state = Some(path);
+    }
+
+    /// The control pipe of the running game.
+    pub(crate) fn control_pipe(&self) -> Option<String> {
+        self.active_control_pipe
+            .clone()
+            .filter(|_| self.is_running())
     }
 
     /// Restarts the most recently launched target.
@@ -1852,6 +1870,8 @@ pub(crate) struct CliLaunchExtras {
     pub(crate) dlc_path: Option<PathBuf>,
     /// `--dump-shaders` destination when the diagnostic toggle is on.
     pub(crate) shader_dump_dir: Option<PathBuf>,
+    /// `--load-state`: the session goes on from this file.
+    pub(crate) load_state: Option<PathBuf>,
 }
 
 /// Formats a unique Windows Debug Server named pipe path per GUI launch.
@@ -2027,6 +2047,10 @@ pub(crate) fn build_cli_run_args(
     if let Some(ref pipe) = extras.control_pipe {
         args.push(OsString::from("--control-pipe"));
         args.push(OsString::from(pipe));
+    }
+    if let Some(ref state) = extras.load_state {
+        args.push(OsString::from("--load-state"));
+        args.push(state.clone().into_os_string());
     }
     if let Some(ref dir) = extras.shader_dump_dir {
         args.push(OsString::from("--dump-shaders"));

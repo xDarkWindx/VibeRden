@@ -309,6 +309,33 @@ pub fn encode_response_line(resp: &WireResponse) -> String {
     out
 }
 
+/// The line that asks for a save state in `path`.
+#[must_use]
+pub fn save_state_request_line(id: u64, path: &str) -> String {
+    let mut out = format!("{{\"id\":{id},\"method\":\"save_state\",\"params\":{{\"path\":");
+    push_json_string(&mut out, path);
+    out.push_str("}}");
+    out
+}
+
+/// Whether the answer in `line` says that it was done, or the message that says why not.
+pub fn decode_response_line(line: &str) -> Result<Result<(), String>, ControlError> {
+    let invalid = || ControlError::InvalidRequest(String::from("not an answer"));
+    let JsonValue::Object(fields) = JsonParser::new(line).parse_value(0)? else {
+        return Err(invalid());
+    };
+    if let Some(JsonValue::Bool(true)) = find_field(&fields, "ok") {
+        return Ok(Ok(()));
+    }
+    let Some(JsonValue::Object(error)) = find_field(&fields, "error") else {
+        return Err(invalid());
+    };
+    match find_field(error, "message") {
+        Some(JsonValue::Str(message)) => Ok(Err(message.clone())),
+        _ => Err(invalid()),
+    }
+}
+
 /// Decodes and validates a single JSON-RPC request line under `limits`.
 ///
 /// Enforces `line.len() > limits.max_line_bytes` before parsing.
@@ -942,7 +969,7 @@ mod tests {
 
     use super::{
         MAX_JSON_DEPTH, WIRE_METHODS, WireCommand, WireRequest, WireResponse, decode_request_line,
-        encode_response_line, schema_json,
+        decode_response_line, encode_response_line, save_state_request_line, schema_json,
     };
     use crate::input::{ButtonMask, InputCommand, InputDuration, StickAxis, StickState};
     use crate::protocol::{ControlError, ControlLimits, ReadMemSpace, ShaderDumpTarget};
@@ -1451,5 +1478,33 @@ mod tests {
                 matches!(resp, WireResponse::Err { id: Some(1), code, .. } if code == *expected_code)
             );
         }
+    }
+
+    #[test]
+    fn a_save_state_is_asked_for_and_answered() {
+        let path = r#"D:\jogos\Zelda "x"\1.vrstate"#;
+        let line = save_state_request_line(7, path);
+        let request = decode_request_line(&line, ControlLimits::default()).unwrap();
+        assert_eq!(request.id, Some(7));
+        assert_eq!(
+            request.command,
+            WireCommand::SaveState {
+                path: path.to_owned()
+            }
+        );
+        let done = encode_response_line(&WireResponse::Ok {
+            id: Some(7),
+            result_json: String::from("{\"file_bytes\":1}"),
+        });
+        assert_eq!(decode_response_line(&done), Ok(Ok(())));
+        let refused = encode_response_line(&WireResponse::Err {
+            id: Some(7),
+            code: "save_state_failed",
+            message: String::from("a \"video\""),
+        });
+        let why = Ok(Err(String::from("a \"video\"")));
+        assert_eq!(decode_response_line(&refused), why);
+        assert!(decode_response_line("{}").is_err());
+        assert!(decode_response_line("").is_err());
     }
 }

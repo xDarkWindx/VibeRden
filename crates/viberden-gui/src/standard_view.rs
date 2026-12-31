@@ -8,7 +8,9 @@ use viberden_theme::{
 };
 
 use crate::assets::ThemeAssetCache;
-use crate::bar_menus::{LiveCommand, appearance_menu, input_menu, picture_menu, toggle_dock};
+use crate::bar_menus::{
+    LiveCommand, appearance_menu, input_menu, picture_menu, states_menu, toggle_dock,
+};
 use crate::clock::local_hhmm;
 use crate::game_props::{GameMenuAction, game_context_menu};
 use crate::game_view::show_game;
@@ -16,6 +18,7 @@ use crate::library::{GameEntry, format_size, platform_label};
 use crate::nine_slice::{paint_contained_art, to_color32};
 use crate::runner::{CliRunner, LiveTelemetry, RuntimeSettings};
 use crate::settings_ui::library_view_label;
+use crate::states::GameStates;
 use crate::themed_view::browse_keys;
 
 const GRID_GAP: f32 = 12.0;
@@ -60,6 +63,7 @@ pub(crate) struct RunningInput<'a> {
     pub(crate) input_label: &'a str,
     pub(crate) live_texture: Option<&'a (egui::TextureHandle, [usize; 2])>,
     pub(crate) log_open: bool,
+    pub(crate) states: &'a GameStates,
 }
 
 struct StdPalette {
@@ -947,6 +951,17 @@ fn render_bottom_status_bar(
         });
 }
 
+pub(crate) const STATES_HINT: &str = "Salva o jogo neste instante, ou volta para um instante salvo";
+
+/// The button of the save states, which says when one is being written.
+pub(crate) const fn states_label(states: &GameStates) -> &'static str {
+    if states.is_saving() {
+        "Salvando..."
+    } else {
+        "Estados"
+    }
+}
+
 fn bar_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(text).small().color(color)).small())
 }
@@ -976,6 +991,11 @@ fn render_status_left(
         .clicked()
     {
         live.push(toggle_dock(runtime));
+    }
+    if running.runner.is_running() {
+        let label = states_label(running.states);
+        let button = bar_button(ui, label, pal.text).on_hover_text(STATES_HINT);
+        states_menu(ui, &button, running.states, &mut live);
     }
     if bar_button(
         ui,

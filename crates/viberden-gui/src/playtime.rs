@@ -120,6 +120,18 @@ fn parse(text: &str) -> (BTreeMap<String, Played>, Option<String>) {
     (games, problem)
 }
 
+/// How long ago `then` was: `agora`, `há 45 min`, `há 3 h`, `há 2 dias`.
+pub(crate) fn ago(then: SystemTime) -> String {
+    let minutes = then.elapsed().map_or(0, |since| since.as_secs() / 60);
+    match (minutes, minutes / 60, minutes / (24 * 60)) {
+        (0, ..) => String::from("agora"),
+        (_, 0, _) => format!("há {minutes} min"),
+        (_, hours, 0) => format!("há {hours} h"),
+        (.., 1) => String::from("há 1 dia"),
+        (.., days) => format!("há {days} dias"),
+    }
+}
+
 /// Play time as the launcher shows it: `45 min`, `3 h`, `3 h 20 min`.
 pub(crate) fn format_play_time(seconds: u64) -> Option<String> {
     let (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
@@ -134,6 +146,23 @@ pub(crate) fn format_play_time(seconds: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moment_is_told_by_its_largest_unit() {
+        let text = |minutes: u64| ago(SystemTime::now() - Duration::from_secs(minutes * 60 + 5));
+        let told = [0, 45, 60, 23 * 60, 24 * 60, 75 * 60].map(text);
+        assert_eq!(
+            told,
+            [
+                "agora",
+                "há 45 min",
+                "há 1 h",
+                "há 23 h",
+                "há 1 dia",
+                "há 3 dias"
+            ]
+        );
+    }
 
     #[test]
     fn sessions_add_up_and_survive_a_reload() {

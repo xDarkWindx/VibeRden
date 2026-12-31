@@ -23,6 +23,7 @@ mod settings_page;
 mod settings_ui;
 mod skin;
 mod standard_view;
+mod states;
 mod themed_view;
 mod win32_viewport;
 

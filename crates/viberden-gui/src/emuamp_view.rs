@@ -7,7 +7,9 @@ use viberden_theme::{
 };
 
 use crate::assets::ThemeAssetCache;
-use crate::bar_menus::{LiveCommand, appearance_menu, input_menu, picture_menu, toggle_dock};
+use crate::bar_menus::{
+    LiveCommand, appearance_menu, input_menu, picture_menu, states_menu, toggle_dock,
+};
 use crate::clock::local_hhmm;
 use crate::game_props::{GameMenuAction, game_context_menu};
 use crate::game_view::show_game;
@@ -15,7 +17,7 @@ use crate::library::{GameEntry, format_size, platform_label};
 use crate::nine_slice::{paint_contained_art, paint_nine_slice, paint_title_bar, to_color32};
 use crate::overlay_view::paint_overlay_panel;
 use crate::runner::{CliRunner, LiveTelemetry};
-use crate::standard_view::RunningInput;
+use crate::standard_view::{RunningInput, STATES_HINT, states_label};
 use crate::themed_view::browse_keys;
 
 /// Panel visibility state for `EmuAmp`'s collapsible/closable top panels.
@@ -1145,6 +1147,12 @@ fn render_deck_chips(
             .clicked()
     {
         live.push(toggle_dock(runtime));
+    }
+    if running.runner.is_running()
+        && let Some(button) = chip(ui, "chip-input", 0.0, states_label(running.states))
+    {
+        let button = button.on_hover_text(STATES_HINT);
+        states_menu(ui, &button, running.states, &mut live);
     }
     if running.runner.is_running() && telemetry.width > 0 {
         let size = format!("{}x{}", telemetry.width, telemetry.height);

@@ -173,6 +173,12 @@ impl UserDataDirs {
         self.root.join("load")
     }
 
+    /// Save states, one folder for each game (`<root>/states`).
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        self.root.join("states")
+    }
+
     /// Session logs directory (`<root>/logs`).
     #[must_use]
     pub fn logs_dir(&self) -> PathBuf {

@@ -10,10 +10,12 @@ use viberden_session::{
 };
 use viberden_theme::{GamepadLayout, GamepadSlot, GuiSettings, ThemeCatalog};
 
+use crate::playtime::ago;
 use crate::settings_ui::{
     aspect_ratio_label, first_overlay_palette_default, gamepad_layout_label, gamepad_slot_label,
     overlay_palette_choices, sync_linked_layers, ui_palette_choices,
 };
+use crate::states::{GameStates, PLACES, StateCommand};
 
 /// Between two columns of a menu. A separator there would stretch the menu to the whole window.
 const COLUMN_GAP: f32 = 14.0;
@@ -35,6 +37,8 @@ pub(crate) enum LiveCommand {
     },
     /// Opens the settings where keys are mapped.
     OpenControls,
+    /// Writes the running game into a place, or goes on from there.
+    State(StateCommand),
 }
 
 /// The settings a running game accepts, as `runtime` has them.
@@ -290,6 +294,42 @@ pub(crate) fn input_menu(
                 }
             });
         });
+    });
+}
+
+/// The save states of the running game: one line for each place.
+pub(crate) fn states_menu(
+    ui: &Ui,
+    button: &Response,
+    states: &GameStates,
+    out: &mut Vec<LiveCommand>,
+) {
+    menu(ui, button, "states", true, |ui| {
+        heading(ui, "Estados salvos");
+        egui::Grid::new("state_places").show(ui, |ui| {
+            for place in 0..PLACES {
+                let made = states.made(place);
+                let when = made.map_or_else(|| String::from("vazia"), ago);
+                let mut picked = None;
+                ui.label(format!("Posição {}", place.saturating_add(1)));
+                ui.weak(when);
+                let save = ui.add_enabled(!states.is_saving(), egui::Button::new("Salvar"));
+                if save.clicked() {
+                    picked = Some(StateCommand::Save(place));
+                }
+                let load = ui.add_enabled(made.is_some(), egui::Button::new("Carregar"));
+                if load.clicked() {
+                    picked = Some(StateCommand::Load(place));
+                }
+                ui.end_row();
+                if let Some(command) = picked {
+                    out.push(LiveCommand::State(command));
+                    ui.memory_mut(egui::Memory::close_popup);
+                }
+            }
+        });
+        let last = states.last().saturating_add(1);
+        heading(ui, &format!("F5 salva e F9 carrega a posição {last}"));
     });
 }
 

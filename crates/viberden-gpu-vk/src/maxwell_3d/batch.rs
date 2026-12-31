@@ -118,6 +118,8 @@ impl Maxwell3dVkSession {
         self.batch_retained_pipelines.clear();
         self.active_render_pass = None;
         self.active_pass_fast = None;
+        self.active_pass_wrote_zeta = false;
+        self.active_pass_wrote_color = false;
         self.bound_graphics_pipeline = vk::Pipeline::null();
         self.bound_set0 = None;
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
@@ -172,6 +174,8 @@ impl Maxwell3dVkSession {
     #[track_caller]
     pub(super) fn end_active_render_pass(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         self.active_pass_fast = None;
+        self.active_pass_wrote_zeta = false;
+        self.active_pass_wrote_color = false;
         self.deferred_fragment_barrier = false;
         self.bound_instance_id_offset = None;
         if self.active_render_pass.take().is_some() {
@@ -746,6 +750,8 @@ impl Maxwell3dVkSession {
             std::time::Duration::from_micros(1200);
         const IDLE_EAGER_MIN_INTERVAL_NON_RP: std::time::Duration =
             std::time::Duration::from_micros(450);
+        const IDLE_REPORT_MIN_INTERVAL_RP: std::time::Duration =
+            std::time::Duration::from_micros(1200);
         const IDLE_REPORT_MIN_INTERVAL: std::time::Duration =
             std::time::Duration::from_micros(350);
         if self.pending_cb.is_none() {
@@ -763,13 +769,18 @@ impl Maxwell3dVkSession {
             {
                 self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
             }
-        } else if self.active_render_pass.is_none()
-            && self.zpass.ledger.records_report_of(None)
-            && self
+        } else if self.zpass.ledger.records_report_of(None) {
+            let min_interval = if self.active_render_pass.is_some() {
+                IDLE_REPORT_MIN_INTERVAL_RP
+            } else {
+                IDLE_REPORT_MIN_INTERVAL
+            };
+            if self
                 .last_submit_at
-                .is_none_or(|t| t.elapsed() >= IDLE_REPORT_MIN_INTERVAL)
-        {
-            self.submit_recorded_reports()?;
+                .is_none_or(|t| t.elapsed() >= min_interval)
+            {
+                self.submit_recorded_reports()?;
+            }
         } else if self.pending_ops >= 256 && self.active_render_pass.is_none() {
             self.submit_pending_batch_async_with_cause(SubmitCause::IdleOps)?;
         }

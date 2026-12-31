@@ -89,7 +89,7 @@ pub(crate) use copy_images::TexelsBeside;
 pub use descriptors::{
     Maxwell3dStorageImageInput, global_desc_diag, global_desc_pm_diag, global_desc_ubo_np_split,
 };
-pub use resident_draw::global_render_pass_diag;
+pub use resident_draw::{global_outside_break_diag, global_render_pass_diag};
 pub use zpass_counter::{
     global_gpu_cond_diag, record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast,
 };
@@ -720,6 +720,8 @@ pub struct Maxwell3dVkSession {
     pending_upload_cb: Option<vk::CommandBuffer>,
     active_render_pass: Option<ActiveRenderPassKey>,
     active_pass_fast: Option<ActivePassFastKey>,
+    active_pass_wrote_zeta: bool,
+    active_pass_wrote_color: bool,
     bound_graphics_pipeline: vk::Pipeline,
     bound_set0: Option<(vk::PipelineLayout, vk::DescriptorSet, u8)>,
     bound_set0_dyn_offsets: [u32; descriptors::MAX_DYNAMIC_UBOS],
@@ -1021,6 +1023,8 @@ impl Maxwell3dVkSession {
             pending_upload_cb: None,
             active_render_pass: None,
             active_pass_fast: None,
+            active_pass_wrote_zeta: false,
+            active_pass_wrote_color: false,
             bound_graphics_pipeline: vk::Pipeline::null(),
             bound_set0: None,
             bound_set0_dyn_offsets: [0; descriptors::MAX_DYNAMIC_UBOS],

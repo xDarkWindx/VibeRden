@@ -10,6 +10,21 @@ static RP_ZETA_RO_KEPT: AtomicU64 = AtomicU64::new(0);
 static RP_ZETA_RO_FB_BREAK: AtomicU64 = AtomicU64::new(0);
 static RP_ZETA_UPGRADE_BREAK: AtomicU64 = AtomicU64::new(0);
 static RP_OUTSIDE_PASS_BREAK: AtomicU64 = AtomicU64::new(0);
+static RP_OUTSIDE_CAUSES: [AtomicU64; 13] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 static RP_END_CAUSES: [AtomicU64; 7] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -55,6 +70,27 @@ pub fn global_render_pass_diag() -> [u64; 13] {
         RP_END_CAUSES[4].load(Ordering::Relaxed),
         RP_END_CAUSES[5].load(Ordering::Relaxed),
         RP_END_CAUSES[6].load(Ordering::Relaxed),
+    ]
+}
+
+/// Returns `[ubo, rt_up, zeta_up, rsi_up, rsi_bar, fb, mc, dtex, transient_simg, fb_corner,
+/// fb_fmt, fb_hit_stale, fb_miss]` counts.
+#[must_use]
+pub fn global_outside_break_diag() -> [u64; 13] {
+    [
+        RP_OUTSIDE_CAUSES[0].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[1].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[2].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[3].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[4].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[5].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[6].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[7].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[8].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[9].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[10].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[11].load(Ordering::Relaxed),
+        RP_OUTSIDE_CAUSES[12].load(Ordering::Relaxed),
     ]
 }
 
@@ -941,6 +977,9 @@ impl Maxwell3dVkSession {
                             cached.source_producer_gen = src_producer_gen;
                             cached.current_layout = tex_layout;
                             self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
+                            RP_OUTSIDE_CAUSES[if copy_extent.is_some() { 9 } else { 10 }]
+                                .fetch_add(1, Ordering::Relaxed);
+                            RP_OUTSIDE_CAUSES[11].fetch_add(1, Ordering::Relaxed);
                             feedback_copies.push((
                                 resolved_h,
                                 fb_img,
@@ -982,6 +1021,9 @@ impl Maxwell3dVkSession {
                         cached.source_producer_gen = src_producer_gen;
                         cached.current_layout = tex_layout;
                         self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
+                        RP_OUTSIDE_CAUSES[if copy_extent.is_some() { 9 } else { 10 }]
+                            .fetch_add(1, Ordering::Relaxed);
+                        RP_OUTSIDE_CAUSES[12].fetch_add(1, Ordering::Relaxed);
                         feedback_copies.push((
                             resolved_h,
                             fb_img,
@@ -1571,23 +1613,28 @@ impl Maxwell3dVkSession {
         };
         if self.deferred_fragment_barrier {
             let has_stores = self.gfx_wrote_general_surface || !self.gfx_dirty_ssbos.is_empty();
+            let wrote_color = self.active_pass_wrote_color;
+            let wrote_zeta = self.active_pass_wrote_zeta;
             let samples_active_att = !direct_tex_transitions.is_empty()
-                && direct_tex_transitions
-                    .iter()
-                    .any(|&(h, _)| rt_handles.contains(&Some(h)) || zeta_handle == Some(h));
+                && direct_tex_transitions.iter().any(|&(h, _)| {
+                    (wrote_color && rt_handles.contains(&Some(h)))
+                        || (wrote_zeta && zeta_handle == Some(h))
+                });
             let heap_samples_active_att = !has_stores
                 && !samples_active_att
+                && (wrote_color || wrote_zeta)
                 && pipe_uses_bindless_heap
                 && self.bindless_heap.as_ref().is_some_and(|bh| {
-                    rt_handles
-                        .iter()
-                        .flatten()
-                        .chain(zeta_handle.iter())
-                        .any(|&h| {
-                            self.resident_surfaces
-                                .get_by_handle(h)
-                                .is_some_and(|e| e.views.values().any(|v| bh.active_contains_view(*v)))
-                        })
+                    let rt_iter = wrote_color
+                        .then(|| rt_handles.iter().flatten())
+                        .into_iter()
+                        .flatten();
+                    let zeta_iter = wrote_zeta.then(|| zeta_handle.iter()).into_iter().flatten();
+                    rt_iter.chain(zeta_iter).any(|&h| {
+                        self.resident_surfaces
+                            .get_by_handle(h)
+                            .is_some_and(|e| e.views.values().any(|v| bh.active_contains_view(*v)))
+                    })
                 });
             if has_stores || samples_active_att || heap_samples_active_att {
                 if self.active_render_pass.is_some() {
@@ -1673,6 +1720,33 @@ impl Maxwell3dVkSession {
             if needs_outside_pass {
                 if self.active_render_pass.is_some() {
                     RP_OUTSIDE_PASS_BREAK.fetch_add(1, Ordering::Relaxed);
+                    if !ubo_gpu_copies.is_empty() {
+                        RP_OUTSIDE_CAUSES[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if rt_upload_bufs.iter().any(Option::is_some) {
+                        RP_OUTSIDE_CAUSES[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if zeta_upload_bufs.is_some() {
+                        RP_OUTSIDE_CAUSES[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !rsi_upload_bufs.is_empty() {
+                        RP_OUTSIDE_CAUSES[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if any_rsi_barrier {
+                        RP_OUTSIDE_CAUSES[4].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !feedback_copies.is_empty() {
+                        RP_OUTSIDE_CAUSES[5].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !mip_chain_copies.is_empty() {
+                        RP_OUTSIDE_CAUSES[6].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if any_direct_tex_barrier {
+                        RP_OUTSIDE_CAUSES[7].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !transient.storage_images.is_empty() {
+                        RP_OUTSIDE_CAUSES[8].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 self.end_active_render_pass(&dev, cb);
             }
@@ -2034,15 +2108,16 @@ impl Maxwell3dVkSession {
                         .as_ref()
                         .is_some_and(ActiveRenderPassKey::is_zeta_writable)
                 {
-                    let samples_bound_zeta = direct_tex_transitions.iter().any(|&(h, _)| h == zh)
-                        || (pipe_uses_bindless_heap
-                            && self.bindless_heap.as_ref().is_some_and(|bh| {
-                                self.resident_surfaces
-                                    .get_by_handle(zh)
-                                    .is_some_and(|e| {
-                                        e.views.values().any(|v| bh.active_contains_view(*v))
-                                    })
-                            }));
+                    let samples_bound_zeta = self.active_pass_wrote_zeta
+                        && (direct_tex_transitions.iter().any(|&(h, _)| h == zh)
+                            || (pipe_uses_bindless_heap
+                                && self.bindless_heap.as_ref().is_some_and(|bh| {
+                                    self.resident_surfaces
+                                        .get_by_handle(zh)
+                                        .is_some_and(|e| {
+                                            e.views.values().any(|v| bh.active_contains_view(*v))
+                                        })
+                                })));
                     if samples_bound_zeta {
                         zeta_ro_fb_broke = true;
                     } else {
@@ -2404,7 +2479,22 @@ impl Maxwell3dVkSession {
                         unsafe { dev.cmd_begin_rendering(cb, &info) };
                         self.active_render_pass = Some(desired_pass_key);
                         self.active_pass_fast = fast_pass_key;
+                        self.active_pass_wrote_zeta = false;
+                        self.active_pass_wrote_color = false;
                         self.gpu_prof_pass_begins = self.gpu_prof_pass_begins.saturating_add(1);
+                    }
+                }
+                if !rasterizer_discard {
+                    if zeta_writes_pass {
+                        self.active_pass_wrote_zeta = true;
+                    }
+                    if req.desc.blend_state.color_write_mask != 0
+                        || req
+                            .extra_blend_states
+                            .iter()
+                            .any(|b| b.color_write_mask != 0)
+                    {
+                        self.active_pass_wrote_color = true;
                     }
                 }
 

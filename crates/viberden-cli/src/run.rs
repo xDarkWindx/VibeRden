@@ -46627,12 +46627,16 @@ mod tests {
                     }
                 }
             });
-            for _ in 0..100_000 {
+            // A write seldom comes in the moment between the watch and the look.
+            let started = std::time::Instant::now();
+            while written_since < 20 && started.elapsed().as_secs() < 10 {
                 let (stamps, written) = super::rearm_landed_phys_ranges(&host, &[PAGE]);
                 let is_unwritten = host.validate_physical_page_epochs(&stamps);
                 let page = [(GuestPAddr::new(PAGE.0), ByteLen::new(PAGE.1))];
                 let now = {
                     let _is_over = writing.lock().unwrap();
+                    host.drain_write_log(|_| std::ops::ControlFlow::Continue(()))
+                        .unwrap();
                     host.region_write_epoch_for_ranges(&page)
                 };
                 written_since += u32::from(!is_unwritten);

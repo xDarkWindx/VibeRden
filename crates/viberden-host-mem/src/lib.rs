@@ -6,6 +6,8 @@
 pub mod admission;
 pub mod coherence;
 pub mod cpu_adapter;
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+mod copy_aarch64;
 pub mod device_memory;
 pub mod error;
 pub mod exclusive;

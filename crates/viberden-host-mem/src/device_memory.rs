@@ -1059,7 +1059,15 @@ impl DeviceMemory {
                     };
                     prev == exp_val
                 }
-                #[cfg(not(all(target_arch = "x86_64", target_feature = "cmpxchg16b")))]
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                // SAFETY: `cell_ptr` is aligned to 16 and valid for 16 bytes of the backing.
+                unsafe {
+                    crate::copy_aarch64::compare_exchange_16(cell_ptr, exp_b, des_b)
+                }
+                #[cfg(not(any(
+                    all(target_arch = "x86_64", target_feature = "cmpxchg16b"),
+                    all(target_arch = "aarch64", not(miri))
+                )))]
                 {
                     let mut cur = [0_u8; 16];
                     self.read_physical(paddr, &mut cur)?;
@@ -1980,6 +1988,12 @@ unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usiz
         return;
     }
 
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if len != 0 {
+        // SAFETY: The caller promises the same.
+        return unsafe { crate::copy_aarch64::read(src.cast(), dst, len) };
+    }
+
     // SAFETY: Caller guarantees `src` is valid for `len` `AtomicU8` reads and all accesses to
     // the backing use `AtomicU8` uniformly.
     let src_slice = unsafe { slice::from_raw_parts(src, len) };
@@ -2222,6 +2236,12 @@ unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usiz
         }
         return;
         }
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if len != 0 {
+        // SAFETY: The caller promises the same. The bytes are cells, which may change.
+        return unsafe { crate::copy_aarch64::write(src, dst.cast::<u8>().cast_mut(), len) };
     }
 
     // SAFETY: Caller guarantees `src` is valid for `len` `u8` reads.

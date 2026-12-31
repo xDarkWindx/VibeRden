@@ -240,6 +240,44 @@ impl DeviceMemory {
         Ok(())
     }
 
+    /// Reads like [`Self::read_physical`], but takes the pages that were never written for zeros
+    /// without a look at them: the host gives such a page memory of its own when it is read.
+    /// Returns whether any page was written.
+    pub(crate) fn read_physical_written(
+        &self,
+        paddr: GuestPAddr,
+        dst: &mut [u8],
+    ) -> Result<bool, HostMemoryError> {
+        let page_size = usize::try_from(GUEST_PAGE_SIZE).unwrap_or(4096);
+        let (mut at, mut left, mut any) = (paddr, dst, false);
+        while !left.is_empty() {
+            let page = usize::try_from(at.get().wrapping_shr(GUEST_PAGE_SHIFT)).unwrap_or(usize::MAX);
+            let inside = usize::try_from(at.get()).unwrap_or(0) & page_size.saturating_sub(1);
+            let written = self.is_page_dirty_usize(page);
+            // As many pages of the same kind as there are.
+            let mut len = page_size.saturating_sub(inside);
+            while len < left.len()
+                && self.is_page_dirty_usize(
+                    page.saturating_add(inside.saturating_add(len).wrapping_shr(GUEST_PAGE_SHIFT)),
+                ) == written
+            {
+                len = len.saturating_add(page_size);
+            }
+            let (piece, rest) = left.split_at_mut(len.min(left.len()));
+            if written {
+                self.read_physical(at, piece)?;
+                any = true;
+            } else {
+                piece.fill(0);
+            }
+            at = GuestPAddr::new((at.get()).saturating_add(u64::try_from(piece.len()).unwrap_or(0)));
+            left = rest;
+        }
+        // Checks the bounds of what was not read.
+        let _ = self.validate_physical_range(at, ByteLen::ZERO)?;
+        Ok(any)
+    }
+
     /// Returns `true` iff `[paddr, paddr + expected.len())` currently matches `expected` byte-for-byte.
     pub(crate) fn bytes_equal_physical(
         &self,
@@ -603,6 +641,14 @@ impl DeviceMemory {
         }
         out_data.extend_from_slice(changed);
         Ok(Some((diff_at.saturating_add(first_rel), data_off, data_len)))
+    }
+
+    /// Whether anything was written to these pages since the kernel cleared them last.
+    pub(crate) fn was_written(&self, paddr: GuestPAddr, len: ByteLen) -> bool {
+        let first = paddr.get().wrapping_shr(GUEST_PAGE_SHIFT);
+        let end = paddr.get().saturating_add(len.get());
+        (first..end.div_ceil(GUEST_PAGE_SIZE))
+            .any(|page| usize::try_from(page).is_ok_and(|page| self.is_page_dirty_usize(page)))
     }
 
     fn is_page_dirty_usize(&self, page: usize) -> bool {

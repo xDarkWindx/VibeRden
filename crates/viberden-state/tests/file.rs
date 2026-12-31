@@ -1,8 +1,9 @@
 //! A save state file gives back what went in, and says so when it cannot.
 
+use std::io::Cursor;
+
 use viberden_state::file::{
-    BLOCK_BYTES, Block, BlockKind, FileError, MAGIC, Picture, StateFileReader, StateFileWriter,
-    StateInfo,
+    BLOCK_BYTES, Block, BlockKind, FileError, MAGIC, Picture, StateFile, StateFileWriter, StateInfo,
 };
 
 fn info() -> StateInfo {
@@ -39,29 +40,33 @@ fn file(state: &[u8], memory: &[u8]) -> Vec<u8> {
 fn everything_comes_back() {
     let state: Vec<u8> = (0..BLOCK_BYTES + 77).map(|n| (n % 251) as u8).collect();
     let bytes = file(&state, &[7; 4096]);
-    let (mut r, read) = StateFileReader::open(&bytes[..]).unwrap();
-    assert_eq!(read, info());
-    let (mut got, mut piece, mut memory) = (Vec::new(), Vec::new(), Vec::new());
-    while let Some(block) = r.next_block().unwrap() {
-        block.unpack(&mut piece).unwrap();
-        match block.kind {
-            BlockKind::State => {
-                assert_eq!(block.address, got.len() as u64);
-                got.extend_from_slice(&piece);
-            }
-            BlockKind::Memory => memory.push((block.address, piece.clone())),
-            other => panic!("{other:?}"),
-        }
+    let input = &mut Cursor::new(&bytes);
+    let file = StateFile::open(input).unwrap();
+    assert_eq!(file.info, info());
+    assert!(file.read_all(BlockKind::State, input).unwrap() == state);
+    let (mut packed, mut piece, mut memory) = (Vec::new(), Vec::new(), Vec::new());
+    // From the back: every block can be read by itself, into what another one left behind.
+    for entry in file
+        .blocks(BlockKind::Memory)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        StateFile::read(entry, input, &mut packed, &mut piece).unwrap();
+        memory.push((entry.address, entry.is_zero(), piece.clone()));
     }
-    assert!(got == state);
-    assert_eq!(memory, [(0x4000, vec![0; 512]), (0x8000, vec![7; 4096])]);
+    let expected = [(0x8000, false, vec![7; 4096]), (0x4000, true, vec![0; 512])];
+    assert_eq!(memory, expected);
 }
 
 fn read_all(bytes: &[u8]) -> Result<(), FileError> {
-    let (mut r, _) = StateFileReader::open(bytes)?;
-    let mut piece = Vec::new();
-    while let Some(block) = r.next_block()? {
-        block.unpack(&mut piece)?;
+    let input = &mut Cursor::new(bytes);
+    let file = StateFile::open(input)?;
+    let (mut packed, mut piece) = (Vec::new(), Vec::new());
+    for kind in [BlockKind::Info, BlockKind::State, BlockKind::Memory] {
+        for entry in file.blocks(kind) {
+            StateFile::read(entry, input, &mut packed, &mut piece)?;
+        }
     }
     Ok(())
 }
@@ -70,8 +75,7 @@ fn read_all(bytes: &[u8]) -> Result<(), FileError> {
 fn a_file_that_was_cut_off_is_refused() {
     let bytes = file(b"state", &[1; 64]);
     read_all(&bytes).unwrap();
-    // Without the last block, and in the middle of one.
-    for cut in [24, 25, 36] {
+    for cut in [1, 8, 20, 21, 60, 200, bytes.len() - 8] {
         let short = &bytes[..bytes.len() - cut];
         assert!(
             matches!(read_all(short), Err(FileError::Damaged(_))),
@@ -81,13 +85,17 @@ fn a_file_that_was_cut_off_is_refused() {
 }
 
 #[test]
-fn a_changed_byte_is_noticed() {
+fn a_changed_byte_is_noticed_wherever_it_is() {
     let bytes = file(b"state", &[1; 64]);
-    // Inside the packed memory, right before the last block.
-    let mut other = bytes.clone();
-    let at = other.len() - 27;
-    other[at] ^= 1;
-    assert!(matches!(read_all(&other), Err(FileError::Damaged(_))));
+    // The last kilobyte has blocks, the table and the place of the table.
+    for at in (8..40).chain(bytes.len() - 1024..bytes.len()) {
+        let mut other = bytes.clone();
+        other[at] ^= 1;
+        assert!(
+            matches!(read_all(&other), Err(FileError::Damaged(_))),
+            "{at}"
+        );
+    }
 }
 
 #[test]

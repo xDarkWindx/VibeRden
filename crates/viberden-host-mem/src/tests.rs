@@ -4363,6 +4363,73 @@ fn write_and_read_physical_bytes_write_log_full_and_drained_fail_closed() {
     assert_eq!(host.counters().shutdown_rejected_ops, 4);
 }
 
+/// The memory of a save state arrives from several threads, zeros write over what the start of the
+/// session left, and pages that nothing was written to stay untouched both ways.
+#[test]
+fn memory_of_a_save_state_comes_back_from_several_threads() {
+    let host = HostMemory::new(
+        small_config(64, 4, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let hle = WriterId::HleService(0);
+    host.register_writer(hle).unwrap();
+    let at = |page: u64| GuestPAddr::new(page * PAGE);
+    let page = usize::try_from(PAGE).unwrap();
+    host.write_physical_bytes(at(5), &[9; 100], hle).unwrap();
+    host.drain_write_log(|_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    std::thread::scope(|scope| {
+        for first in 0..4_u8 {
+            let host = &host;
+            scope.spawn(move || {
+                for n in (first..32).step_by(4) {
+                    // Every third one is zero, and so is the page from before.
+                    let bytes = vec![n; page];
+                    let src = (n % 3 != 2).then_some(&bytes[..]);
+                    host.restore_physical_bytes(at(n.into()), ByteLen::new(PAGE), src)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let mut all = vec![1; page * 64];
+    assert!(host.read_physical_written(at(0), &mut all).unwrap());
+    let mut exact = vec![2; page * 64];
+    host.read_physical_bytes(at(0), &mut exact).unwrap();
+    assert!(all == exact);
+    for (n, got) in all.chunks(page).enumerate() {
+        let expected = if n < 32 && n % 3 != 2 { n } else { 0 };
+        assert!(got.iter().all(|&byte| usize::from(byte) == expected), "{n}");
+    }
+    // Across the border between written pages and others, and not from the start of a page.
+    let mut some = vec![1; page * 2];
+    assert!(
+        host.read_physical_written(GuestPAddr::new(30 * PAGE + 8), &mut some)
+            .unwrap()
+    );
+    assert!(some == all[30 * page + 8..32 * page + 8]);
+    assert!(!host.read_physical_written(at(40), &mut some).unwrap());
+    assert!(some.iter().all(|&byte| byte == 0));
+    // A page of zeros that nobody wrote is still one that nobody wrote.
+    assert!(
+        !host
+            .read_physical_written(at(2), &mut some[..page])
+            .unwrap()
+    );
+    let beyond = at(63);
+    assert!(host.read_physical_written(beyond, &mut some).is_err());
+    assert!(
+        host.restore_physical_bytes(beyond, ByteLen::new(2 * PAGE), None)
+            .is_err()
+    );
+    assert!(
+        host.restore_physical_bytes(at(1), ByteLen::new(PAGE), Some(&[1]))
+            .is_err()
+    );
+}
+
 /// `[B2]` `write_physical_bytes` triggers GPU producer land-first outside `SessionCoherenceGate`
 /// when writing across an overlapping physical page, and fails closed on retry exhaustion.
 #[test]

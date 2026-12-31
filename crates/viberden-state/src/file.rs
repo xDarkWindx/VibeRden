@@ -1,26 +1,38 @@
 //! The file of a save state.
 //!
-//! After [`MAGIC`] come blocks. Each has its kind, an address, its two lengths, a hash of what is
-//! stored and up to [`BLOCK_BYTES`] packed with LZ4. The first one is [`StateInfo`], so that a list
-//! of states reads only that. The last one is empty: a file without it was cut off.
+//! After [`MAGIC`] come blocks of up to [`BLOCK_BYTES`], packed with LZ4 or absent when all of it is
+//! zero. A table at the end says of each what it has, where it lies and the hash of what is stored,
+//! and the last bytes say where the table is. So a list of states reads only [`StateInfo`], a file
+//! that was cut off is noticed at once, and several threads can read the memory at the same time
+//! ([`StateFile::read`]): a disk is much faster with that than with one read after the other.
 //!
 //! Packing is apart from writing ([`Block::pack`]), because the memory of a game takes several
 //! threads to pack in the time that a player waits for.
+//!
+//! Tried and left out, on states of 4.0 and 2.5 GB: storing equal pages once saves 3 to 5%, and Zstandard at
+//! level 1 14 to 16% for half the speed. Most of it is textures, which are packed already.
 
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::{SaveState, StateError, StateReader, StateWriter};
 
 /// How a save state begins. The last byte is the version of the blocks.
-pub const MAGIC: [u8; 8] = *b"VRSTATE\x01";
+pub const MAGIC: [u8; 8] = *b"VRSTATE\x02";
 
 /// Most bytes in one block before they are packed.
 pub const BLOCK_BYTES: usize = 1 << 20;
 
-const HEADER_BYTES: usize = 25;
+/// Bytes of an entry in the table: kind, address, length, place, stored length and hash.
+const ENTRY_BYTES: usize = 33;
+
+/// The last bytes: place, length and hash of the table.
+const END_BYTES: usize = 20;
+
+/// Most blocks in a file. Bounds what a damaged length makes us allocate.
+const MAX_BLOCKS: usize = 1 << 20;
 
 /// Why a file is not taken.
 #[derive(Debug)]
@@ -145,8 +157,6 @@ pub enum BlockKind {
     State,
     /// Memory of the console from the address on.
     Memory,
-    /// Nothing: the file is complete.
-    End,
 }
 
 impl BlockKind {
@@ -155,7 +165,6 @@ impl BlockKind {
             Self::Info => 1,
             Self::State => 2,
             Self::Memory => 3,
-            Self::End => 4,
         }
     }
 
@@ -164,7 +173,6 @@ impl BlockKind {
             1 => Some(Self::Info),
             2 => Some(Self::State),
             3 => Some(Self::Memory),
-            4 => Some(Self::End),
             _ => None,
         }
     }
@@ -204,32 +212,91 @@ impl Block {
         })
     }
 
-    /// Puts what is in the block into `out`, in the place of what is there.
-    pub fn unpack(&self, out: &mut Vec<u8>) -> Result<(), FileError> {
-        let len = usize::try_from(self.len).unwrap_or(usize::MAX);
-        out.clear();
-        out.resize(len, 0);
-        if self.packed.is_empty() {
-            return Ok(());
-        }
-        match lz4_flex::block::decompress_into(&self.packed, out) {
-            Ok(written) if written == len => Ok(()),
-            _ => Err(FileError::Damaged("a block that does not unpack")),
-        }
+    /// Bytes that it takes in the file.
+    #[must_use]
+    pub const fn stored(&self) -> usize {
+        self.packed.len()
     }
+}
+
+/// Where a block lies in a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    /// What is in the block.
+    pub kind: BlockKind,
+    /// Where that belongs.
+    pub address: u64,
+    /// Bytes once unpacked.
+    pub len: u32,
+    /// Place in the file.
+    at: u64,
+    /// Bytes in the file, none if all of the block is zero.
+    stored: u32,
+    hash: u64,
+}
+
+impl Entry {
+    /// Whether the block has nothing but zeros. Then there is nothing to read.
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
+        self.stored == 0
+    }
+
+    fn write(&self, table: &mut Vec<u8>) {
+        table.push(self.kind.number());
+        table.extend_from_slice(&self.address.to_le_bytes());
+        table.extend_from_slice(&self.len.to_le_bytes());
+        table.extend_from_slice(&self.at.to_le_bytes());
+        table.extend_from_slice(&self.stored.to_le_bytes());
+        table.extend_from_slice(&self.hash.to_le_bytes());
+    }
+
+    fn read(mut table: &[u8]) -> Result<Self, FileError> {
+        fn take<const N: usize>(table: &mut &[u8]) -> Result<[u8; N], FileError> {
+            let mut bytes = [0; N];
+            table.read_exact(&mut bytes)?;
+            Ok(bytes)
+        }
+        let table = &mut table;
+        let [kind] = take(table)?;
+        let entry = Self {
+            kind: BlockKind::of(kind).ok_or(FileError::Damaged("an unknown block"))?,
+            address: u64::from_le_bytes(take(table)?),
+            len: u32::from_le_bytes(take(table)?),
+            at: u64::from_le_bytes(take(table)?),
+            stored: u32::from_le_bytes(take(table)?),
+            hash: u64::from_le_bytes(take(table)?),
+        };
+        if size(entry.len) > BLOCK_BYTES
+            || size(entry.stored) > lz4_flex::block::get_maximum_output_size(BLOCK_BYTES)
+        {
+            return Err(FileError::Damaged("a block that is too large"));
+        }
+        Ok(entry)
+    }
+}
+
+fn size(bytes: u32) -> usize {
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 /// Writes a file from the start to the end.
 #[derive(Debug)]
 pub struct StateFileWriter<W> {
     out: W,
+    at: u64,
+    table: Vec<u8>,
 }
 
 impl<W: Write> StateFileWriter<W> {
     /// Begins the file.
     pub fn new(mut out: W, info: &StateInfo) -> Result<Self, FileError> {
         out.write_all(&MAGIC)?;
-        let mut file = Self { out };
+        let mut file = Self {
+            out,
+            at: u64::try_from(MAGIC.len()).unwrap_or(u64::MAX),
+            table: Vec::new(),
+        };
         let mut w = StateWriter::new();
         info.save(&mut w)?;
         file.put_all(BlockKind::Info, &w.finish())?;
@@ -238,14 +305,23 @@ impl<W: Write> StateFileWriter<W> {
 
     /// Adds a block.
     pub fn put(&mut self, block: &Block) -> Result<(), FileError> {
-        let packed = u32::try_from(block.packed.len())
+        let stored = u32::try_from(block.packed.len())
             .map_err(|_| FileError::Damaged("a block that is too large"))?;
-        self.out.write_all(&[block.kind.number()])?;
-        self.out.write_all(&block.address.to_le_bytes())?;
-        self.out.write_all(&block.len.to_le_bytes())?;
-        self.out.write_all(&packed.to_le_bytes())?;
-        self.out.write_all(&xxh3_64(&block.packed).to_le_bytes())?;
-        Ok(self.out.write_all(&block.packed)?)
+        if self.table.len() / ENTRY_BYTES >= MAX_BLOCKS {
+            return Err(FileError::Damaged("too many blocks"));
+        }
+        self.out.write_all(&block.packed)?;
+        let entry = Entry {
+            kind: block.kind,
+            address: block.address,
+            len: block.len,
+            at: self.at,
+            stored,
+            hash: xxh3_64(&block.packed),
+        };
+        entry.write(&mut self.table);
+        self.at = self.at.saturating_add(u64::from(stored));
+        Ok(())
     }
 
     fn put_all(&mut self, kind: BlockKind, bytes: &[u8]) -> Result<(), FileError> {
@@ -264,84 +340,113 @@ impl<W: Write> StateFileWriter<W> {
 
     /// Ends the file.
     pub fn finish(mut self) -> Result<W, FileError> {
-        self.put(&Block::pack(BlockKind::End, 0, &[])?)?;
+        let len =
+            u32::try_from(self.table.len()).map_err(|_| FileError::Damaged("too many blocks"))?;
+        self.out.write_all(&self.table)?;
+        self.out.write_all(&self.at.to_le_bytes())?;
+        self.out.write_all(&len.to_le_bytes())?;
+        self.out.write_all(&xxh3_64(&self.table).to_le_bytes())?;
         self.out.flush()?;
         Ok(self.out)
     }
 }
 
-/// Reads a file from the start to the end.
+/// What is in a file. It does not keep the file: each thread that reads brings its own `input`,
+/// because the reads of one handle wait for each other.
 #[derive(Debug)]
-pub struct StateFileReader<R> {
-    input: R,
-    /// The first block after the info, which had to be read to know that the info is over.
-    ahead: Option<Block>,
+pub struct StateFile {
+    /// What the file says about itself.
+    pub info: StateInfo,
+    table: Vec<Entry>,
 }
 
-impl<R: Read> StateFileReader<R> {
-    /// Opens the file and reads what it says about itself.
-    pub fn open(mut input: R) -> Result<(Self, StateInfo), FileError> {
+impl StateFile {
+    /// Reads what the file says about itself and where its blocks are.
+    pub fn open(input: &mut (impl Read + Seek)) -> Result<Self, FileError> {
         let mut magic = [0; MAGIC.len()];
         if input.read_exact(&mut magic).is_err() || magic != MAGIC {
             return Err(FileError::NotAState);
         }
-        let mut file = Self { input, ahead: None };
-        let (mut info, mut piece) = (Vec::new(), Vec::new());
-        loop {
-            let block = file.read_block()?;
-            if block.kind != BlockKind::Info {
-                file.ahead = Some(block);
-                break;
-            }
-            block.unpack(&mut piece)?;
-            info.extend_from_slice(&piece);
+        let cut_off = FileError::Damaged("it ends too early");
+        let end = input.seek(SeekFrom::End(0))?;
+        let end_bytes = u64::try_from(END_BYTES).unwrap_or(u64::MAX);
+        let Some(table_end) = end.checked_sub(end_bytes) else {
+            return Err(cut_off);
+        };
+        input.seek(SeekFrom::Start(table_end))?;
+        let (mut at, mut len, mut hash) = ([0; 8], [0; 4], [0; 8]);
+        input.read_exact(&mut at)?;
+        input.read_exact(&mut len)?;
+        input.read_exact(&mut hash)?;
+        let (at, len) = (u64::from_le_bytes(at), u32::from_le_bytes(len));
+        if at.checked_add(u64::from(len)) != Some(table_end) || size(len) / ENTRY_BYTES > MAX_BLOCKS
+        {
+            return Err(cut_off);
         }
+        input.seek(SeekFrom::Start(at))?;
+        let mut table = vec![0; size(len)];
+        input.read_exact(&mut table)?;
+        if xxh3_64(&table) != u64::from_le_bytes(hash) {
+            return Err(FileError::Damaged("another table"));
+        }
+        let table = (table.chunks(ENTRY_BYTES).map(Entry::read)).collect::<Result<_, _>>()?;
+        let mut file = Self {
+            info: StateInfo::default(),
+            table,
+        };
+        let info = file.read_all(BlockKind::Info, input)?;
         let mut r = StateReader::new(&info)?;
-        let info = StateInfo::load(&mut r)?;
+        file.info = StateInfo::load(&mut r)?;
         r.finish()?;
-        Ok((file, info))
+        Ok(file)
     }
 
-    fn read_block(&mut self) -> Result<Block, FileError> {
-        let mut header = [0; HEADER_BYTES];
-        self.input.read_exact(&mut header)?;
-        let mut r = &header[..];
-        let mut take = |out: &mut [u8]| r.read_exact(out).map_err(FileError::from);
-        let (mut kind, mut address, mut len) = ([0; 1], [0; 8], [0; 4]);
-        let (mut stored, mut hash) = ([0; 4], [0; 8]);
-        take(&mut kind)?;
-        take(&mut address)?;
-        take(&mut len)?;
-        take(&mut stored)?;
-        take(&mut hash)?;
-        let kind = BlockKind::of(kind[0]).ok_or(FileError::Damaged("an unknown block"))?;
-        let len = u32::from_le_bytes(len);
-        let stored = usize::try_from(u32::from_le_bytes(stored)).unwrap_or(usize::MAX);
-        // Bounds what a damaged length makes us allocate.
-        if usize::try_from(len).unwrap_or(usize::MAX) > BLOCK_BYTES
-            || stored > lz4_flex::block::get_maximum_output_size(BLOCK_BYTES)
-        {
-            return Err(FileError::Damaged("a block that is too large"));
+    /// The blocks of a kind, in the order in which they were written.
+    pub fn blocks(&self, kind: BlockKind) -> impl Iterator<Item = &Entry> {
+        self.table.iter().filter(move |entry| entry.kind == kind)
+    }
+
+    /// Puts what is in a block into `out`, in the place of what is there. `packed` is room for what
+    /// is stored.
+    pub fn read(
+        entry: &Entry,
+        input: &mut (impl Read + Seek),
+        packed: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FileError> {
+        if entry.is_zero() {
+            out.clear();
+            out.resize(size(entry.len), 0);
+            return Ok(());
         }
-        let mut packed = vec![0; stored];
-        self.input.read_exact(&mut packed)?;
-        if xxh3_64(&packed) != u64::from_le_bytes(hash) {
+        // What was there is written over: not clearing it first takes time for nothing.
+        packed.resize(size(entry.stored), 0);
+        out.resize(size(entry.len), 0);
+        input.seek(SeekFrom::Start(entry.at))?;
+        input.read_exact(packed)?;
+        if xxh3_64(packed) != entry.hash {
             return Err(FileError::Damaged("a block with another hash"));
         }
-        Ok(Block {
-            kind,
-            address: u64::from_le_bytes(address),
-            len,
-            packed,
-        })
+        match lz4_flex::block::decompress_into(packed, out) {
+            Ok(written) if written == out.len() => Ok(()),
+            _ => Err(FileError::Damaged("a block that does not unpack")),
+        }
     }
 
-    /// The next block, `None` at the end.
-    pub fn next_block(&mut self) -> Result<Option<Block>, FileError> {
-        let block = match self.ahead.take() {
-            Some(block) => block,
-            None => self.read_block()?,
-        };
-        Ok((block.kind != BlockKind::End).then_some(block))
+    /// All blocks of a kind, one after the other.
+    pub fn read_all(
+        &self,
+        kind: BlockKind,
+        input: &mut (impl Read + Seek),
+    ) -> Result<Vec<u8>, FileError> {
+        let (mut all, mut packed, mut piece) = (Vec::new(), Vec::new(), Vec::new());
+        for entry in self.blocks(kind) {
+            if u64::try_from(all.len()) != Ok(entry.address) {
+                return Err(FileError::Damaged("blocks in another order"));
+            }
+            Self::read(entry, input, &mut packed, &mut piece)?;
+            all.extend_from_slice(&piece);
+        }
+        Ok(all)
     }
 }

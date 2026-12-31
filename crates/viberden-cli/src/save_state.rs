@@ -6,33 +6,36 @@
 //! memory. What the GPU keeps for itself (images, pipelines) is not in the file: it is made from the
 //! memory again, like at the first draw of a game.
 //!
+//! The game goes on as soon as the memory is packed: a thread of its own brings that to the disk.
+//!
 //! Loading starts the same game as usual and replaces the process before its first instruction.
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime};
 
 use viberden_hos::cut::{CutDesk, GuestCut, StateTarget};
 use viberden_hos::services::nvdrv::{NvDrvState, restore_gpu_channels, save_gpu_channels};
 use viberden_hos::services::program_switch::ProgramStart;
+use viberden_host_mem::probe_host_system_info;
 use viberden_state::file::{
-    BLOCK_BYTES, Block, BlockKind, FileError, StateFileReader, StateFileWriter, StateInfo,
+    BLOCK_BYTES, Block, BlockKind, FileError, StateFile, StateFileWriter, StateInfo,
 };
 use viberden_state::{SaveState, StateError, StateReader, StateWriter};
-use viberden_types::{ByteLen, GuestPAddr, WriterId};
+use viberden_types::{ByteLen, GuestPAddr};
 
 use crate::run::CliHostMemory;
 
 /// How often the GPU may write something new while its memory comes back.
 const LAND_ROUNDS: usize = 8;
 
-/// Threads that pack or unpack memory.
-const PACKERS: usize = 6;
+/// Threads that pack memory, or read and unpack it. No core of the guest runs meanwhile.
+const PACKERS: usize = 8;
 
 /// What was written, for the log.
 #[derive(Debug, Clone, Copy)]
@@ -41,18 +44,31 @@ pub(crate) struct SavedState {
     pub(crate) memory_bytes: u64,
     pub(crate) state_bytes: usize,
     pub(crate) land_ms: u128,
+    /// How long the game stood still.
+    pub(crate) still_ms: u128,
     pub(crate) total_ms: u128,
+}
+
+/// What the thread that writes the file gets.
+#[derive(Debug)]
+enum Packed {
+    Memory(Block),
+    /// The memory is complete and the game goes on. Without this the file is not finished.
+    All {
+        still_ms: u128,
+    },
 }
 
 impl std::fmt::Display for SavedState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "file_mib={} memory_mib={} state_kib={} land_ms={} total_ms={}",
+            "file_mib={} memory_mib={} state_kib={} land_ms={} still_ms={} total_ms={}",
             self.file_bytes >> 20,
             self.memory_bytes >> 20,
             self.state_bytes >> 10,
             self.land_ms,
+            self.still_ms,
             self.total_ms
         )
     }
@@ -94,22 +110,27 @@ impl StateSession {
         Arc::clone(&self.cuts)
     }
 
-    /// Asks for a save state in `path`. The answer comes when the file is complete; until then the
-    /// game stands still.
-    pub(crate) fn request(
+    /// Asks for a save state in `path`. The answer comes when the file is complete, and the game goes
+    /// on some time before that. The thread that writes the file is left in `writer`.
+    fn request(
         &self,
         path: PathBuf,
         answer: SyncSender<Result<SavedState, String>>,
+        writer: Arc<Mutex<Option<JoinHandle<()>>>>,
     ) -> Result<(), String> {
         let session = self.clone();
         self.cuts
             .ask(Box::new(move |cut| {
-                let saved = cut
-                    .map_err(FileError::from)
-                    .and_then(|cut| session.write(cut, &path));
-                let _ = answer.send(saved.map_err(|err| err.to_string()));
+                let begun = (cut.map_err(FileError::from))
+                    .and_then(|cut| session.write(cut, path, answer.clone()));
+                match begun {
+                    Ok(thread) => *lock(&writer) = Some(thread),
+                    Err(err) => {
+                        let _ = answer.send(Err(err.to_string()));
+                    }
+                }
             }))
-            .map_err(|_| String::from("another save state is being made"))
+            .map_err(|_| String::from(ANOTHER))
     }
 
     /// Finishes what the GPU has to do and brings what it wrote back to memory.
@@ -125,7 +146,14 @@ impl StateSession {
         Err(StateError::Unsupported("a GPU that does not come to rest".to_owned()).into())
     }
 
-    fn write(&self, cut: &mut dyn GuestCut, path: &Path) -> Result<SavedState, FileError> {
+    /// Packs the session while it stands still. What has to be written goes to the returned thread,
+    /// which gives the answer. An error is for the caller to answer.
+    fn write(
+        &self,
+        cut: &mut dyn GuestCut,
+        path: PathBuf,
+        answer: SyncSender<Result<SavedState, String>>,
+    ) -> Result<JoinHandle<()>, FileError> {
         let started = Instant::now();
         let gpu = save_gpu_channels(&self.nvdrv)?;
         self.land()?;
@@ -138,42 +166,80 @@ impl StateSession {
         gpu.save(&mut w)?;
         let state = w.finish();
         let in_use = cut.physical_in_use();
-
-        if let Some(folder) = path.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        // The state that is there stays until the new one is complete.
-        let unfinished = path.with_extension("part");
         let info = StateInfo {
             saved_at: SystemTime::UNIX_EPOCH
                 .elapsed()
                 .map_or(0, |since| since.as_secs()),
             ..self.info.clone()
         };
-        let write_file = || -> Result<u64, FileError> {
-            let out = BufWriter::with_capacity(BLOCK_BYTES, File::create(&unfinished)?);
-            let mut file = StateFileWriter::new(out, &info)?;
-            file.put_state(&state)?;
-            put_memory(&self.host, &in_use, &mut file)?;
-            let file = (file.finish()?.into_inner()).map_err(|err| FileError::Io(err.into()))?;
-            file.sync_all()?;
-            let file_bytes = file.metadata()?.len();
-            drop(file);
-            fs::rename(&unfinished, path)?;
-            Ok(file_bytes)
-        };
-        let written = write_file();
-        if written.is_err() {
-            let _ = fs::remove_file(&unfinished);
-        }
-        Ok(SavedState {
-            file_bytes: written?,
-            memory_bytes: in_use.iter().map(|(_, len)| len.get()).sum(),
-            state_bytes: state.len(),
-            land_ms,
-            total_ms: started.elapsed().as_millis(),
-        })
+        let memory_bytes = in_use.iter().map(|(_, len)| len.get()).sum();
+        let state_bytes = state.len();
+
+        // With little memory to spare the game stands still until the disk took most of it.
+        let spare = probe_host_system_info().ram_avail_bytes / 2;
+        let room = usize::try_from(spare).unwrap_or(usize::MAX) / BLOCK_BYTES;
+        let (tx, packed) = sync_channel(room.clamp(PACKERS * 4, 1 << 16));
+        let writer = thread::Builder::new()
+            .name(String::from("viberden-state-file"))
+            .spawn(move || {
+                let written = write_file(&path, &info, &state, &packed);
+                // Whoever still packs learns from this that there is no use in it.
+                drop(packed);
+                let saved = written.map(|(file_bytes, still_ms)| SavedState {
+                    file_bytes,
+                    memory_bytes,
+                    state_bytes,
+                    land_ms,
+                    still_ms,
+                    total_ms: started.elapsed().as_millis(),
+                });
+                let _ = answer.send(saved.map_err(|err| err.to_string()));
+            })?;
+        pack_memory(&self.host, &in_use, &tx);
+        let still_ms = started.elapsed().as_millis();
+        let _ = tx.send(Ok(Packed::All { still_ms }));
+        Ok(writer)
     }
+}
+
+const ANOTHER: &str = "another save state is being made";
+
+/// Writes the file from what comes in `packed` and returns its length and how long the game stood
+/// still. The state that is there stays until the new one is complete.
+fn write_file(
+    path: &Path,
+    info: &StateInfo,
+    state: &[u8],
+    packed: &Receiver<Result<Packed, FileError>>,
+) -> Result<(u64, u128), FileError> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let unfinished = path.with_extension("part");
+    let write = || -> Result<(u64, u128), FileError> {
+        let out = BufWriter::with_capacity(BLOCK_BYTES, File::create(&unfinished)?);
+        let mut file = StateFileWriter::new(out, info)?;
+        file.put_state(state)?;
+        let mut stood_still = None;
+        for part in packed {
+            match part? {
+                Packed::Memory(block) => file.put(&block)?,
+                Packed::All { still_ms } => stood_still = Some(still_ms),
+            }
+        }
+        let still_ms = stood_still.ok_or(FileError::Damaged("the memory is not complete"))?;
+        let file = (file.finish()?.into_inner()).map_err(|err| FileError::Io(err.into()))?;
+        file.sync_all()?;
+        let file_bytes = file.metadata()?.len();
+        drop(file);
+        fs::rename(&unfinished, path)?;
+        Ok((file_bytes, still_ms))
+    };
+    let written = write();
+    if written.is_err() {
+        let _ = fs::remove_file(&unfinished);
+    }
+    written
 }
 
 /// What a run has to do with save states.
@@ -181,6 +247,8 @@ impl StateSession {
 pub(crate) struct SaveStates {
     to_load: Mutex<Option<StateToLoad>>,
     running: Mutex<Option<StateSession>>,
+    /// Writes the last save state, or did.
+    writer: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 /// Takes the session away from [`SaveStates`] when it ends.
@@ -190,6 +258,11 @@ pub(crate) struct OpenForStates<'a>(&'a SaveStates);
 impl Drop for OpenForStates<'_> {
     fn drop(&mut self) {
         *lock(&self.0.running) = None;
+        // The program may end after this, and the file is not complete yet.
+        let writer = lock(&self.0.writer).take();
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
     }
 }
 
@@ -219,17 +292,21 @@ impl SaveStates {
             return Ok(None);
         };
         let started = Instant::now();
-        let (build, saved_at) = (state.info.build.clone(), state.info.saved_at);
-        let lost = (state.restore(session, machine)).map_err(|err| format!("save state: {err}"))?;
-        let lost = if lost.is_empty() {
+        let (build, saved_at) = (state.file.info.build.clone(), state.file.info.saved_at);
+        let loaded =
+            (state.restore(session, machine)).map_err(|err| format!("save state: {err}"))?;
+        let lost = if loaded.lost.is_empty() {
             String::from("none")
         } else {
-            let lost = lost.iter().map(|(name, bytes)| format!("{name}:{bytes}"));
+            let lost = (loaded.lost.iter()).map(|(name, bytes)| format!("{name}:{bytes}"));
             lost.collect::<Vec<_>>().join(",")
         };
         Ok(Some(format!(
-            "  [SaveState] loaded: ms={} not_the_same={lost} saved_at_unix={saved_at} made_by={build}",
-            started.elapsed().as_millis()
+            "  [SaveState] loaded: ms={} process_ms={} memory_ms={} check_ms={} not_the_same={lost} saved_at_unix={saved_at} made_by={build}",
+            started.elapsed().as_millis(),
+            loaded.process_ms,
+            loaded.memory_ms,
+            loaded.check_ms,
         )))
     }
 
@@ -245,17 +322,20 @@ impl SaveStates {
         path: PathBuf,
         answer: SyncSender<Result<SavedState, String>>,
     ) -> Result<(), String> {
+        if (lock(&self.writer).as_ref()).is_some_and(|writer| !writer.is_finished()) {
+            return Err(String::from(ANOTHER));
+        }
         let session = lock(&self.running).clone();
         session
             .ok_or("this session cannot be saved: it needs a 64-bit game with `cpu_threading=multicore`")?
-            .request(path, answer)
+            .request(path, answer, Arc::clone(&self.writer))
     }
 }
 
 /// The program of the application that ran when the state in `path` was made.
 pub(crate) fn first_program(path: &Path) -> Result<ProgramStart, String> {
     Ok(ProgramStart {
-        index: StateToLoad::open(path)?.info.program_index,
+        index: StateToLoad::open(path)?.file.info.program_index,
         ..ProgramStart::default()
     })
 }
@@ -276,59 +356,66 @@ fn pieces(in_use: &[(GuestPAddr, ByteLen)]) -> Vec<(GuestPAddr, usize)> {
     pieces
 }
 
-fn put_memory(
+/// Packs the memory and hands it over in any order. An error goes the same way.
+fn pack_memory(
     host: &CliHostMemory,
     in_use: &[(GuestPAddr, ByteLen)],
-    file: &mut StateFileWriter<impl Write>,
-) -> Result<(), FileError> {
+    out: &SyncSender<Result<Packed, FileError>>,
+) {
     let (pieces, next) = (pieces(in_use), AtomicUsize::new(0));
-    let (tx, packed) = sync_channel::<Result<Block, FileError>>(PACKERS * 4);
     thread::scope(|scope| {
         for _ in 0..PACKERS {
-            let (tx, pieces, next) = (tx.clone(), &pieces, &next);
+            let (pieces, next) = (&pieces, &next);
             scope.spawn(move || {
                 let mut bytes = vec![0; BLOCK_BYTES];
                 while let Some(&(at, len)) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let piece = bytes.get_mut(..len).unwrap_or_default();
-                    let block = (host.read_physical_bytes(at, piece))
+                    let block = (host.read_physical_written(at, piece))
                         .map_err(|err| {
                             StateError::Unsupported(format!("this memory ({err})")).into()
                         })
-                        .and_then(|()| Block::pack(BlockKind::Memory, at.get(), piece));
-                    if tx.send(block).is_err() {
+                        .and_then(|_| Block::pack(BlockKind::Memory, at.get(), piece));
+                    if out.send(block.map(Packed::Memory)).is_err() {
                         break;
                     }
                 }
             });
         }
-        drop(tx);
-        for block in packed {
-            file.put(&block?)?;
-        }
-        Ok(())
-    })
+    });
 }
 
 /// A save state that is about to be loaded.
 #[derive(Debug)]
 pub(crate) struct StateToLoad {
-    file: StateFileReader<BufReader<File>>,
-    info: StateInfo,
+    path: PathBuf,
+    file: StateFile,
+}
+
+/// What came of loading.
+struct Loaded {
+    /// Fields that are not the same as in the file, with the number of bytes.
+    lost: Vec<(&'static str, usize)>,
+    /// How long the parts took.
+    process_ms: u128,
+    memory_ms: u128,
+    check_ms: u128,
 }
 
 impl StateToLoad {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        let open = || {
-            let input = BufReader::with_capacity(BLOCK_BYTES, File::open(path)?);
-            StateFileReader::open(input)
-        };
-        let (file, info) = open().map_err(|err| format!("`{}`: {err}", path.display()))?;
-        Ok(Self { file, info })
+        let file = File::open(path)
+            .map_err(FileError::from)
+            .and_then(|input| StateFile::open(&mut BufReader::new(input)))
+            .map_err(|err| format!("`{}`: {err}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+        })
     }
 
     /// Refuses the state of another game, version or console before anything is replaced.
     fn check(&self, here: &StateInfo) -> Result<(), String> {
-        let of = &self.info;
+        let of = &self.file.info;
         if (of.title, of.program_index) != (here.title, here.program_index) {
             return Err(format!(
                 "it is of {:016x}, and this is {:016x}",
@@ -345,104 +432,163 @@ impl StateToLoad {
     }
 
     /// Replaces the process of a session that has not run yet: `machine` takes kernel, threads and
-    /// services and maps the memory that this fills afterwards. Then it saves the session again and
-    /// returns the fields that are not the same as in the file, with the number of bytes.
+    /// services and maps the memory that this fills afterwards. Then it saves the session again, to
+    /// see whether all fields are the same as in the file.
     fn restore(
-        mut self,
+        &self,
         session: &StateSession,
         machine: &mut dyn StateTarget,
-    ) -> Result<Vec<(&'static str, usize)>, String> {
+    ) -> Result<Loaded, String> {
         self.check(&session.info)?;
         let mut load = || -> Result<_, FileError> {
-            let (mut state, mut piece) = (Vec::new(), Vec::new());
-            let first_memory = loop {
-                match self.file.next_block()? {
-                    Some(block) if block.kind == BlockKind::State => {
-                        block.unpack(&mut piece)?;
-                        state.extend_from_slice(&piece);
-                    }
-                    other => break other,
-                }
-            };
+            let started = Instant::now();
+            let state = (self.file).read_all(BlockKind::State, &mut File::open(&self.path)?)?;
             let mut r = StateReader::new(&state)?;
             machine.restore_state(&mut r)?;
             let gpu = Vec::<Vec<u8>>::load(&mut r)?;
             r.finish()?;
-            fill_memory(&session.host, first_memory, &mut self.file)?;
+            let process_ms = started.elapsed().as_millis();
+            self.fill_memory(&session.host)?;
+            let with_memory_ms = started.elapsed().as_millis();
             restore_gpu_channels(&session.nvdrv, gpu)?;
             let mut again = StateWriter::to_compare();
             machine.save_state(&mut again)?;
             again.at_field("the GPU channels");
             save_gpu_channels(&session.nvdrv)?.save(&mut again)?;
-            Ok(again.differences(&state))
+            Ok(Loaded {
+                lost: again.differences(&state),
+                process_ms,
+                memory_ms: with_memory_ms.saturating_sub(process_ms),
+                check_ms: (started.elapsed().as_millis()).saturating_sub(with_memory_ms),
+            })
         };
         load().map_err(|err| err.to_string())
     }
-}
 
-/// Writes the memory in the rest of the file. Unpacking takes several threads; writing takes this
-/// one, because each writer of the memory is one thread.
-fn fill_memory(
-    host: &CliHostMemory,
-    first: Option<Block>,
-    file: &mut StateFileReader<impl Read>,
-) -> Result<(), FileError> {
-    let (tx, blocks) = sync_channel::<Block>(PACKERS * 2);
-    let blocks = Mutex::new(blocks);
-    let (ready_tx, ready) = sync_channel::<Result<(u64, Vec<u8>), FileError>>(PACKERS * 2);
-    thread::scope(|scope| {
-        for _ in 0..PACKERS {
-            let (blocks, ready_tx) = (&blocks, ready_tx.clone());
-            scope.spawn(move || {
-                loop {
-                    let next = blocks.lock().ok().and_then(|blocks| blocks.recv().ok());
-                    let Some(block) = next else { break };
-                    let mut bytes = Vec::new();
-                    let unpacked = block.unpack(&mut bytes).map(|()| (block.address, bytes));
-                    if ready_tx.send(unpacked).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(ready_tx);
-        // Taken by value: a file that ends early must not leave the threads waiting for blocks.
-        let tx = tx;
-        let write = |unpacked: Result<(u64, Vec<u8>), FileError>| -> Result<(), FileError> {
-            let (at, bytes) = unpacked?;
-            let refused = |err: String| StateError::Changed(format!("the memory ({err})"));
-            host.write_physical_bytes(GuestPAddr::new(at), &bytes, WriterId::HleService(0))
-                .map_err(|err| refused(err.to_string()))?;
-            host.drain_write_log(|_| std::ops::ControlFlow::Continue(()))
-                .map_err(|err| refused(err.to_string()))?;
+    /// Puts the memory in its place. Each thread reads, unpacks and writes blocks of its own.
+    fn fill_memory(&self, host: &CliHostMemory) -> Result<(), FileError> {
+        let entries: Vec<_> = self.file.blocks(BlockKind::Memory).collect();
+        let next = AtomicUsize::new(0);
+        let fill = || -> Result<(), FileError> {
+            let mut input = File::open(&self.path)?;
+            let (mut packed, mut bytes) = (Vec::new(), Vec::new());
+            while let Some(entry) = entries.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let memory = if entry.is_zero() {
+                    None
+                } else {
+                    StateFile::read(entry, &mut input, &mut packed, &mut bytes)?;
+                    Some(&bytes[..])
+                };
+                let (at, len) = (GuestPAddr::new(entry.address), entry.len.into());
+                (host.restore_physical_bytes(at, ByteLen::new(len), memory))
+                    .map_err(|err| StateError::Changed(format!("the memory ({err})")))?;
+            }
             Ok(())
         };
-        let mut next = first;
-        while let Some(block) = next {
-            if block.kind != BlockKind::Memory {
-                return Err(FileError::Damaged("blocks in another order"));
+        thread::scope(|scope| {
+            let threads: Vec<_> = (0..PACKERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        // The others need not go on after an error.
+                        fill().inspect_err(|_| next.store(entries.len(), Ordering::Relaxed))
+                    })
+                })
+                .collect();
+            for thread in threads {
+                (thread.join()).map_err(|_| FileError::Damaged("nobody unpacks the memory"))??;
             }
-            let mut block = block;
-            // Whoever unpacks waits for this thread to take the result, so it never waits for them
-            // with a block in hand.
-            while let Err(back) = tx.try_send(block) {
-                block = match back {
-                    std::sync::mpsc::TrySendError::Full(block) => block,
-                    std::sync::mpsc::TrySendError::Disconnected(_) => {
-                        return Err(FileError::Damaged("nobody unpacks the memory"));
-                    }
-                };
-                match ready.recv() {
-                    Ok(unpacked) => write(unpacked)?,
-                    Err(_) => return Err(FileError::Damaged("nobody unpacks the memory")),
-                }
-            }
-            next = file.next_block()?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viberden_types::WriterId;
+
+    const MEMORY: u64 = 24 << 20;
+
+    fn info() -> StateInfo {
+        StateInfo {
+            title: 7,
+            memory_bytes: MEMORY,
+            ..StateInfo::default()
+        }
+    }
+
+    fn write(host: &CliHostMemory, at: u64, bytes: &[u8]) {
+        host.write_physical_bytes(GuestPAddr::new(at), bytes, WriterId::HleService(0))
+            .unwrap();
+        host.drain_write_log(|_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+    }
+
+    fn all_of(host: &CliHostMemory) -> Vec<u8> {
+        let mut bytes = vec![1; usize::try_from(MEMORY).unwrap()];
+        host.read_physical_bytes(GuestPAddr::new(0), &mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    /// The parts of a file as they come from a session, with or without the last one.
+    fn file_of(path: &Path, host: &CliHostMemory, is_complete: bool) -> Result<u64, FileError> {
+        let in_use = [
+            (GuestPAddr::new(0x3000), ByteLen::new((9 << 20) + 0x5000)),
+            (GuestPAddr::new(12 << 20), ByteLen::new(8 << 20)),
+        ];
+        let (tx, packed) = sync_channel(1 << 10);
+        pack_memory(host, &in_use, &tx);
+        if is_complete {
+            tx.send(Ok(Packed::All { still_ms: 3 })).unwrap();
         }
         drop(tx);
-        for unpacked in ready {
-            write(unpacked)?;
+        let (bytes, still_ms) = write_file(path, &info(), b"the state", &packed)?;
+        assert_eq!(still_ms, 3);
+        Ok(bytes)
+    }
+
+    #[test]
+    fn the_memory_comes_back_as_it_was_and_only_where_it_was_in_use() {
+        let folder = std::env::temp_dir().join(format!("vrstate-{}", std::process::id()));
+        let path = folder.join("1.vrstate");
+        let (before, after) = (
+            crate::run::create_host_memory(MEMORY).unwrap(),
+            crate::run::create_host_memory(MEMORY).unwrap(),
+        );
+        // Bytes that differ from page to page in some of the blocks, and nothing in the others.
+        for (at, len) in [
+            (0_u64, 0x9000_u64),
+            (5 << 20, 3 << 20),
+            (13 << 20, 100),
+            (22 << 20, 64),
+        ] {
+            let bytes: Vec<u8> = (at..at + len).map(|n| (n ^ (n >> 11)) as u8 | 1).collect();
+            write(&before, at, &bytes);
         }
-        Ok(())
-    })
+        // What the start of the session left behind where the state has zeros.
+        write(&after, 9 << 20, &[0xEE; 0x2000]);
+        write(&after, 22 << 20, &[0xDD; 64]);
+
+        assert!(file_of(&path, &before, false).is_err());
+        assert!(!path.exists() && !path.with_extension("part").exists());
+        let bytes = file_of(&path, &before, true).unwrap();
+        assert_eq!(bytes, fs::metadata(&path).unwrap().len());
+
+        let state = StateToLoad::open(&path).unwrap();
+        assert_eq!(state.file.info.title, 7);
+        state.fill_memory(&after).unwrap();
+        let mut expected = all_of(&before);
+        expected[..0x3000].fill(0);
+        expected[22 << 20..(22 << 20) + 64].fill(0xDD);
+        assert!(all_of(&after) == expected);
+
+        // Whatever happens to the file, the session does not start from it.
+        let mut damaged = fs::read(&path).unwrap();
+        damaged[2000] ^= 1;
+        fs::write(&path, damaged).unwrap();
+        let broken = StateToLoad::open(&path).unwrap();
+        assert!(broken.fill_memory(&after).is_err());
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }

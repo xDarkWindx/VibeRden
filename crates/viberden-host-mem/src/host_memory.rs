@@ -4682,6 +4682,20 @@ impl<T, L> HostMemory<T, L> {
         self.device_memory.read_physical(paddr, dst)
     }
 
+    /// Reads like [`Self::read_physical_bytes`] without a look at pages that nothing was written to,
+    /// and returns whether there were others.
+    pub fn read_physical_written(
+        &self,
+        paddr: GuestPAddr,
+        dst: &mut [u8],
+    ) -> Result<bool, HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        self.device_memory.read_physical_written(paddr, dst)
+    }
+
     /// Zero-copy comparison of physical guest DRAM `[paddr, paddr + expected.len())` against
     /// `expected` (word-granular, exiting on the first differing byte).
     pub fn bytes_equal_physical(
@@ -5911,37 +5925,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
 
             // Phase 2: indivisible commit under SessionCoherenceGate.
             self.device_memory.write_physical(paddr, src)?;
-            let cleared_pages = self
-                .exclusive_monitor
-                .invalidate_physical_range_returning_cleared(paddr, len);
-            let frame_id = state.current_frame_id;
-            let outcome = state.ledger.record_guest_ram_write(
-                paddr,
-                len,
-                emulator_write_kind_for_writer(writer),
-                frame_id,
-            )?;
-            let CpuWriteOutcome::Applied {
-                latest_content_epoch,
-                protection_batch,
-                ..
-            } = outcome
-            else {
-                return Err(HostMemoryError::CoherenceFault(
-                    CoherenceFaultKind::LedgerError,
-                ));
-            };
-            self.follow_ledger(
-                &mut state.ledger,
-                paddr,
-                len,
-                &protection_batch,
-                ProtectSite::WritePhys,
-            );
-            self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
-            self.bump_region_write_epochs(&mut state.ledger, paddr, len);
-            self.sync_armed_invalidation_epoch(&mut state.ledger);
-            self.bump_all_write_epochs();
+            let latest_content_epoch = self.record_physical_write(&mut state, paddr, len, writer)?;
             if !discard_log {
                 state
                     .write_log
@@ -5950,6 +5934,88 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             }
             return Ok(());
         }
+    }
+
+    /// Tells everyone who follows these pages that [`Self::write_physical_bytes`] wrote them.
+    fn record_physical_write(
+        &self,
+        state: &mut CoherenceState,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        writer: WriterId,
+    ) -> Result<ContentEpoch, HostMemoryError> {
+        let cleared_pages = self
+            .exclusive_monitor
+            .invalidate_physical_range_returning_cleared(paddr, len);
+        let frame_id = state.current_frame_id;
+        let outcome = state.ledger.record_guest_ram_write(
+            paddr,
+            len,
+            emulator_write_kind_for_writer(writer),
+            frame_id,
+        )?;
+        let CpuWriteOutcome::Applied {
+            latest_content_epoch,
+            protection_batch,
+            ..
+        } = outcome
+        else {
+            return Err(HostMemoryError::CoherenceFault(
+                CoherenceFaultKind::LedgerError,
+            ));
+        };
+        self.follow_ledger(
+            &mut state.ledger,
+            paddr,
+            len,
+            &protection_batch,
+            ProtectSite::WritePhys,
+        );
+        self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+        self.bump_region_write_epochs(&mut state.ledger, paddr, len);
+        self.sync_armed_invalidation_epoch(&mut state.ledger);
+        self.bump_all_write_epochs();
+        Ok(latest_content_epoch)
+    }
+
+    /// Puts the memory of a save state in its place, in a session whose guest did not run yet.
+    /// Several threads may do that at once: the copy is outside of the gate, because until the
+    /// guest runs nobody reads what is written here. `None` stands for zeros, which cost nothing
+    /// where nothing was written before.
+    pub fn restore_physical_bytes(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        src: Option<&[u8]>,
+    ) -> Result<(), HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let overflow = HostMemoryError::PhysicalRangeOverflow { paddr, len };
+        let _ = self.device_memory.validate_physical_range(paddr, len)?;
+        if let Some(src) = src {
+            if u64::try_from(src.len()) != Ok(len.get()) {
+                return Err(overflow);
+            }
+            self.device_memory.write_physical(paddr, src)?;
+        } else {
+            if !self.device_memory.was_written(paddr, len) {
+                return Ok(());
+            }
+            self.device_memory.zero_physical(paddr, len)?;
+        }
+        let (start_page, end_page) = page_span_for_range(paddr, len).ok_or(overflow)?;
+        let mut state = self.lock_gate()?;
+        if scan_write_producers(&state.ledger, start_page, end_page)?.is_some() {
+            // The GPU has work in a session that did not run.
+            return Err(HostMemoryError::CoherenceFault(
+                CoherenceFaultKind::LedgerError,
+            ));
+        }
+        // Not in the log of the writers: that is for who followed the pages before this.
+        self.record_physical_write(&mut state, paddr, len, WriterId::HleService(0))
+            .map(drop)
     }
 }
 

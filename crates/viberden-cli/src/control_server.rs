@@ -329,11 +329,12 @@ fn dispatch_save_state(id: Option<u64>, live: &LiveControlMetrics, path: &str) -
         Ok(saved) => WireResponse::Ok {
             id,
             result_json: format!(
-                "{{\"file_bytes\":{},\"memory_bytes\":{},\"state_bytes\":{},\"land_ms\":{},\"total_ms\":{}}}",
+                "{{\"file_bytes\":{},\"memory_bytes\":{},\"state_bytes\":{},\"land_ms\":{},\"still_ms\":{},\"total_ms\":{}}}",
                 saved.file_bytes,
                 saved.memory_bytes,
                 saved.state_bytes,
                 saved.land_ms,
+                saved.still_ms,
                 saved.total_ms
             ),
         },

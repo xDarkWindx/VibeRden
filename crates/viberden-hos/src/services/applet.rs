@@ -9018,6 +9018,7 @@ mod tests {
         let event_req = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0; 16]);
         let event = call(&mut kernel, hid, event_req).copy_handles[0];
         let event = resolve_move_session(&kernel, event);
+        kernel.clear_event_object(event).expect("event");
         let own = [PSEUDO_HANDLE_CURRENT_PROCESS];
         let proxy_req = build_cmif_req(true, &own, &[], &[], &[], &[], 0, &[0; 8]);
         let proxy = call(&mut kernel, applet, proxy_req).move_handles[0];

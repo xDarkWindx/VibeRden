@@ -2329,7 +2329,8 @@ pub struct HidServer {
     gc_erm_commands: BTreeMap<u32, u64>,
     sixaxis_sensors: BTreeMap<u32, SixAxisSensorSessionState>,
     seven_sixaxis_timestamp_resets: u64,
-    npad_style_update_event: Option<KernelObjectHandle>,
+    /// The event of each controller that the program asked for, by its `NpadIdType`.
+    npad_style_update_events: Vec<(u32, KernelObjectHandle)>,
     sixaxis_lifo_shm: Option<KernelObjectHandle>,
     owned_native_input_tmem: Vec<KernelObjectHandle>,
 }
@@ -2357,7 +2358,7 @@ impl HidServer {
             gc_erm_commands: BTreeMap::new(),
             sixaxis_sensors: BTreeMap::new(),
             seven_sixaxis_timestamp_resets: 0,
-            npad_style_update_event: None,
+            npad_style_update_events: Vec::new(),
             sixaxis_lifo_shm: None,
             owned_native_input_tmem: Vec::new(),
         }
@@ -2444,17 +2445,33 @@ impl HidServer {
         }
     }
 
-    fn handle_acquire_npad_style_update_event(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
-        let obj_h = if let Some(existing) = self.npad_style_update_event {
-            existing
+    /// `AcquireNpadStyleSetUpdateEventHandle`: every controller has an event of its own, and it comes
+    /// signaled. Programs read what a controller is only once its event tells them to.
+    fn handle_acquire_npad_style_update_event(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !is_valid_npad_id_type(npad_id) {
+            return IpcResponse::err(HID_INVALID_NPAD_ID);
+        }
+        let known = (self.npad_style_update_events.iter()).find(|&&(id, _)| id == npad_id);
+        let event = if let Some(&(_, event)) = known {
+            if let Err(rc) = ctx.signal_event(event) {
+                return IpcResponse::err(rc);
+            }
+            event
         } else {
-            match ctx.create_owned_event(false) {
-                Ok(h) => {
-                    self.npad_style_update_event = Some(h);
+            match ctx.create_owned_event(true) {
+                Ok(event) => {
+                    self.npad_style_update_events.push((npad_id, event));
                     if let Ok(mut guard) = self.shared.inner.lock() {
-                        guard.style_update_events.push(h);
+                        guard.style_update_events.push(event);
                     }
-                    h
+                    event
                 }
                 Err(rc) => return IpcResponse::err(rc),
             }
@@ -2464,8 +2481,17 @@ impl HidServer {
             raw_out: Vec::new(),
             out_buffers_b: Vec::new(),
             out_buffers_c: Vec::new(),
-            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            out_objects: vec![OutObject::CopyHandle(event)],
             always_move_handles: false,
+        }
+    }
+
+    /// Tells the program that the controller `npad_id` changed, or that all may have with `None`.
+    fn signal_style_update(&self, ctx: &mut IpcContext<'_>, npad_id: Option<u32>) {
+        for &(id, event) in &self.npad_style_update_events {
+            if npad_id.is_none_or(|changed| changed == id) {
+                let _ = ctx.signal_event(event);
+            }
         }
     }
 
@@ -2599,8 +2625,8 @@ impl HidServer {
             }
             _ => false,
         };
-        if changed && let Some(ev) = self.npad_style_update_event {
-            let _ = ctx.signal_event(ev);
+        if changed {
+            self.signal_style_update(ctx, Some(npad_id));
         }
         IpcResponse::ok()
     }
@@ -2674,8 +2700,8 @@ impl HidServer {
                 }
             }
         };
-        if changed && let Some(ev) = self.npad_style_update_event {
-            let _ = ctx.signal_event(ev);
+        if changed {
+            self.signal_style_update(ctx, Some(npad_id));
         }
         IpcResponse::ok()
     }
@@ -2703,9 +2729,7 @@ impl HidServer {
                     guard.supported_npad_style_set = style_set;
                     self.shared.bump_generation();
                 }
-                if let Some(ev) = self.npad_style_update_event {
-                    let _ = ctx.signal_event(ev);
-                }
+                self.signal_style_update(ctx, None);
                 IpcResponse::ok()
             }
             101 => IpcResponse::ok_raw(self.supported_npad_style_set().to_le_bytes().to_vec()),
@@ -2717,15 +2741,13 @@ impl HidServer {
                     .map_or(&[][..], Vec::as_slice);
                 match self.apply_supported_npad_id_types(req.raw_in, list_bytes) {
                     Ok(()) => {
-                        if let Some(ev) = self.npad_style_update_event {
-                            let _ = ctx.signal_event(ev);
-                        }
+                        self.signal_style_update(ctx, None);
                         IpcResponse::ok()
                     }
                     Err(rc) => IpcResponse::err(rc),
                 }
             }
-            106 => self.handle_acquire_npad_style_update_event(ctx),
+            106 => self.handle_acquire_npad_style_update_event(ctx, req),
             107 => self.handle_disconnect_npad(ctx, req),
             108 => {
                 let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
@@ -3885,7 +3907,7 @@ impl ServiceHandler for HidServer {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
-        if let Some(obj_h) = self.npad_style_update_event.take() {
+        for (_, obj_h) in std::mem::take(&mut self.npad_style_update_events) {
             if let Ok(mut guard) = self.shared.inner.lock() {
                 guard.style_update_events.retain(|&event| event != obj_h);
             }
@@ -5603,6 +5625,7 @@ mod tests {
             )
             .result
         };
+        let _ = kernel.dispatch_svc(caller, SvcRequest::ResetSignal { handle: ev_h }, None);
         assert_eq!(poll_ev(&mut kernel), ResultCode::KERNEL_TIMED_OUT);
 
         // 0x64 SetSupportedNpadStyleSet signals event and updates 101 query.
@@ -6343,6 +6366,60 @@ mod tests {
     }
 
     #[test]
+    fn every_controller_has_its_own_event_which_comes_signaled() {
+        use crate::svc::SvcRequest;
+
+        let (mut kernel, dummy_caller) = make_kernel(PlatformFacts::SWITCH1);
+        let caller = spawn_running_thread(&mut kernel, dummy_caller);
+        let mut router = IpcRouter::new().unwrap();
+        let set = crate::services::ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let (_g, hid) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+        let mut call = |kernel: &mut crate::svc::KernelState, command: u32, npad_id: u32| {
+            let mut raw = [0_u8; 24];
+            raw[..4].copy_from_slice(&npad_id.to_le_bytes());
+            let request = build_cmif_req(true, &[], &[], &[], &[], &[], command, &raw);
+            send_cmif(&mut router, kernel, caller, hid, &mut mem, &request)
+        };
+        let ask = |kernel: &mut crate::svc::KernelState, request: SvcRequest| {
+            kernel.dispatch_svc(caller, request, None).result
+        };
+        let takes = |kernel: &mut crate::svc::KernelState, handle: u32| {
+            ask(kernel, SvcRequest::ResetSignal { handle }) == ResultCode::SUCCESS
+        };
+
+        let ids = [0, 1, 2, 3, 4, 5, 6, 7, 0x20];
+        let events = ids.map(|id| call(&mut kernel, 106, id).copy_handles[0]);
+        for (id, &event) in ids.iter().zip(&events) {
+            assert!(takes(&mut kernel, event), "controller {id:#x}");
+        }
+        for (id, &event) in ids.iter().zip(&events) {
+            assert!(!takes(&mut kernel, event), "controller {id:#x} twice");
+        }
+
+        // One controller changes: the others stay quiet.
+        assert_eq!(call(&mut kernel, 107, 0x20).result, ResultCode::SUCCESS);
+        assert_eq!(
+            events.map(|event| takes(&mut kernel, event)),
+            ids.map(|id| id == 0x20)
+        );
+        assert_eq!(call(&mut kernel, 124, 0).result, ResultCode::SUCCESS);
+        assert_eq!(
+            events.map(|event| takes(&mut kernel, event)),
+            ids.map(|id| id == 0)
+        );
+        // What the program takes changes: any of them may have.
+        assert_eq!(call(&mut kernel, 100, 0x07).result, ResultCode::SUCCESS);
+        assert!(events.iter().all(|&event| takes(&mut kernel, event)));
+
+        // Asking again gives the same event, signaled again.
+        let again = call(&mut kernel, 106, 3).copy_handles[0];
+        assert!(takes(&mut kernel, again) && !takes(&mut kernel, events[3]));
+        assert_eq!(call(&mut kernel, 106, 8).result, HID_INVALID_NPAD_ID);
+    }
+
+    #[test]
     fn hid_disconnect_npad_signals_event_is_idempotent_and_cross_pairs_reconnect() {
         use crate::services::ServiceSet;
         use crate::svc::SvcRequest;
@@ -6356,7 +6433,7 @@ mod tests {
         let (_g, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
         let mut mem = MockGuestMem::new();
 
-        let f106 = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0u8; 16]);
+        let f106 = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &0x20_u128.to_le_bytes());
         let ev_h =
             send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f106).copy_handles[0];
         let poll_ev = |k: &mut crate::svc::KernelState| {
@@ -6377,6 +6454,7 @@ mod tests {
                 ResultCode::SUCCESS
             );
         };
+        clear_ev(&mut kernel);
         assert_eq!(poll_ev(&mut kernel), ResultCode::KERNEL_TIMED_OUT);
 
         // 1. 107(0x20) disconnects handheld, bumps generation, signals event; repeated 107(0x20) is idempotent.
@@ -6425,6 +6503,26 @@ mod tests {
         assert!(shared.publication_config().handheld_enabled);
 
         // 2. 107(0) disconnects player1, bumps generation, signals event; repeated 107(0) is idempotent.
+        let f106 = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0u8; 16]);
+        let ev_h =
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f106).copy_handles[0];
+        let poll_ev = |k: &mut crate::svc::KernelState| {
+            let handles = vec![ev_h];
+            let timeout_ns = 0;
+            let wait = SvcRequest::WaitSynchronization {
+                handles,
+                timeout_ns,
+            };
+            k.dispatch_svc(caller, wait, None).result
+        };
+        let clear_ev = |k: &mut crate::svc::KernelState| {
+            let reset = SvcRequest::ResetSignal { handle: ev_h };
+            assert_eq!(
+                k.dispatch_svc(caller, reset, None).result,
+                ResultCode::SUCCESS
+            );
+        };
+        clear_ev(&mut kernel);
         let gen2 = shared.generation();
         let f107_p1 = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0_u32.to_le_bytes());
         assert_eq!(

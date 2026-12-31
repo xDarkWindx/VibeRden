@@ -915,6 +915,10 @@ pub struct SharedImageWrites {
     min_pa: AtomicU64,
     max_pa: AtomicU64,
     bloom: [AtomicU64; PHYS_MASK_WORDS],
+    /// Lock-free mirror of the back entry's `(sig, op_seq)` so consecutive draws targeting the
+    /// exact same RT/ZETA advance `op_seq` without acquiring `inner` mutex.
+    hot_back_sig: AtomicU64,
+    hot_back_op: AtomicU64,
     inner: Mutex<ImageWritesInFlight>,
     /// Watermark of the latest `note_known` (8-byte report) write.
     known_value_last_op: AtomicU64,
@@ -1047,6 +1051,8 @@ impl SharedImageWrites {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+            hot_back_sig: AtomicU64::new(0),
+            hot_back_op: AtomicU64::new(0),
             inner: Mutex::new(ImageWritesInFlight::new()),
             known_value_last_op: AtomicU64::new(0),
             known: Mutex::new(VecDeque::new()),
@@ -1660,6 +1666,7 @@ impl SharedImageWrites {
             return unknown_hit;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_hot_back_locked(&mut inner);
         let before = (inner.entries.len(), inner.unknown_write_op_seq);
         let res = inner.overlap_op_seq(phys_ranges, images_seq);
         if (inner.entries.len(), inner.unknown_write_op_seq) != before {
@@ -1720,6 +1727,34 @@ impl SharedImageWrites {
         WordInFlight::Unknown
     }
 
+    #[inline]
+    fn sync_hot_back_locked(&self, inner: &mut ImageWritesInFlight) {
+        let hot_sig = self.hot_back_sig.load(Ordering::Acquire);
+        if hot_sig != 0
+            && let Some((back_op, back_sig, _)) = inner.entries.back_mut()
+            && *back_sig == hot_sig
+        {
+            let hot_op = self.hot_back_op.load(Ordering::Acquire);
+            if hot_op > *back_op {
+                *back_op = hot_op;
+            }
+        }
+    }
+
+    #[inline]
+    fn publish_hot_back_locked(&self, inner: &ImageWritesInFlight) {
+        if let Some((back_op, back_sig, _)) = inner.entries.back()
+            && *back_sig != 0
+        {
+            self.hot_back_sig.store(0, Ordering::Release);
+            self.hot_back_op.store(*back_op, Ordering::Relaxed);
+            self.hot_back_sig.store(*back_sig, Ordering::Release);
+        } else {
+            self.hot_back_sig.store(0, Ordering::Release);
+            self.hot_back_op.store(0, Ordering::Relaxed);
+        }
+    }
+
     fn publish_from(&self, inner: &ImageWritesInFlight) {
         self.unknown_op
             .store(inner.unknown_write_op_seq, Ordering::Release);
@@ -1733,6 +1768,7 @@ impl SharedImageWrites {
             u64::try_from(inner.entries.len()).unwrap_or(u64::MAX),
             Ordering::Release,
         );
+        self.publish_hot_back_locked(inner);
     }
 
     #[inline]
@@ -1835,6 +1871,7 @@ impl SharedImageWrites {
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_hot_back_locked(&mut inner);
         let before = (inner.entries.len(), inner.unknown_write_op_seq);
         let value = inner.known_value(at, images_seq);
         if (inner.entries.len(), inner.unknown_write_op_seq) != before {
@@ -1865,7 +1902,17 @@ impl SharedImageWrites {
         images_seq: u64,
         cache_unchanged: bool,
     ) -> Vec<(u64, u64)> {
+        if sig != 0 && self.hot_back_sig.load(Ordering::Relaxed) == sig {
+            let prev_op = self.hot_back_op.load(Ordering::Relaxed);
+            if prev_op > images_seq {
+                if op_seq > prev_op {
+                    self.hot_back_op.store(op_seq, Ordering::Release);
+                }
+                return Vec::new();
+            }
+        }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_hot_back_locked(&mut inner);
         let (newly, cover_changed) = inner.insert_with_sig_hint_tracked(
             op_seq,
             sig,
@@ -1875,6 +1922,8 @@ impl SharedImageWrites {
         );
         if cover_changed {
             self.publish_from(&inner);
+        } else {
+            self.publish_hot_back_locked(&inner);
         }
         newly
     }
@@ -1895,10 +1944,9 @@ impl SharedImageWrites {
         if !self.may_overlap_lockfree(phys_ranges) {
             return false;
         }
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .overlaps_after(phys_ranges, images_seq)
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_hot_back_locked(&mut inner);
+        inner.overlaps_after(phys_ranges, images_seq)
     }
 
     /// Lock-free fast-reject overlap check returning whether any write above `images_seq` overlaps
@@ -1914,10 +1962,9 @@ impl SharedImageWrites {
         if !self.may_overlap_lockfree(phys_ranges) {
             return false;
         }
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .overlaps_after(phys_ranges, images_seq)
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_hot_back_locked(&mut inner);
+        inner.overlaps_after(phys_ranges, images_seq)
     }
 
     /// Marks every `Pending` item in `items` overlapping an in-flight image write above
@@ -1960,7 +2007,8 @@ impl SharedImageWrites {
         if !self.may_overlap_lockfree(&env) {
             return;
         }
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_hot_back_locked(&mut inner);
         if !inner.overlaps_after(&env, images_seq) {
             return;
         }
@@ -1999,6 +2047,7 @@ impl SharedImageWrites {
             return best;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_hot_back_locked(&mut inner);
         let before = (inner.entries.len(), inner.unknown_write_op_seq);
         let res = inner.overlap_op_seq(phys_ranges, images_seq);
         if (inner.entries.len(), inner.unknown_write_op_seq) != before {

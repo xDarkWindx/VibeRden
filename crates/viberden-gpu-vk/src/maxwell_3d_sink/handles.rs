@@ -617,12 +617,14 @@ impl VkMaxwell3dLandHandle {
     }
 
     /// Returns the current number of dirty resident surfaces on the GPU (lock-free atomic).
+    #[inline]
     #[must_use]
     pub fn dirty_surface_count(&self) -> u64 {
         self.dirty_surfaces.count()
     }
 
     /// Returns the current number of GPU-dirty resident compute SSBOs (lock-free atomic).
+    #[inline]
     #[must_use]
     pub fn dirty_ssbo_count(&self) -> u64 {
         self.dirty_ssbos.count()
@@ -706,6 +708,7 @@ impl VkMaxwell3dLandHandle {
 
     /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any
     /// GPU-dirty resident SSBO (used for read-only bus accesses to avoid sub-page false sharing).
+    #[inline]
     #[must_use]
     pub fn overlaps_dirty_ssbo_exact_phys_ranges(&self, phys_ranges: &[(u64, u64)]) -> bool {
         self.dirty_ssbos.overlaps_exact_phys(phys_ranges)
@@ -1107,6 +1110,7 @@ impl VkMaxwell3dLandHandle {
     }
 
     /// Returns `true` if any dirty resident surface overlaps `phys_ranges` (fast bbox pre-check).
+    #[inline]
     #[must_use]
     pub fn overlaps_dirty_phys_ranges(&self, phys_ranges: &[(u64, u64)]) -> bool {
         self.dirty_surfaces.overlaps(phys_ranges)

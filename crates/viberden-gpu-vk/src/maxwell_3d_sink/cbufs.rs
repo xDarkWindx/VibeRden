@@ -3822,11 +3822,13 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
         return false;
     }
     let mut prechecked = [ConstantsAheadCheck::Unchecked; 32];
-    if !bus.verify_constants_ahead_batch(&ahead.found, &mut prechecked) {
+    let Some(prechecked_slice) = prechecked.get_mut(..n) else {
+        return false;
+    };
+    if !bus.verify_constants_ahead_batch(&ahead.found, prechecked_slice) {
         return false;
     }
     let mut compared = 0_u64;
-    let mut ids = [0_u64; 32];
     for (i, (p, opt_f)) in plan.iter().zip(ahead.found.iter()).enumerate() {
         let status = prechecked[i];
         if status == ConstantsAheadCheck::EqualBytes {
@@ -3866,19 +3868,23 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
         if found.read != exp_read || found.bytes.len() != exp_len as usize {
             return false;
         }
-        ids[i] = found.id;
     }
     cbufs.clear();
     cbuf_ids.clear();
     resident_ubos.clear();
-    cbuf_ids.extend_from_slice(&ids[..n]);
-    cbufs.extend(plan.iter().zip(ahead.found.drain(..)).map(|(p, opt_f)| {
-        let data = match opt_f {
-            Some(found) => CbufData::from_found(found),
-            None => CbufData::from_slice(&[]),
-        };
-        (p.stage, u32::from(p.slot), data)
-    }));
+    if cbufs.capacity() < n {
+        cbufs.reserve(n);
+    }
+    if cbuf_ids.capacity() < n {
+        cbuf_ids.reserve(n);
+    }
+    for (p, opt_f) in plan.iter().zip(ahead.found.iter_mut()) {
+        if let Some(found) = opt_f.take() {
+            cbuf_ids.push(found.id);
+            cbufs.push((p.stage, u32::from(p.slot), CbufData::from_found(found)));
+        }
+    }
+    ahead.found.clear();
     cbuf_cache
         .ahead_counters
         .record_fast_batch(shared, n as u64, compared);

@@ -124,7 +124,7 @@ pub(super) struct GeomEpochSnapshot {
     global: Option<u64>,
     non_inline: Option<u64>,
     armed: Option<u64>,
-    has_dirty_ssbos: bool,
+    pub(super) has_dirty_ssbos: bool,
     dirty_va_min: u64,
     dirty_va_max: u64,
 }
@@ -132,7 +132,7 @@ pub(super) struct GeomEpochSnapshot {
 impl GeomEpochSnapshot {
     #[inline]
     pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
-        let (gmmu, host) = effective_mapping_epochs(bus);
+        let ep = bus.bus_epoch_snapshot(true);
         let has_dirty_ssbos = dirty_ssbos.count.load(Ordering::Acquire) != 0;
         let (dirty_va_min, dirty_va_max) = if has_dirty_ssbos {
             let lo = dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
@@ -142,11 +142,11 @@ impl GeomEpochSnapshot {
             (u64::MAX, 0)
         };
         Self {
-            gmmu,
-            host,
-            global: bus.global_write_epoch(),
-            non_inline: bus.non_inline_write_epoch(),
-            armed: bus.armed_invalidation_epoch(),
+            gmmu: ep.gmmu_eff,
+            host: ep.host_eff,
+            global: ep.global,
+            non_inline: ep.non_inline,
+            armed: ep.armed,
             has_dirty_ssbos,
             dirty_va_min,
             dirty_va_max,
@@ -726,9 +726,7 @@ impl GeomBufferCache {
             self.vb_memo.get_mut(binding)?.as_mut()?
         };
         let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
-        let Some(rel_off) = gpu_va.checked_sub(entry_base) else {
-            return None;
-        };
+        let rel_off = gpu_va.checked_sub(entry_base)?;
         if memo.geom_cache_gen != self.mutation_gen
             || rel_off.saturating_add(len) > memo.entry_len
             || memo.gmmu_gen != cur_gmmu
@@ -778,9 +776,7 @@ impl GeomBufferCache {
             self.vb_memo.get_mut(binding)?.as_mut()?
         };
         let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
-        let Some(rel_off) = gpu_va.checked_sub(entry_base) else {
-            return None;
-        };
+        let rel_off = gpu_va.checked_sub(entry_base)?;
         if !memo.unbounded_probe
             || memo.geom_cache_gen != self.mutation_gen
             || memo.gmmu_gen != cur_gmmu
@@ -844,18 +840,20 @@ impl GeomBufferCache {
         let cur_submit_seq = self.submit_seq;
         let cur_inline_gen = self.hot_inline_hit_gen;
         let memo = self.ib_memo.as_mut()?;
-        if memo.gpu_va != gpu_va
-            || memo.start_byte != start_byte
-            || memo.slice_bytes != slice_bytes
-            || memo.format_bytes != format_bytes
-            || memo.restart != restart
-            || memo.geom_cache_gen != self.mutation_gen
-            || memo.rel_off.saturating_add(clamped_len) > memo.entry_len
+        let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
+        let rel_off = gpu_va.checked_sub(entry_base)?;
+        if memo.geom_cache_gen != self.mutation_gen
+            || rel_off.saturating_add(clamped_len) > memo.entry_len
             || memo.gmmu_gen != cur_gmmu
             || memo.host_epoch != epochs.host
         {
             return None;
         }
+        let exact_slice = memo.gpu_va == gpu_va
+            && memo.start_byte == start_byte
+            && memo.slice_bytes == slice_bytes
+            && memo.format_bytes == format_bytes
+            && memo.restart == restart;
         let coherent = if memo.has_hot_pages {
             let entry = self.slab.get(memo.slab_idx).and_then(Option::as_ref)?;
             let cold_ok = memo.all_pages_hot
@@ -899,9 +897,40 @@ impl GeomBufferCache {
                 memo.armed_invalidation_epoch = epochs.armed;
             }
         }
+        let max_idx = if exact_slice {
+            memo.max_idx
+        } else {
+            // Range-based mega-IB fast path: reuse the already-verified slab entry and look up
+            // `(abs_start, slice_bytes, format_bytes, restart)` directly in `max_index_cache`.
+            let entry = self.slab.get_mut(memo.slab_idx).and_then(Option::as_mut)?;
+            let abs_start = rel_off.saturating_add(start_byte);
+            let lm = entry.last_max_index;
+            let val = if slice_bytes > 0
+                && lm.1 == slice_bytes
+                && lm.0 == abs_start
+                && lm.2 == format_bytes
+                && lm.3 == restart
+            {
+                lm.4
+            } else {
+                let &cached = entry
+                    .max_index_cache
+                    .get(&(abs_start, slice_bytes, format_bytes, restart))?;
+                if slice_bytes > 0 {
+                    entry.last_max_index = (abs_start, slice_bytes, format_bytes, restart, cached);
+                }
+                cached
+            };
+            memo.gpu_va = gpu_va;
+            memo.rel_off = rel_off;
+            memo.start_byte = start_byte;
+            memo.slice_bytes = slice_bytes;
+            memo.format_bytes = format_bytes;
+            memo.restart = restart;
+            memo.max_idx = val;
+            val
+        };
         let cid = memo.content_id;
-        let rel_off = memo.rel_off;
-        let max_idx = memo.max_idx;
         self.pin_draw_cid(cid);
         Some((cid, rel_off, max_idx))
     }
@@ -2482,29 +2511,41 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
         fallback_ends = compute_stream_attr_ends(vertex_layout)?;
         &fallback_ends
     };
-    // Build an O(1) binding -> stream index table on the stack to eliminate O(S^2) `.iter().find()`.
-    let mut stream_idx_by_binding = [u8::MAX; 32];
-    for (i, s) in cmd.vertex_streams.iter().enumerate() {
-        if let Ok(i_u8) = u8::try_from(i)
-            && let Some(slot) = stream_idx_by_binding.get_mut(usize::from(s.index))
-        {
-            *slot = i_u8;
-        }
-    }
+    // Fast path: 99%+ of draws bind streams at `vertex_streams[binding].index == binding`; build
+    // the 32-byte O(1) lookup table lazily only if a stream layout misses direct indexing.
+    let mut stream_idx_by_binding: Option<[u8; 32]> = None;
     for stream_layout in &vertex_layout.streams {
         let binding_usize = usize::try_from(stream_layout.binding).ok();
-        let stream = binding_usize
-            .and_then(|b| stream_idx_by_binding.get(b).copied())
-            .filter(|&i| i != u8::MAX)
-            .and_then(|i| cmd.vertex_streams.get(usize::from(i)))
-            .or_else(|| {
-                cmd.vertex_streams
-                    .iter()
-                    .find(|s| u32::from(s.index) == stream_layout.binding)
-            })
-            .ok_or(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_vertex_stream",
-            })?;
+        let stream = if let Some(b) = binding_usize
+            && let Some(s) = cmd.vertex_streams.get(b)
+            && u32::from(s.index) == stream_layout.binding
+        {
+            s
+        } else {
+            let table = stream_idx_by_binding.get_or_insert_with(|| {
+                let mut t = [u8::MAX; 32];
+                for (i, s) in cmd.vertex_streams.iter().enumerate() {
+                    if let Ok(i_u8) = u8::try_from(i)
+                        && let Some(slot) = t.get_mut(usize::from(s.index))
+                    {
+                        *slot = i_u8;
+                    }
+                }
+                t
+            });
+            binding_usize
+                .and_then(|b| table.get(b).copied())
+                .filter(|&i| i != u8::MAX)
+                .and_then(|i| cmd.vertex_streams.get(usize::from(i)))
+                .or_else(|| {
+                    cmd.vertex_streams
+                        .iter()
+                        .find(|s| u32::from(s.index) == stream_layout.binding)
+                })
+                .ok_or(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_vertex_stream",
+                })?
+        };
         let attr_end = if let Some(b) = binding_usize
             && let Some(&end) = attr_ends.get(b)
         {

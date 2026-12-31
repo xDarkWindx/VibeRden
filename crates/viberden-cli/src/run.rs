@@ -11686,59 +11686,78 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut dirty_pw = [(GuestPAddr::new(0), &[][..]); MAX_BATCH];
         let mut dirty_undo = [(0_u64, 0_usize); MAX_BATCH];
         let mut dirty_n = 0_usize;
-        let need_undo = self.prev_emitted_op > self.images_op_progress.consumed_seq();
+        let consumed_seq = self.images_op_progress.consumed_seq();
+        let need_undo = self.prev_emitted_op > consumed_seq;
+        let mut undo_recorded_direct = false;
         {
             let Some(primary) = self.inner.guards.first() else {
                 return Ok(None);
             };
-            if need_undo {
-                // Compare directly against guest DRAM first and copy old bytes into `undo_scratch`
-                // only when they actually differ (eliminating `memmove` on equal inline writes).
-                let mut scratch = self.inner.scratch.borrow_mut();
-                scratch.undo_scratch.prebuilt_begin(total_bytes, n);
-                let mut undo_off = 0_usize;
-                for &(pa, src) in pw_slice {
-                    match scratch.undo_scratch.prebuilt_stage_if_changed(
-                        pa.get(),
-                        src,
-                        &mut undo_off,
-                        |p, expected, dst| {
-                            primary
-                                .read_physical_if_changed(GuestPAddr::new(p), expected, dst)
-                                .ok()
-                        },
-                    ) {
-                        Some(false) => continue,
-                        Some(true) => {
-                            if let (Some(dpw), Some(du)) =
-                                (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
-                            {
-                                *dpw = (pa, src);
-                                *du = (pa.get(), src.len());
-                                dirty_n = dirty_n.saturating_add(1);
-                            } else {
-                                return Ok(None);
+            if need_undo
+                && !self.active_desc_pools.overlaps_phys(pr_slice)
+                && let Some(direct_n) = self.undo_journal.try_record_inline_changed_direct(
+                    self.current_write_op,
+                    consumed_seq,
+                    pw_slice,
+                    total_bytes,
+                    GuestPAddr::get,
+                    |pa, expected, dst| primary.read_physical_if_changed(pa, expected, dst).ok(),
+                    &mut dirty_pw,
+                )?
+            {
+                dirty_n = direct_n;
+                undo_recorded_direct = true;
+            }
+            if !undo_recorded_direct {
+                if need_undo {
+                    // Compare directly against guest DRAM first and copy old bytes into `undo_scratch`
+                    // only when they actually differ (eliminating `memmove` on equal inline writes).
+                    let mut scratch = self.inner.scratch.borrow_mut();
+                    scratch.undo_scratch.prebuilt_begin(total_bytes, n);
+                    let mut undo_off = 0_usize;
+                    for &(pa, src) in pw_slice {
+                        match scratch.undo_scratch.prebuilt_stage_if_changed(
+                            pa.get(),
+                            src,
+                            &mut undo_off,
+                            |p, expected, dst| {
+                                primary
+                                    .read_physical_if_changed(GuestPAddr::new(p), expected, dst)
+                                    .ok()
+                            },
+                        ) {
+                            Some(false) => continue,
+                            Some(true) => {
+                                if let (Some(dpw), Some(du)) =
+                                    (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
+                                {
+                                    *dpw = (pa, src);
+                                    *du = (pa.get(), src.len());
+                                    dirty_n = dirty_n.saturating_add(1);
+                                } else {
+                                    return Ok(None);
+                                }
                             }
+                            None => return Ok(None),
                         }
-                        None => return Ok(None),
                     }
-                }
-            } else {
-                for &(pa, src) in pw_slice {
-                    match primary.bytes_equal_physical(pa, src) {
-                        Ok(true) => continue,
-                        Ok(false) => {
-                            if let (Some(dpw), Some(du)) =
-                                (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
-                            {
-                                *dpw = (pa, src);
-                                *du = (pa.get(), src.len());
-                                dirty_n = dirty_n.saturating_add(1);
-                            } else {
-                                return Ok(None);
+                } else {
+                    for &(pa, src) in pw_slice {
+                        match primary.bytes_equal_physical(pa, src) {
+                            Ok(true) => continue,
+                            Ok(false) => {
+                                if let (Some(dpw), Some(du)) =
+                                    (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
+                                {
+                                    *dpw = (pa, src);
+                                    *du = (pa.get(), src.len());
+                                    dirty_n = dirty_n.saturating_add(1);
+                                } else {
+                                    return Ok(None);
+                                }
                             }
+                            Err(_) => return Ok(None),
                         }
-                        Err(_) => return Ok(None),
                     }
                 }
             }
@@ -11754,7 +11773,7 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         else {
             return Ok(None);
         };
-        if need_undo {
+        if need_undo && !undo_recorded_direct {
             if self.active_desc_pools.overlaps_phys_usize(dirty_undo_slice) {
                 self.wait_images_dropping_gate(self.prev_emitted_op)?;
             } else {
@@ -12510,6 +12529,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut batch_ranges = [(0_u64, 0_u64); 32];
         let mut n_ranges = 0_usize;
         let mut any_nonzero = false;
+        let mut same_as_prev_mask = 0_u32;
         for i in 0..n_check {
             let Some(f_arc) = found[i].as_ref() else {
                 continue;
@@ -12519,6 +12539,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 && Arc::ptr_eq(f_arc, prev_arc)
             {
                 meta[i] = meta[i - 1];
+                same_as_prev_mask |= 1_u32 << i;
                 continue;
             }
             let f = f_arc.as_ref();
@@ -12529,23 +12550,19 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 any_nonzero = true;
                 if need_ranges {
                     let len = u64::from(read);
-                    let mut merged = false;
-                    if let Some(end) = phys.checked_add(len) {
-                        for (r_pa, r_len) in &mut batch_ranges[..n_ranges] {
-                            if let Some(r_end) = r_pa.checked_add(*r_len)
-                                && phys <= r_end
-                                && *r_pa <= end
-                            {
-                                let new_pa = (*r_pa).min(phys);
-                                let new_end = r_end.max(end);
-                                *r_pa = new_pa;
-                                *r_len = new_end - new_pa;
-                                merged = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !merged {
+                    // O(1) merge against the previous interval (avoids O(N^2) inner scan per draw).
+                    if n_ranges > 0
+                        && let Some(end) = phys.checked_add(len)
+                        && let (r_pa, r_len) = &mut batch_ranges[n_ranges - 1]
+                        && let Some(r_end) = r_pa.checked_add(*r_len)
+                        && phys <= r_end
+                        && *r_pa <= end
+                    {
+                        let new_pa = (*r_pa).min(phys);
+                        let new_end = r_end.max(end);
+                        *r_pa = new_pa;
+                        *r_len = new_end - new_pa;
+                    } else {
                         batch_ranges[n_ranges] = (phys, len);
                         n_ranges += 1;
                     }
@@ -12579,16 +12596,13 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut scratch_attempted = false;
         let mut last_reg: (usize, Option<u64>) = (usize::MAX, None);
         for i in 0..n_check {
+            if (same_as_prev_mask & (1_u32 << i)) != 0 {
+                out[i] = out[i - 1];
+                continue;
+            }
             let (phys, writes, read, present) = meta[i];
             if !present {
                 out[i] = ConstantsAheadCheck::Unchecked;
-                continue;
-            }
-            if i > 0
-                && let (Some(f_arc), Some(prev_arc)) = (found[i].as_ref(), found[i - 1].as_ref())
-                && Arc::ptr_eq(f_arc, prev_arc)
-            {
-                out[i] = out[i - 1];
                 continue;
             }
             let len = u64::from(read);

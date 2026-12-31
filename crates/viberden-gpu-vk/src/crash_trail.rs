@@ -106,6 +106,7 @@ pub(crate) struct Begun(u32);
 
 #[derive(Default)]
 pub(crate) struct CrashTrail {
+    enabled: bool,
     marks: Option<VkBufferEntry>,
     /// Number, submission and what it is, at the place that the number names.
     steps: Vec<(u32, u64, Step)>,
@@ -114,6 +115,22 @@ pub(crate) struct CrashTrail {
 }
 
 impl CrashTrail {
+    /// Creates a trail enabled only when `ctx` exposes `VK_AMD_buffer_marker`.
+    #[must_use]
+    pub(crate) fn new(ctx: &VkHeadlessContext) -> Self {
+        let enabled = dev_handles(ctx).is_ok_and(|(h, _)| h.buffer_marker.is_some());
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     const fn place(number: u32) -> u32 {
         number % STEPS
     }

@@ -1531,6 +1531,7 @@ pub(super) struct WorkerState {
     pub(super) cached_images_op_progress:
         Option<Arc<viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress>>,
     pub(super) early_land_scratch: EarlyLandScratch,
+    pub(super) hoist_scratch: HoistDrawSsboScratch,
     pub(super) cpu_copies: Arc<CpuCopies>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
@@ -1637,6 +1638,224 @@ fn subtract_overlay_spans_from_runs(
         }
     }
     out
+}
+
+/// Reusable scratch vectors for [`hoist_batch_draw_ssbo_updates`] so hoisting dependency-safe
+/// `ResidentSsboUpdate`s across consecutive draws inside `WorkerMsg::Batch` never allocates.
+#[derive(Default)]
+pub(super) struct HoistDrawSsboScratch {
+    read_ranges: Vec<(u64, u64, u64)>,
+    blocked_cids: Vec<u64>,
+    hoisted_cids: Vec<u64>,
+    hoisted: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+    kept: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+}
+
+const MAX_HOIST_LOOKAHEAD: usize = 32;
+
+/// Records all resident buffer `(content_id, start, end)` read ranges and whole-buffer blocked
+/// `content_id`s (writes, texel buffers, early copies) touched by `req`.
+fn record_draw_buffer_uses(
+    req: &WorkerResidentDrawReq,
+    read_ranges: &mut Vec<(u64, u64, u64)>,
+    blocked_cids: &mut Vec<u64>,
+) {
+    let mut block_cid = |cid: u64| {
+        if cid != 0 && !blocked_cids.contains(&cid) {
+            blocked_cids.push(cid);
+        }
+    };
+    for &(_, cid, off, size) in &req.resident_vbs {
+        if cid != 0 && size > 0 {
+            read_ranges.push((cid, off, off.saturating_add(size)));
+        }
+    }
+    if let Some((cid, off, size)) = req.resident_ib
+        && cid != 0
+        && size > 0
+    {
+        read_ranges.push((cid, off, off.saturating_add(size)));
+    }
+    for &(_, _, cid, off, len) in &req.resident_ubos {
+        if cid != 0 && len > 0 {
+            read_ranges.push((cid, off, off.saturating_add(len as u64)));
+        }
+    }
+    for (_, _, sb) in &req.ssbos {
+        if sb.content_id != 0
+            && sb.content_id != crate::maxwell_3d::NULL_SSBO_CONTENT_ID
+            && sb.content_id != crate::maxwell_3d::SCRATCH_SSBO_CONTENT_ID
+            && !sb.is_empty()
+        {
+            let start = sb.offset as u64;
+            read_ranges.push((sb.content_id, start, start.saturating_add(sb.len() as u64)));
+        }
+    }
+    for &(cid, _, _) in &req.written_ssbos {
+        block_cid(cid);
+    }
+    for ec in &req.early_copies {
+        block_cid(ec.part.content_id);
+    }
+    for tex in &req.normal_textures {
+        if let Some(tw) = tex.texel_window {
+            block_cid(tw.content_id);
+        }
+    }
+    for bank in req.normal_tex_banks.iter().flatten() {
+        for tex in bank.iter() {
+            if let Some(tw) = tex.texel_window {
+                block_cid(tw.content_id);
+            }
+        }
+    }
+}
+
+/// Hoists dependency-safe `ResidentSsboUpdate`s from subsequent consecutive `ResidentDrawAsync`
+/// messages in `msgs[start_idx + 1..]` into `msgs[start_idx]` when `msgs[start_idx]` is already
+/// outside a render pass or already carries `ssbo_updates`, preventing mid-render-pass `supd`
+/// breaks across draws inside the same batch with zero per-call heap allocations.
+fn hoist_batch_draw_ssbo_updates(
+    msgs: &mut [WorkerMsg],
+    start_idx: usize,
+    in_render_pass: bool,
+    has_direct_lists: bool,
+    scratch: &mut HoistDrawSsboScratch,
+) {
+    if has_direct_lists {
+        return;
+    }
+    let Some(WorkerMsg::ResidentDrawAsync { req: first_req, .. }) = msgs.get(start_idx) else {
+        return;
+    };
+    if in_render_pass && first_req.ssbo_updates.is_empty() {
+        return;
+    }
+    let is_hoistable_draw = |r: &WorkerResidentDrawReq, target: ActiveSessionKey| {
+        r.target == target
+            && r.xfb_buffers.is_empty()
+            && r.shared_ssbo_groups.is_empty()
+            && !matches!(
+                r.kind,
+                WorkerDrawKind::Arrays {
+                    indirect_slot: Some(_),
+                    ..
+                } | WorkerDrawKind::Indexed {
+                    indirect_slot: Some(_),
+                    ..
+                }
+            )
+    };
+    let first_target = first_req.target;
+    if !is_hoistable_draw(first_req, first_target) {
+        return;
+    }
+    let scan_limit = start_idx
+        .saturating_add(1)
+        .saturating_add(MAX_HOIST_LOOKAHEAD)
+        .min(msgs.len());
+    let mut scan_end = start_idx.saturating_add(1);
+    let mut any_later_updates = false;
+    while scan_end < scan_limit
+        && let Some(WorkerMsg::ResidentDrawAsync { req, .. }) = msgs.get(scan_end)
+    {
+        if !is_hoistable_draw(req, first_target) {
+            break;
+        }
+        if !req.ssbo_updates.is_empty() {
+            any_later_updates = true;
+        }
+        scan_end = scan_end.saturating_add(1);
+    }
+    if !any_later_updates {
+        return;
+    }
+    scratch.read_ranges.clear();
+    scratch.blocked_cids.clear();
+    scratch.hoisted_cids.clear();
+    scratch.hoisted.clear();
+    if let Some(WorkerMsg::ResidentDrawAsync { req: first_req, .. }) = msgs.get(start_idx) {
+        for upd in &first_req.ssbo_updates {
+            if let crate::maxwell_3d::ResidentSsboUpdate::Evict { content_id } = *upd
+                && !scratch.blocked_cids.contains(&content_id)
+            {
+                scratch.blocked_cids.push(content_id);
+            }
+        }
+        record_draw_buffer_uses(
+            first_req,
+            &mut scratch.read_ranges,
+            &mut scratch.blocked_cids,
+        );
+    }
+    for k in start_idx.saturating_add(1)..scan_end {
+        let Some(WorkerMsg::ResidentDrawAsync { req, .. }) = msgs.get_mut(k) else {
+            break;
+        };
+        if !req.ssbo_updates.is_empty() {
+            scratch.kept.clear();
+            for upd in req.ssbo_updates.drain(..) {
+                let (cid, can_hoist) = match &upd {
+                    crate::maxwell_3d::ResidentSsboUpdate::Evict { content_id }
+                    | crate::maxwell_3d::ResidentSsboUpdate::Upload { content_id, .. } => {
+                        let cid = *content_id;
+                        let safe = !scratch.blocked_cids.contains(&cid)
+                            && !scratch.hoisted_cids.contains(&cid)
+                            && !scratch.read_ranges.iter().any(|&(rcid, ..)| rcid == cid);
+                        (cid, safe)
+                    }
+                    crate::maxwell_3d::ResidentSsboUpdate::Patch {
+                        content_id,
+                        patches,
+                        ..
+                    } => {
+                        let cid = *content_id;
+                        let safe = !scratch.blocked_cids.contains(&cid)
+                            && patches.iter().all(|(off, bytes)| {
+                                let end = off.saturating_add(bytes.len() as u64);
+                                !scratch.read_ranges.iter().any(|&(rcid, rs, re)| {
+                                    rcid == cid && *off < re && rs < end
+                                })
+                            });
+                        (cid, safe)
+                    }
+                    crate::maxwell_3d::ResidentSsboUpdate::PatchPacked {
+                        content_id, spans, ..
+                    } => {
+                        let cid = *content_id;
+                        let safe = !scratch.blocked_cids.contains(&cid)
+                            && spans.iter().all(|&(off, _, len)| {
+                                let end = off.saturating_add(u64::from(len));
+                                !scratch.read_ranges.iter().any(|&(rcid, rs, re)| {
+                                    rcid == cid && off < re && rs < end
+                                })
+                            });
+                        (cid, safe)
+                    }
+                };
+                if can_hoist {
+                    if !scratch.hoisted_cids.contains(&cid) {
+                        scratch.hoisted_cids.push(cid);
+                    }
+                    scratch.hoisted.push(upd);
+                } else {
+                    if !scratch.blocked_cids.contains(&cid) {
+                        scratch.blocked_cids.push(cid);
+                    }
+                    scratch.kept.push(upd);
+                }
+            }
+            if !scratch.kept.is_empty() {
+                req.ssbo_updates.append(&mut scratch.kept);
+            }
+        }
+        record_draw_buffer_uses(req, &mut scratch.read_ranges, &mut scratch.blocked_cids);
+    }
+    if !scratch.hoisted.is_empty()
+        && let Some(WorkerMsg::ResidentDrawAsync { req: first_req, .. }) = msgs.get_mut(start_idx)
+    {
+        first_req.ssbo_updates.append(&mut scratch.hoisted);
+    }
 }
 
 #[inline]
@@ -4284,12 +4503,33 @@ impl WorkerState {
             WorkerMsg::CopyForCpu(images) => self.copy_for_cpu(&images),
             WorkerMsg::Batch(mut msgs) => {
                 let mut keep_running = true;
-                for m in msgs.drain(..) {
-                    if !self.handle_msg(m) {
+                let mut idx = 0_usize;
+                while idx < msgs.len() {
+                    if idx.saturating_add(1) < msgs.len()
+                        && matches!(msgs.get(idx), Some(WorkerMsg::ResidentDrawAsync { .. }))
+                    {
+                        let (in_rp, has_direct) = self.session.as_ref().map_or((false, false), |s| {
+                            (s.has_active_render_pass(), s.has_direct_list_slots())
+                        });
+                        hoist_batch_draw_ssbo_updates(
+                            &mut msgs,
+                            idx,
+                            in_rp,
+                            has_direct,
+                            &mut self.hoist_scratch,
+                        );
+                    }
+                    let Some(slot) = msgs.get_mut(idx) else {
+                        break;
+                    };
+                    let msg = std::mem::replace(slot, WorkerMsg::CopyForCpu(Vec::new()));
+                    if !self.handle_msg(msg) {
                         keep_running = false;
                         break;
                     }
+                    idx = idx.saturating_add(1);
                 }
+                msgs.clear();
                 if self.eager_land_armed
                     || (self.has_early_ssbo_lander.load(Ordering::Relaxed)
                         && self.session.as_ref().is_some_and(|s| {

@@ -864,12 +864,198 @@ impl UndoJournal {
         }
     }
 
-    /// Removes all entries with `entry.op_seq <= images_seq` and wakes any waiting `DataStage`.
-    pub fn prune_up_to(&self, images_seq: u64) {
-        if self.front_op_seq.load(Ordering::Acquire) > images_seq {
-            return;
+    /// Single-pass direct inline-write recording for `DataGpuMemoryBus::write_inline_cbuf_batch_fast`:
+    /// compares `pw_slice` directly against guest DRAM into `guard.arena` without an intermediate
+    /// scratch copy or `RefCell` borrow, lazily prunes consumed prefix entries inside the same
+    /// uncontended lock, and fills `out_dirty` with only the changed writes.
+    ///
+    /// Returns:
+    /// - `Ok(Some(dirty_n))` when handled completely (`dirty_n == 0` means nothing differed and
+    ///   nothing was appended to the journal),
+    /// - `Ok(None)` when the journal lacks room (caller falls back to the wait-capable slow path)
+    ///   or a guest-DRAM read failed (any partial entries from this call are rolled back cleanly).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "single-lock direct read-compare-record fast path for hot inline cbuf batches"
+    )]
+    pub fn try_record_inline_changed_direct<'a, PA: Copy, F>(
+        &self,
+        op_seq: u64,
+        consumed_seq: u64,
+        pw_slice: &[(PA, &'a [u8])],
+        total_bytes: usize,
+        pa_raw: impl Fn(PA) -> u64,
+        mut read_if_changed: F,
+        out_dirty: &mut [(PA, &'a [u8])],
+    ) -> Result<Option<usize>, GpuExecError>
+    where
+        F: FnMut(PA, &[u8], &mut [u8]) -> Option<bool>,
+    {
+        if self.disconnected_atomic.load(Ordering::Relaxed) {
+            return Err(GpuExecError::InvalidSurface("undo_journal_disconnected"));
+        }
+        let n = pw_slice.len();
+        if n == 0 || n > out_dirty.len() {
+            return Ok(Some(0));
+        }
+        let active = self.active_count.load(Ordering::Relaxed);
+        let live = self.live_bytes_atomic.load(Ordering::Relaxed);
+        let fast_fits = active == 0
+            || (active.saturating_add(n) <= self.max_entries
+                && live.saturating_add(total_bytes) <= self.max_bytes);
+        if !fast_fits {
+            return Ok(None);
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.disconnected {
+            return Err(GpuExecError::InvalidSurface("undo_journal_disconnected"));
+        }
+        // Lazily reclaim consumed prefix entries under the producer's own uncontended lock so
+        // `ImageStage` rarely needs to contend on `self.inner` between submit boundaries.
+        if (guard.entries.len() >= 512 || guard.live_bytes >= 1_048_576)
+            && guard
+                .entries
+                .front()
+                .is_some_and(|front| front.op_seq <= consumed_seq)
+        {
+            Self::prune_locked(&self.active_buckets, &self.has_wide, &mut guard, consumed_seq);
+            self.live_bytes_atomic
+                .store(guard.live_bytes, Ordering::Release);
+            self.front_op_seq.store(
+                guard.entries.front().map_or(u64::MAX, |e| e.op_seq),
+                Ordering::Release,
+            );
+            self.active_count
+                .store(guard.entries.len(), Ordering::Release);
+        }
+        let fits = guard.entries.is_empty()
+            || (guard.entries.len().saturating_add(n) <= guard.max_entries
+                && guard.live_bytes.saturating_add(total_bytes) <= guard.max_bytes);
+        if !fits {
+            return Ok(None);
+        }
+        Self::maybe_compact(&mut guard);
+        let was_empty = guard.entries.is_empty();
+        let base_off = guard.arena.len();
+        let Some(arena_end) = base_off.checked_add(total_bytes) else {
+            return Ok(None);
+        };
+        guard.arena.resize(arena_end, 0);
+        let mut cur_off = base_off;
+        let mut dirty_n = 0_usize;
+        let mut dirty_words = 0_u64;
+        for &(pa, src) in pw_slice {
+            let len = src.len();
+            if len == 0 {
+                continue;
+            }
+            let next_off = cur_off.saturating_add(len);
+            let Some(dst) = guard.arena.get_mut(cur_off..next_off) else {
+                dirty_n = usize::MAX;
+                break;
+            };
+            match read_if_changed(pa, src, dst) {
+                Some(false) => continue,
+                Some(true) => {
+                    let Some(out_slot) = out_dirty.get_mut(dirty_n) else {
+                        dirty_n = usize::MAX;
+                        break;
+                    };
+                    *out_slot = (pa, src);
+                    dirty_n = dirty_n.saturating_add(1);
+                    let raw = pa_raw(pa);
+                    guard.entries.push_back(UndoEntry {
+                        op_seq,
+                        pa: raw,
+                        len,
+                        arena_off: cur_off,
+                    });
+                    guard.live_bytes = guard.live_bytes.saturating_add(len);
+                    let UndoJournalInner {
+                        bucket_counts,
+                        bucket_bits,
+                        wide_entries,
+                        ..
+                    } = &mut *guard;
+                    add_entry_buckets_deferred(
+                        bucket_counts,
+                        bucket_bits,
+                        &mut dirty_words,
+                        wide_entries,
+                        &self.has_wide,
+                        raw,
+                        len,
+                    );
+                    cur_off = next_off;
+                }
+                None => {
+                    // Roll back any entries staged by earlier items in this batch.
+                    for _ in 0..dirty_n {
+                        if let Some(entry) = guard.entries.pop_back() {
+                            guard.live_bytes = guard.live_bytes.saturating_sub(entry.len);
+                            let UndoJournalInner {
+                                bucket_counts,
+                                bucket_bits,
+                                wide_entries,
+                                ..
+                            } = &mut *guard;
+                            remove_entry_buckets_deferred(
+                                bucket_counts,
+                                bucket_bits,
+                                &mut dirty_words,
+                                wide_entries,
+                                &self.has_wide,
+                                entry.pa,
+                                entry.len,
+                            );
+                        }
+                    }
+                    guard.arena.truncate(base_off);
+                    if dirty_words != 0 {
+                        flush_dirty_bucket_words(
+                            &self.active_buckets,
+                            &guard.bucket_bits,
+                            dirty_words,
+                        );
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        if dirty_n == usize::MAX {
+            guard.arena.truncate(base_off);
+            return Ok(None);
+        }
+        guard.arena.truncate(cur_off);
+        if dirty_n == 0 {
+            return Ok(Some(0));
+        }
+        if dirty_words != 0 {
+            flush_dirty_bucket_words(&self.active_buckets, &guard.bucket_bits, dirty_words);
+        }
+        self.live_bytes_atomic
+            .store(guard.live_bytes, Ordering::Release);
+        if was_empty {
+            self.front_op_seq.store(
+                guard.entries.front().map_or(u64::MAX, |e| e.op_seq),
+                Ordering::Release,
+            );
+        }
+        self.active_count
+            .store(guard.entries.len(), Ordering::Release);
+        self.records_pushed
+            .fetch_add(dirty_n as u64, Ordering::Relaxed);
+        Ok(Some(dirty_n))
+    }
+
+    /// Removes all entries with `entry.op_seq <= images_seq` while the caller holds `guard`.
+    fn prune_locked(
+        active_buckets: &[AtomicU64; BUCKET_WORDS],
+        has_wide: &AtomicBool,
+        guard: &mut UndoJournalInner,
+        images_seq: u64,
+    ) -> usize {
         let mut popped = 0_usize;
         let mut dirty_words = 0_u64;
         while let Some(front) = guard.entries.front().copied() {
@@ -888,7 +1074,7 @@ impl UndoJournal {
                     bucket_bits,
                     &mut dirty_words,
                     wide_entries,
-                    &self.has_wide,
+                    has_wide,
                     front.pa,
                     front.len,
                 );
@@ -897,11 +1083,39 @@ impl UndoJournal {
                 break;
             }
         }
-        if popped == 0 {
+        if popped > 0 {
+            if dirty_words != 0 {
+                flush_dirty_bucket_words(active_buckets, &guard.bucket_bits, dirty_words);
+            }
+            Self::maybe_compact(guard);
+        }
+        popped
+    }
+
+    /// Low-contention prune used on per-batch `ImageStage` progress ticks: skips acquiring
+    /// `self.inner` unless the producer is waiting or buffered entries/bytes cross a high-water
+    /// threshold (entries with `op_seq <= consumed_seq` are inert to all readers and are reclaimed
+    /// lazily by the producer under its own lock or at submit boundaries).
+    #[inline]
+    pub fn prune_up_to_lazy(&self, images_seq: u64) {
+        if self.waiting_count.load(Ordering::Acquire) == 0
+            && self.active_count.load(Ordering::Relaxed) < 4096
+            && self.live_bytes_atomic.load(Ordering::Relaxed) < 4 * 1024 * 1024
+        {
             return;
         }
-        if dirty_words != 0 {
-            flush_dirty_bucket_words(&self.active_buckets, &guard.bucket_bits, dirty_words);
+        self.prune_up_to(images_seq);
+    }
+
+    /// Removes all entries with `entry.op_seq <= images_seq` and wakes any waiting `DataStage`.
+    pub fn prune_up_to(&self, images_seq: u64) {
+        if self.front_op_seq.load(Ordering::Acquire) > images_seq {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let popped = Self::prune_locked(&self.active_buckets, &self.has_wide, &mut guard, images_seq);
+        if popped == 0 {
+            return;
         }
         self.live_bytes_atomic
             .store(guard.live_bytes, Ordering::Release);
@@ -911,7 +1125,6 @@ impl UndoJournal {
         );
         self.active_count
             .store(guard.entries.len(), Ordering::Release);
-        Self::maybe_compact(&mut guard);
         drop(guard);
         if self.waiting_count.load(Ordering::SeqCst) > 0 {
             self.space_cv.notify_all();

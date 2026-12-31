@@ -36,9 +36,9 @@ const fn align_up_u64(val: u64, align: u64) -> Option<u64> {
     }
 }
 /// Maximum byte distance behind `head_abs` for reusing a cached static UBO in [`UboRingBuffer`].
-/// Keeping this at `1/4` of the ring guarantees at least `48 MiB` of safe headroom ahead of any
-/// reused static UBO across in-flight batches.
-pub(crate) const UBO_RING_REUSE_WINDOW: u64 = UBO_RING_BYTES / 4;
+/// Keeping this at `1/2` of the ring guarantees at least `32 MiB` of safe headroom ahead of any
+/// reused static UBO across in-flight batches while doubling cross-frame `UniformKeepCache` hits.
+pub(crate) const UBO_RING_REUSE_WINDOW: u64 = UBO_RING_BYTES / 2;
 
 /// Persistent single-`VkBuffer` circular ring for dynamic UBO uploads.
 ///

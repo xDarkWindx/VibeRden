@@ -1035,7 +1035,9 @@ impl super::data_stage::DataStage {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreparedDrawOutcome, GpuExecError> {
         let t_draw_entry = self.perf.start_timer();
-        self.prime_draw_scratch();
+        if !self.draw_scratch_pool.is_empty() {
+            self.prime_draw_scratch();
+        }
         self.caches_used_since_sync = true;
         if env.device_local_bytes != self.last_device_local_bytes {
             self.last_device_local_bytes = env.device_local_bytes;
@@ -1057,6 +1059,8 @@ impl super::data_stage::DataStage {
         // draw indirectly (non-mesh instanced, quads/emulated topology, XFB, non-resident mode,
         // or mixed/unheld slot), read the slot(s) back once and substitute concrete values.
         let concretized_cmd;
+        let mut indirect_indexed_slot: Option<u32> = None;
+        let mut indirect_array_slot: Option<u32> = None;
         let cmd = if cmd.index_buffer.is_none()
             && let Some(slot) = self
                 .list_slots
@@ -1075,6 +1079,7 @@ impl super::data_stage::DataStage {
                         && cmd.base_instance == 0
                         && !draw_rewrites_indices(cmd, env.host_list_restart)));
             if can_indirect {
+                indirect_array_slot = Some(slot);
                 cmd
             } else {
                 let mut patched = cmd.clone();
@@ -1122,6 +1127,7 @@ impl super::data_stage::DataStage {
                 && (ib.format_bytes == 2 || ib.format_bytes == 4)
                 && !draw_rewrites_indices(cmd, env.host_list_restart);
             if can_indirect {
+                indirect_indexed_slot = Some(slot);
                 cmd
             } else {
                 let mut patched = cmd.clone();
@@ -1174,6 +1180,14 @@ impl super::data_stage::DataStage {
                 });
             }
             mesh_cmd = mesh_draw_command(cmd);
+            // `mesh_draw_command` zeroes `vertex_first`, so mesh draws don't match `draw_slot`
+            // on the rewritten `mesh_cmd`; keep `indirect_array_slot` only if the rewritten pair
+            // still matches (it uses `cmd.mesh` task/mesh path instead).
+            if indirect_array_slot.is_some() {
+                indirect_array_slot = self
+                    .list_slots
+                    .draw_slot(mesh_cmd.vertex_count, mesh_cmd.vertex_first);
+            }
             &mesh_cmd
         } else {
             cmd
@@ -1644,6 +1658,8 @@ impl super::data_stage::DataStage {
                         cmd,
                         &payload_arc.vertex_layout,
                         Some(&payload_arc.stream_attr_ends),
+                        indirect_indexed_slot,
+                        indirect_array_slot,
                         host_restart,
                         bus,
                         &mut out_resident.geom,
@@ -2450,6 +2466,8 @@ impl super::data_stage::DataStage {
                     cmd,
                     &payload_for_draw.vertex_layout,
                     Some(&payload_for_draw.stream_attr_ends),
+                    indirect_indexed_slot,
+                    indirect_array_slot,
                     host_restart,
                     bus,
                     &mut out_resident.geom,
@@ -2539,6 +2557,8 @@ impl super::data_stage::DataStage {
                 cmd,
                 &vertex_layout,
                 None,
+                indirect_indexed_slot,
+                indirect_array_slot,
                 host_restart,
                 bus,
                 &mut out_resident.geom,

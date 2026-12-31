@@ -670,11 +670,17 @@ impl DataStage {
 
     /// Resolves draw kind, index buffer, and vertex buffers in place into `out` in the Data phase
     /// (`GeomBufferCache` + `SsboContentCache`), avoiding a 384-byte return-by-value copy per draw.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reuses precomputed attr ends and indirect slot lookups from prepare_draw_with_state_epoch"
+    )]
     pub(super) fn prepare_resident_draw_geometry_into(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
         vertex_layout_ref: &Maxwell3dVertexLayout,
         precomputed_attr_ends: Option<&[u64; 32]>,
+        indirect_indexed_slot: Option<u32>,
+        indirect_array_slot: Option<u32>,
         host_restart: ListRestart,
         bus: &mut dyn GpuMemoryBus,
         out: &mut PreparedDrawGeometry,
@@ -683,16 +689,7 @@ impl DataStage {
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
         self.geom_buffer_cache.begin_draw();
         let geom_epochs = GeomEpochSnapshot::capture(bus, &self.dirty_ssbos);
-        let has_dirty_ssbos_geom = self.dirty_ssbos.count() > 0;
-        let indirect_indexed_slot = cmd.index_buffer.and_then(|ib| {
-            self.list_slots.indexed_draw_slot(
-                ib.count,
-                cmd.instance_count,
-                ib.first,
-                cmd.base_vertex,
-                cmd.base_instance,
-            )
-        });
+        let has_dirty_ssbos_geom = geom_epochs.has_dirty_ssbos;
         let (mut kind, resident_ib, cached_max_index, mut vertex_end) =
             resolve_worker_draw_kind_cached(
                 cmd,
@@ -709,11 +706,10 @@ impl DataStage {
             )?;
         // Only the GPU knows how many vertices a list that it wrote draws.
         if let WorkerDrawKind::Arrays {
-            vertex_count,
-            first_vertex,
             indirect_slot,
+            ..
         } = &mut kind
-            && let Some(slot) = self.list_slots.draw_slot(*vertex_count, *first_vertex)
+            && let Some(slot) = indirect_array_slot
         {
             *indirect_slot = Some(slot);
             vertex_end = u64::MAX;
@@ -754,14 +750,6 @@ impl DataStage {
         out.cached_max_index = cached_max_index;
         out.vertex_buffers = vertex_buffers;
         out.resident_vbs = resident_vbs;
-        out.op_seq = 0;
-        out.work_seqs = ImageWorkSeqBudget::default();
-        out.zero_draw = false;
-        out.ssbo_updates.clear();
-        out.early_copies.clear();
-        out.cbuf_ids.clear();
-        out.indirect_ubo_patches.clear();
-        out.resident_ubos.clear();
         Ok(())
     }
 

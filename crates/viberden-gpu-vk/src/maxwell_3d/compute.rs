@@ -2263,13 +2263,21 @@ impl Maxwell3dVkSession {
                 },
             )?;
             if let Some(slot) = req.indirect_list_slot {
-                let (buf, off) = self
-                    .list_slots
-                    .dispatch_arguments(slot)
-                    .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
-                // SAFETY: `buf` holds a valid `VkDispatchIndirectCommand` at `off` synchronized
-                // by `barrier_after_write`, and compute pipeline/descriptors are bound.
-                unsafe { dev.cmd_dispatch_indirect(cb, buf, off) };
+                if let Some((gx, gy, gz)) = self.list_slots.inline_dispatch_args(slot) {
+                    if gx > 0 && gy > 0 && gz > 0 {
+                        // SAFETY: Grid dimensions come from CPU-known inline list words; compute
+                        // pipeline and descriptors are bound outside any render pass.
+                        unsafe { dev.cmd_dispatch(cb, gx, gy, gz) };
+                    }
+                } else {
+                    let (buf, off) = self
+                        .list_slots
+                        .dispatch_arguments(slot)
+                        .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
+                    // SAFETY: `buf` holds a valid `VkDispatchIndirectCommand` at `off` synchronized
+                    // by `barrier_after_write`, and compute pipeline/descriptors are bound.
+                    unsafe { dev.cmd_dispatch_indirect(cb, buf, off) };
+                }
             } else {
                 // SAFETY: Grid dimensions were validated against compute limits.
                 unsafe { dev.cmd_dispatch(cb, req.grid[0], req.grid[1], req.grid[2]) };

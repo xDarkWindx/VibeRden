@@ -2092,6 +2092,7 @@ impl<T, L> HostMemory<T, L> {
 
     /// Returns the monotonic write-epoch counter for 2 MiB physical region `region_idx`,
     /// or `None` if `region_idx` is out of bounds.
+    #[inline]
     #[must_use]
     pub fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
         self.region_write_epochs
@@ -2101,11 +2102,20 @@ impl<T, L> HostMemory<T, L> {
 
     /// Returns the monotonic non-inline write-epoch counter for 2 MiB physical region `region_idx`,
     /// bumped only by non-inline writes (or inline writes with `bump_non_inline = true`).
+    #[inline]
     #[must_use]
     pub fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
         self.non_inline_region_write_epochs
             .get(region_idx)
             .map(|slot| slot.load(Ordering::Acquire))
+    }
+
+    /// Returns the raw slice of per-2 MiB-region non-inline write epoch atomics so hot batch
+    /// verifiers can hoist the slice pointer once outside per-window loops.
+    #[inline]
+    #[must_use]
+    pub fn non_inline_region_write_epochs_slice(&self) -> &[AtomicU64] {
+        &self.non_inline_region_write_epochs
     }
 
     /// Lock-free per-4 KiB-page non-inline write epoch combining the 2 MiB wide-write counter

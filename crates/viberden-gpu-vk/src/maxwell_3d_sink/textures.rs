@@ -333,6 +333,7 @@ fn read_stage_tex_handles_slow(
     out_handles: &mut Vec<(u32, u32)>,
 ) -> Result<(), GpuExecError> {
     const STACK_BATCH_CAP: usize = 256;
+    const CBUF_CACHE_BATCH_CAP: usize = 4096;
     enum CachedTexCbSlice<'a> {
         Borrowed(&'a [u8]),
         Cached {
@@ -415,7 +416,7 @@ fn read_stage_tex_handles_slow(
                     && max_end <= tex_cb.size
                     && tex_cb.address.get() != 0
                     && let Ok(span_usize) = usize::try_from(max_end.saturating_sub(min_off))
-                    && span_usize <= STACK_BATCH_CAP
+                    && span_usize <= CBUF_CACHE_BATCH_CAP
                     && let Some(addr) = tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
                 {
                     if let Some(cache) = cbuf_cache.as_deref_mut()
@@ -426,6 +427,7 @@ fn read_stage_tex_handles_slow(
                             data,
                         }
                     } else if word_reads >= 2
+                        && span_usize <= STACK_BATCH_CAP
                         && let Ok(len_u16) = u16::try_from(span_usize)
                     {
                         let mut buf = [0u8; STACK_BATCH_CAP];

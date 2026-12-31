@@ -297,8 +297,27 @@ impl Maxwell3dVkSession {
             return Err(E::RecorderStateViolation("mesh_draw_with_index_buffer"));
         };
         let arguments = if let Some(slot) = indirect_slot {
-            (self.list_slots.mesh_draw_arguments(slot))
-                .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?
+            if let Some((gx, gy, gz)) = self.list_slots.inline_mesh_draw_args(slot) {
+                let mut bytes = [0; MESH_DRAW_BYTES];
+                for (four, word) in bytes.chunks_exact_mut(4).zip([gx, gy, gz]) {
+                    four.copy_from_slice(&word.to_le_bytes());
+                }
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+                let usage = BufUse::INDIRECT_BUFFER;
+                alloc_transient_buffer(
+                    ctx,
+                    &mut self.upload_arena,
+                    &bytes,
+                    4,
+                    usage,
+                    host,
+                    transient,
+                )?
+            } else {
+                (self.list_slots.mesh_draw_arguments(slot))
+                    .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?
+            }
         } else {
             let mut bytes = [0; MESH_DRAW_BYTES];
             for (four, word) in bytes.chunks_exact_mut(4).zip([groups, 1, 1]) {
@@ -1233,6 +1252,15 @@ impl Maxwell3dVkSession {
                 >= super::batch::MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE
             {
                 self.retire_persistent_desc_pool();
+            }
+            if !req.indirect_ubo_patches.is_empty()
+                && let super::DrawKind::Indexed {
+                    indirect_slot: Some(slot),
+                    ..
+                } = req.kind
+                && self.list_slots.is_inline(slot)
+            {
+                self.materialize_inline_list_slot(slot)?;
             }
             let reusable_pool = self.reusable_desc_pool;
             let persistent_pool = self.persistent_desc_pool;

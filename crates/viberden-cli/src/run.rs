@@ -12308,36 +12308,102 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let surf_active = land_handle.is_some_and(|h| h.dirty_surface_count() > 0);
         let ssbo_active = land_handle.is_some_and(|h| h.dirty_ssbo_count() > 0);
         let primary = self.inner.guards.first();
+        let ni_epochs = primary.map(|p| p.host().non_inline_region_write_epochs_slice());
 
         // Batch GPU-owed overlap checks across all windows in the draw once (common case: none
         // overlap, eliminating up to 32x per-window bbox/bloom/lock probes per draw).
-        let mut batch_ranges = [(0_u64, 0_u64); 32];
-        let mut n_ranges = 0_usize;
-        for opt_f in found.iter().take(out.len()) {
-            if let Some(f) = opt_f
-                && f.read > 0
-                && let Some(slot) = batch_ranges.get_mut(n_ranges)
-            {
-                *slot = (f.phys, u64::from(f.read));
-                n_ranges = n_ranges.saturating_add(1);
+        let (any_iw, any_surf, any_ssbo) = if iw_has_unknown {
+            let need_other = surf_active || ssbo_active;
+            if !need_other {
+                let any_nonzero = found
+                    .iter()
+                    .take(out.len())
+                    .any(|o| o.as_ref().is_some_and(|f| f.read > 0));
+                (any_nonzero, false, false)
+            } else {
+                let mut batch_ranges = [(0_u64, 0_u64); 32];
+                let mut n_ranges = 0_usize;
+                for opt_f in found.iter().take(out.len()) {
+                    if let Some(f) = opt_f
+                        && f.read > 0
+                        && let Some(slot) = batch_ranges.get_mut(n_ranges)
+                    {
+                        *slot = (f.phys, u64::from(f.read));
+                        n_ranges = n_ranges.saturating_add(1);
+                    }
+                }
+                let batch_slice = batch_ranges.get(..n_ranges).unwrap_or(&[]);
+                (
+                    !batch_slice.is_empty(),
+                    !batch_slice.is_empty()
+                        && surf_active
+                        && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
+                    !batch_slice.is_empty()
+                        && ssbo_active
+                        && land_handle
+                            .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice)),
+                )
             }
-        }
-        let batch_slice = batch_ranges.get(..n_ranges).unwrap_or(&[]);
-        let any_iw = !batch_slice.is_empty()
-            && iw_need_check
-            && (iw_has_unknown || self.image_writes.overlaps_after(batch_slice, consumed));
-        let any_surf = !batch_slice.is_empty()
-            && surf_active
-            && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice));
-        let any_ssbo = !batch_slice.is_empty()
-            && ssbo_active
-            && land_handle.is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice));
+        } else if iw_need_check || surf_active || ssbo_active {
+            let n_check = found.len().min(out.len());
+            if n_check <= 12 {
+                let mut small = [(0_u64, 0_u64); 12];
+                let mut n_ranges = 0_usize;
+                for opt_f in found.iter().take(n_check) {
+                    if let Some(f) = opt_f
+                        && f.read > 0
+                        && let Some(slot) = small.get_mut(n_ranges)
+                    {
+                        *slot = (f.phys, u64::from(f.read));
+                        n_ranges = n_ranges.saturating_add(1);
+                    }
+                }
+                let batch_slice = small.get(..n_ranges).unwrap_or(&[]);
+                (
+                    !batch_slice.is_empty()
+                        && iw_need_check
+                        && self.image_writes.overlaps_after(batch_slice, consumed),
+                    !batch_slice.is_empty()
+                        && surf_active
+                        && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
+                    !batch_slice.is_empty()
+                        && ssbo_active
+                        && land_handle
+                            .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice)),
+                )
+            } else {
+                let mut batch_ranges = [(0_u64, 0_u64); 32];
+                let mut n_ranges = 0_usize;
+                for opt_f in found.iter().take(n_check) {
+                    if let Some(f) = opt_f
+                        && f.read > 0
+                        && let Some(slot) = batch_ranges.get_mut(n_ranges)
+                    {
+                        *slot = (f.phys, u64::from(f.read));
+                        n_ranges = n_ranges.saturating_add(1);
+                    }
+                }
+                let batch_slice = batch_ranges.get(..n_ranges).unwrap_or(&[]);
+                (
+                    !batch_slice.is_empty()
+                        && iw_need_check
+                        && self.image_writes.overlaps_after(batch_slice, consumed),
+                    !batch_slice.is_empty()
+                        && surf_active
+                        && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
+                    !batch_slice.is_empty()
+                        && ssbo_active
+                        && land_handle
+                            .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice)),
+                )
+            }
+        } else {
+            (false, false, false)
+        };
 
         let mut scratch = None;
         let mut scratch_attempted = false;
         let mut last_reg: (usize, Option<u64>) = (usize::MAX, None);
-        let mut reg_cache: [(usize, Option<u64>); 4] = [(usize::MAX, None); 4];
-        let mut reg_cache_next = 0_usize;
         for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
             let Some(f) = opt_f else {
                 *dst = ConstantsAheadCheck::Unchecked;
@@ -12368,14 +12434,10 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             };
             let cur_ep = if last_reg.0 == region {
                 last_reg.1
-            } else if let Some(&(_, ep)) = reg_cache.iter().find(|&&(r, _)| r == region) {
-                last_reg = (region, ep);
-                ep
             } else {
-                let ep = primary
-                    .and_then(|p| p.host().physical_region_non_inline_write_epoch(region));
-                reg_cache[reg_cache_next] = (region, ep);
-                reg_cache_next = (reg_cache_next + 1) & 3;
+                let ep = ni_epochs
+                    .and_then(|s| s.get(region))
+                    .map(|slot| slot.load(Ordering::Acquire));
                 last_reg = (region, ep);
                 ep
             };
@@ -14552,9 +14614,6 @@ impl AsyncGpuPipelineBackend {
                                                 diag: &data_diag,
                                                 live: data_live_control.as_deref(),
                                             };
-                                            let mut sink3d_ns = 0_u64;
-                                            let mut compute_ns = 0_u64;
-                                            let mut blit2d_ns = 0_u64;
                                             let image_writes_arc =
                                                 Arc::clone(split_data.image_writes());
                                             let active_desc_pools_arc =
@@ -14575,6 +14634,56 @@ impl AsyncGpuPipelineBackend {
                                                     gpu_ticks,
                                                 ),
                                             );
+                                            let (sink3d_ns, compute_ns, blit2d_ns) = {
+                                                let split_data_cell = RefCell::new(&mut split_data);
+                                            let mut data_bus = DataGpuMemoryBus {
+                                                inner: CliGpuMemoryBus {
+                                                    guards: active_guards,
+                                                    as_space: &as_view,
+                                                    syncpoints: &mut dummy_local,
+                                                    published_syncpoints: data_published_syncpoints
+                                                        .as_deref(),
+                                                    gpu_ticks,
+                                                    land_handle: data_land_handle.as_ref(),
+                                                    scratch: &data_bus_scratch,
+                                                },
+                                                batch_tx: &batch_tx_cell,
+                                                image_writes: &image_writes_arc,
+                                                active_desc_pools: &active_desc_pools_arc,
+                                                undo_journal: &undo_ref,
+                                                images_op_progress: &prog_ref,
+                                                submit_gate: &data_submit_gate,
+                                                commands_run: &commands_cell,
+                                                current_write_op: 0,
+                                                prev_emitted_op: 0,
+                                            };
+                                            let mut data_sink_3d = DataMaxwell3dSink {
+                                                data: &split_data_cell,
+                                                batch_tx: &batch_tx_cell,
+                                                submit_gate: &data_submit_gate,
+                                                commands_run: &commands_cell,
+                                                skipped: &skipped,
+                                                timing_enabled: data_perf_timing,
+                                                sink3d_ns: 0,
+                                            };
+                                            let mut data_sink_compute = DataComputeSink {
+                                                data: &split_data_cell,
+                                                batch_tx: &batch_tx_cell,
+                                                channel_fd,
+                                                submit_gate: &data_submit_gate,
+                                                commands_run: &commands_cell,
+                                                skipped: &skipped,
+                                                timing_enabled: data_perf_timing,
+                                                compute_ns: 0,
+                                            };
+                                            let mut data_sink_2d = DataFermi2dSink {
+                                                data: &split_data_cell,
+                                                batch_tx: &batch_tx_cell,
+                                                turing_gob_swap,
+                                                skipped: &skipped,
+                                                timing_enabled: data_perf_timing,
+                                                blit2d_ns: 0,
+                                            };
                                             let mut done = end_seq.saturating_sub(ops.len() as u64);
                                             for op in ops.drain(..) {
                                                 // Publish `done` before any op that can signal the
@@ -14602,7 +14711,7 @@ impl AsyncGpuPipelineBackend {
                                                 }
                                                 done = done.saturating_add(1);
                                                 let prev_emitted_op =
-                                                    split_data.last_sent_op_seq();
+                                                    data_last_sent_op.load(Ordering::Relaxed);
                                                 let _traced = viberden_frame_trace::labelled(viberden_frame_trace::Kind::Op, op.kind_name());
                                                 let mut forward_err: Option<(GpuExecError, &'static str)> = None;
                                                 match op {
@@ -14610,43 +14719,36 @@ impl AsyncGpuPipelineBackend {
                                                         copy,
                                                         turing_gob_swap,
                                                     } => {
-                                                        let op_seq = split_data.allocate_op_seq();
-                                                        let bus = CliGpuMemoryBus {
-                                                            guards: active_guards,
-                                                            as_space: &as_view,
-                                                            syncpoints: &mut dummy_local,
-                                                            published_syncpoints:
-                                                                data_published_syncpoints
-                                                                    .as_deref(),
-                                                            gpu_ticks,
-                                                            land_handle: data_land_handle.as_ref(),
-                                                            scratch: &data_bus_scratch,
-                                                        };
-                                                        if matches!(
-                                                            copy.dst_layout,
-                                                            viberden_gpu_core::maxwell::DmaOperandLayout::Pitch2D {
-                                                                pitch
-                                                            } if pitch < 0
-                                                        ) {
-                                                            split_data
-                                                                .note_unknown_image_write_tagged(
+                                                        let (op_seq, blit) = {
+                                                            let mut sd =
+                                                                split_data_cell.borrow_mut();
+                                                            let op_seq = sd.allocate_op_seq();
+                                                            if matches!(
+                                                                copy.dst_layout,
+                                                                viberden_gpu_core::maxwell::DmaOperandLayout::Pitch2D {
+                                                                    pitch
+                                                                } if pitch < 0
+                                                            ) {
+                                                                sd.note_unknown_image_write_tagged(
                                                                     op_seq,
                                                                     viberden_gpu_vk::UnknownWriteSrc::Dma,
                                                                 );
-                                                        } else {
-                                                            note_dma_dst_write(
-                                                                &mut split_data,
-                                                                op_seq,
-                                                                copy.dst_va,
-                                                                copy.dst_byte_len,
-                                                                &bus,
-                                                            );
-                                                        }
+                                                            } else {
+                                                                note_dma_dst_write(
+                                                                    &mut sd,
+                                                                    op_seq,
+                                                                    copy.dst_va,
+                                                                    copy.dst_byte_len,
+                                                                    &data_bus.inner,
+                                                                );
+                                                            }
+                                                            let blit = sd.prepare_dma_blit(&copy);
+                                                            (op_seq, blit)
+                                                        };
                                                         current_stats.dma_copies =
                                                             current_stats
                                                                 .dma_copies
                                                                 .saturating_add(1);
-                                                        let blit = split_data.prepare_dma_blit(&copy);
                                                         if let Err(err) = batch_tx_cell
                                                             .borrow_mut()
                                                             .push(BatchedImageOp::DmaCopy {
@@ -14663,38 +14765,31 @@ impl AsyncGpuPipelineBackend {
                                                         clear,
                                                         turing_gob_swap,
                                                     } => {
-                                                        let op_seq = split_data.allocate_op_seq();
-                                                        let bus = CliGpuMemoryBus {
-                                                            guards: active_guards,
-                                                            as_space: &as_view,
-                                                            syncpoints: &mut dummy_local,
-                                                            published_syncpoints:
-                                                                data_published_syncpoints
-                                                                    .as_deref(),
-                                                            gpu_ticks,
-                                                            land_handle: data_land_handle.as_ref(),
-                                                            scratch: &data_bus_scratch,
-                                                        };
-                                                        if matches!(
-                                                            clear.dst_layout,
-                                                            viberden_gpu_core::maxwell::DmaOperandLayout::Pitch2D {
-                                                                pitch
-                                                            } if pitch < 0
-                                                        ) {
-                                                            split_data
-                                                                .note_unknown_image_write_tagged(
+                                                        let op_seq = {
+                                                            let mut sd =
+                                                                split_data_cell.borrow_mut();
+                                                            let op_seq = sd.allocate_op_seq();
+                                                            if matches!(
+                                                                clear.dst_layout,
+                                                                viberden_gpu_core::maxwell::DmaOperandLayout::Pitch2D {
+                                                                    pitch
+                                                                } if pitch < 0
+                                                            ) {
+                                                                sd.note_unknown_image_write_tagged(
                                                                     op_seq,
                                                                     viberden_gpu_vk::UnknownWriteSrc::Dma,
                                                                 );
-                                                        } else {
-                                                            note_dma_dst_write(
-                                                                &mut split_data,
-                                                                op_seq,
-                                                                clear.dst_va,
-                                                                clear.byte_len,
-                                                                &bus,
-                                                            );
-                                                        }
+                                                            } else {
+                                                                note_dma_dst_write(
+                                                                    &mut sd,
+                                                                    op_seq,
+                                                                    clear.dst_va,
+                                                                    clear.byte_len,
+                                                                    &data_bus.inner,
+                                                                );
+                                                            }
+                                                            op_seq
+                                                        };
                                                         current_stats.dma_clears =
                                                             current_stats
                                                                 .dma_clears
@@ -14711,26 +14806,20 @@ impl AsyncGpuPipelineBackend {
                                                         }
                                                     }
                                                     BackOp::DmaQueryReport(report) => {
-                                                        let op_seq = split_data.allocate_op_seq();
-                                                        let bus = CliGpuMemoryBus {
-                                                            guards: active_guards,
-                                                            as_space: &as_view,
-                                                            syncpoints: &mut dummy_local,
-                                                            published_syncpoints:
-                                                                data_published_syncpoints
-                                                                    .as_deref(),
-                                                            gpu_ticks,
-                                                            land_handle: data_land_handle.as_ref(),
-                                                            scratch: &data_bus_scratch,
+                                                        let op_seq = {
+                                                            let mut sd =
+                                                                split_data_cell.borrow_mut();
+                                                            let op_seq = sd.allocate_op_seq();
+                                                            note_release(
+                                                                &mut sd,
+                                                                op_seq,
+                                                                report.addr,
+                                                                report.payload,
+                                                                report.byte_len,
+                                                                &data_bus.inner,
+                                                            );
+                                                            op_seq
                                                         };
-                                                        note_release(
-                                                            &mut split_data,
-                                                            op_seq,
-                                                            report.addr,
-                                                            report.payload,
-                                                            report.byte_len,
-                                                            &bus,
-                                                        );
                                                         if let Err(err) = batch_tx_cell
                                                             .borrow_mut()
                                                             .push(BatchedImageOp::SemaphoreRelease {
@@ -14750,29 +14839,24 @@ impl AsyncGpuPipelineBackend {
                                                         payload,
                                                         byte_len,
                                                     } => {
-                                                        let op_seq = split_data.allocate_op_seq();
                                                         let len = ByteLen::new(u64::from(byte_len));
-                                                        let bus = CliGpuMemoryBus {
-                                                            guards: active_guards,
-                                                            as_space: &as_view,
-                                                            syncpoints: &mut dummy_local,
-                                                            published_syncpoints:
-                                                                data_published_syncpoints
-                                                                    .as_deref(),
-                                                            gpu_ticks,
-                                                            land_handle: data_land_handle.as_ref(),
-                                                            scratch: &data_bus_scratch,
+                                                        let op_seq = {
+                                                            let mut sd =
+                                                                split_data_cell.borrow_mut();
+                                                            let op_seq = sd.allocate_op_seq();
+                                                            note_release(
+                                                                &mut sd,
+                                                                op_seq,
+                                                                addr,
+                                                                payload,
+                                                                len,
+                                                                &data_bus.inner,
+                                                            );
+                                                            op_seq
                                                         };
-                                                        note_release(
-                                                            &mut split_data,
-                                                            op_seq,
-                                                            addr,
-                                                            payload,
-                                                            len,
-                                                            &bus,
-                                                        );
-                                                        if let Some(pa) =
-                                                            bus.resolve_single_span_phys(addr, len)
+                                                        if let Some(pa) = data_bus
+                                                            .inner
+                                                            .resolve_single_span_phys(addr, len)
                                                         {
                                                             image_writes_arc.note_known_report(
                                                                 op_seq,
@@ -14808,24 +14892,20 @@ impl AsyncGpuPipelineBackend {
                                                             addr,
                                                             byte_len,
                                                         };
-                                                        let mut bus = CliGpuMemoryBus {
-                                                            guards: active_guards,
-                                                            as_space: &as_view,
-                                                            syncpoints: &mut dummy_local,
-                                                            published_syncpoints:
-                                                                data_published_syncpoints
-                                                                    .as_deref(),
-                                                            gpu_ticks,
-                                                            land_handle: data_land_handle.as_ref(),
-                                                            scratch: &data_bus_scratch,
-                                                        };
-                                                        let img_op = split_data
-                                                            .prepare_zpass_report(&report, &mut bus);
+                                                        let img_op = split_data_cell
+                                                            .borrow_mut()
+                                                            .prepare_zpass_report(
+                                                                &report,
+                                                                &mut data_bus.inner,
+                                                            );
                                                         let op_seq = img_op.op_seq();
-                                                        if let Some(pa) = bus.resolve_single_span_phys(
-                                                            addr,
-                                                            ByteLen::new(u64::from(byte_len)),
-                                                        ) {
+                                                        if let Some(pa) = data_bus
+                                                            .inner
+                                                            .resolve_single_span_phys(
+                                                                addr,
+                                                                ByteLen::new(u64::from(byte_len)),
+                                                            )
+                                                        {
                                                             image_writes_arc.note_known_report(
                                                                 op_seq,
                                                                 pa,
@@ -14872,26 +14952,21 @@ impl AsyncGpuPipelineBackend {
                                                             addr,
                                                             byte_len,
                                                         };
-                                                        let mut bus = CliGpuMemoryBus {
-                                                            guards: active_guards,
-                                                            as_space: &as_view,
-                                                            syncpoints: &mut dummy_local,
-                                                            published_syncpoints:
-                                                                data_published_syncpoints
-                                                                    .as_deref(),
-                                                            gpu_ticks,
-                                                            land_handle: data_land_handle.as_ref(),
-                                                            scratch: &data_bus_scratch,
-                                                        };
-                                                        let img_op = split_data
-                                                            .prepare_zpass_report(&report, &mut bus);
+                                                        let img_op = split_data_cell
+                                                            .borrow_mut()
+                                                            .prepare_zpass_report(
+                                                                &report,
+                                                                &mut data_bus.inner,
+                                                            );
                                                         let op_seq = img_op.op_seq();
                                                         if let viberden_gpu_core::Maxwell3dReportValue::Known(val) =
                                                             report.value
-                                                            && let Some(pa) = bus.resolve_single_span_phys(
-                                                                addr,
-                                                                ByteLen::new(u64::from(byte_len)),
-                                                            )
+                                                            && let Some(pa) = data_bus
+                                                                .inner
+                                                                .resolve_single_span_phys(
+                                                                    addr,
+                                                                    ByteLen::new(u64::from(byte_len)),
+                                                                )
                                                         {
                                                             image_writes_arc.note_known_report(
                                                                 op_seq,
@@ -14916,7 +14991,9 @@ impl AsyncGpuPipelineBackend {
                                                         }
                                                     }
                                                     BackOp::SyncpointIncrement { id } => {
-                                                        let op_seq = split_data.allocate_op_seq();
+                                                        let op_seq = split_data_cell
+                                                            .borrow_mut()
+                                                            .allocate_op_seq();
                                                         if let Err(err) = batch_tx_cell
                                                             .borrow_mut()
                                                             .push(
@@ -14930,7 +15007,9 @@ impl AsyncGpuPipelineBackend {
                                                         }
                                                     }
                                                     BackOp::ReleaseListSlot { slot } => {
-                                                        let op_seq = split_data.allocate_op_seq();
+                                                        let op_seq = split_data_cell
+                                                            .borrow_mut()
+                                                            .allocate_op_seq();
                                                         if let Err(err) = batch_tx_cell
                                                             .borrow_mut()
                                                             .push(BatchedImageOp::ReleaseListSlot {
@@ -14950,64 +15029,15 @@ impl AsyncGpuPipelineBackend {
                                                                 | BackOp::ComputeMethod { .. }
                                                                 | BackOp::ComputeMethods(_)
                                                         ) {
-                                                            split_data.allocate_op_seq()
+                                                            split_data_cell
+                                                                .borrow_mut()
+                                                                .allocate_op_seq()
                                                         } else {
                                                             prev_emitted_op
                                                         };
-                                                        let split_data_cell =
-                                                            RefCell::new(&mut split_data);
-                                                        let mut data_bus = DataGpuMemoryBus {
-                                                            inner: CliGpuMemoryBus {
-                                                                guards: active_guards,
-                                                                as_space: &as_view,
-                                                                syncpoints: &mut dummy_local,
-                                                                published_syncpoints:
-                                                                    data_published_syncpoints
-                                                                        .as_deref(),
-                                                                gpu_ticks,
-                                                                land_handle: data_land_handle
-                                                                    .as_ref(),
-                                                                scratch: &data_bus_scratch,
-                                                            },
-                                                            batch_tx: &batch_tx_cell,
-                                                            image_writes: &image_writes_arc,
-                                                            active_desc_pools:
-                                                                &active_desc_pools_arc,
-                                                            undo_journal: &undo_ref,
-                                                            images_op_progress: &prog_ref,
-                                                            submit_gate: &data_submit_gate,
-                                                            commands_run: &commands_cell,
-                                                            current_write_op,
-                                                            prev_emitted_op,
-                                                        };
-                                                        let mut data_sink_3d = DataMaxwell3dSink {
-                                                            data: &split_data_cell,
-                                                            batch_tx: &batch_tx_cell,
-                                                            submit_gate: &data_submit_gate,
-                                                            commands_run: &commands_cell,
-                                                            skipped: &skipped,
-                                                            timing_enabled: data_perf_timing,
-                                                            sink3d_ns: 0,
-                                                        };
-                                                        let mut data_sink_compute =
-                                                            DataComputeSink {
-                                                                data: &split_data_cell,
-                                                                batch_tx: &batch_tx_cell,
-                                                                channel_fd,
-                                                                submit_gate: &data_submit_gate,
-                                                                commands_run: &commands_cell,
-                                                                skipped: &skipped,
-                                                                timing_enabled: data_perf_timing,
-                                                                compute_ns: 0,
-                                                            };
-                                                        let mut data_sink_2d = DataFermi2dSink {
-                                                            data: &split_data_cell,
-                                                            batch_tx: &batch_tx_cell,
-                                                            turing_gob_swap,
-                                                            skipped: &skipped,
-                                                            timing_enabled: data_perf_timing,
-                                                            blit2d_ns: 0,
-                                                        };
+                                                        data_bus.current_write_op =
+                                                            current_write_op;
+                                                        data_bus.prev_emitted_op = prev_emitted_op;
                                                         let exec_res = back_exec.execute_op_typed(
                                                             other,
                                                             &mut data_bus,
@@ -15016,13 +15046,6 @@ impl AsyncGpuPipelineBackend {
                                                             Some(&mut data_sink_2d),
                                                             &mut current_stats,
                                                         );
-                                                        sink3d_ns = sink3d_ns
-                                                            .saturating_add(data_sink_3d.sink3d_ns);
-                                                        compute_ns = compute_ns.saturating_add(
-                                                            data_sink_compute.compute_ns,
-                                                        );
-                                                        blit2d_ns = blit2d_ns
-                                                            .saturating_add(data_sink_2d.blit2d_ns);
                                                         if let Err(err) = exec_res {
                                                             forward_err =
                                                                 Some((err, back_exec.last_op_tag()));
@@ -15030,13 +15053,15 @@ impl AsyncGpuPipelineBackend {
                                                     }
                                                 }
                                                 if let Some((err, site)) = forward_err {
-                                                    let data_last_vk_err = split_data
-                                                        .last_vk_error()
-                                                        .map(str::to_owned);
-                                                    let compute_last_vk_err = split_data
-                                                        .compute_sink()
-                                                        .last_vk_error()
-                                                        .map(str::to_owned);
+                                                    let (data_last_vk_err, compute_last_vk_err) = {
+                                                        let sd = split_data_cell.borrow();
+                                                        (
+                                                            sd.last_vk_error().map(str::to_owned),
+                                                            sd.compute_sink()
+                                                                .last_vk_error()
+                                                                .map(str::to_owned),
+                                                        )
+                                                    };
                                                     data_failed = true;
                                                     let _ = batch_tx_cell
                                                         .borrow_mut()
@@ -15051,6 +15076,12 @@ impl AsyncGpuPipelineBackend {
                                                     break;
                                                 }
                                             }
+                                                (
+                                                    data_sink_3d.sink3d_ns,
+                                                    data_sink_compute.compute_ns,
+                                                    data_sink_2d.blit2d_ns,
+                                                )
+                                            };
                                             if let Err(err) = batch_tx_cell.borrow_mut().flush()
                                                 && !data_failed
                                             {

@@ -4808,10 +4808,17 @@ impl SsboContentCache {
     ///
     /// Another thread may have brought a buffer back while a later write to it was registered. That
     /// write is still only on the card, also while one more thread is bringing it.
+    #[inline]
     pub(crate) fn sync_landed_ssbos(&mut self, _bus: &mut dyn GpuMemoryBus) {
         if !self.dirty_ssbos.has_pending_syncs() {
             return;
         }
+        self.sync_landed_ssbos_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_landed_ssbos_slow(&mut self) {
         for (entry_base, content_id, landed_regions, landed_pages, rearmed_stamps) in
             self.dirty_ssbos.take_host_syncs()
         {

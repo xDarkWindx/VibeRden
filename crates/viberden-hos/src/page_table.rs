@@ -35,10 +35,25 @@ pub use crate::published_table::VaTranslation;
 
 /// Architectural virtual address width in bits for standard 64-bit Horizon processes.
 pub const HOS_VA_BITS_39: u8 = 39;
+/// Whether the guest may run natively here (`viberden-cpu-nce`), at addresses that are the host's
+/// too. The first and the last ones then belong to the host, and the guest is told of a smaller
+/// space: it reads the bounds of its regions and depends on none of them.
+const SHARES_ADDRESSES_WITH_HOST: bool = cfg!(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+));
 /// Exclusive upper bound of a 39-bit Horizon user address space (`512 GiB`).
-pub const HOS_VA_LIMIT_39: u64 = 1_u64 << 39;
+pub const HOS_VA_LIMIT_39: u64 = if SHARES_ADDRESSES_WITH_HOST {
+    1_u64 << 38
+} else {
+    1_u64 << 39
+};
 /// Base of the 39-bit ASLR/code space (`128 MiB`).
-pub const HOS_ASLR_START_39: u64 = 128 * 1024 * 1024;
+pub const HOS_ASLR_START_39: u64 = if SHARES_ADDRESSES_WITH_HOST {
+    1_u64 << 36
+} else {
+    128 * 1024 * 1024
+};
 /// Architectural virtual address width in bits for 32-bit Horizon processes.
 pub const HOS_VA_BITS_32: u8 = 32;
 /// Exclusive upper bound of a 32-bit Horizon user address space (`4 GiB`).

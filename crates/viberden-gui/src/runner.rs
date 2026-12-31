@@ -1126,7 +1126,8 @@ impl CliRunner {
         const QUIT_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
         const GRACEFUL_QUIT_POLL_MS: u64 = 25;
 
-        let quit_budget = Duration::from_secs(if self.writes_state { 60 } else { 5 });
+        let writes_state = self.writes_state;
+        let quit_budget = Duration::from_secs(if writes_state { 60 } else { 5 });
         self.pending_launch = None;
         self.using_native_swapchain = false;
         self.receiver_stop.store(true, Ordering::Release);
@@ -1167,8 +1168,13 @@ impl CliRunner {
                 let already_exited = child.try_wait().ok().flatten().is_some();
                 if !already_exited {
                     let mut exited_gracefully = false;
+                    let is_saving = || {
+                        writes_state
+                            && stop_started.elapsed() < quit_budget
+                            && child.try_wait().ok().flatten().is_none()
+                    };
                     if let Some(ref pipe) = active_pipe
-                        && request_graceful_quit_on_pipe_with_timeout(pipe, QUIT_ACK_TIMEOUT)
+                        && request_quit_after_save(pipe, QUIT_ACK_TIMEOUT, is_saving)
                     {
                         while stop_started.elapsed() < quit_budget {
                             if child.try_wait().ok().flatten().is_some() {
@@ -1409,6 +1415,24 @@ fn request_graceful_quit_on_pipe_with_timeout(pipe_path: &str, ack_timeout: Dura
         }
     }
     false
+}
+
+/// The same for an emulator that may be writing a save state. Its pipe takes one client at a time,
+/// and the one that asked for the state has it until the file is complete.
+fn request_quit_after_save(
+    pipe_path: &str,
+    ack_timeout: Duration,
+    mut is_saving: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        if request_graceful_quit_on_pipe_with_timeout(pipe_path, ack_timeout) {
+            return true;
+        }
+        if !is_saving() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(test)]
@@ -2909,6 +2933,39 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_game_that_writes_a_save_state_ends_after_it() {
+        let dir = std::env::temp_dir().join(format!("vr_gui_quit_save_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ends_by_itself = |writes_state, name: &str| {
+            let pipe = dir.join(name);
+            let mut runner = CliRunner::default();
+            let child = Command::new("ping")
+                .args(["-n", "3", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            *runner.child.lock().unwrap() = Some(child);
+            runner.active_control_pipe = Some(pipe.to_string_lossy().into_owned());
+            runner.writes_state = writes_state;
+            let is_done = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(500));
+                fs::write(&pipe, b"").unwrap();
+                pipe
+            });
+            runner.stop();
+            runner.wait_for_stop();
+            let asked = fs::read_to_string(is_done.join().unwrap()).unwrap();
+            (!runner.killed_by_gui.load(Ordering::Acquire), asked)
+        };
+        let quit = String::from("{\"id\":1,\"method\":\"quit\"}\n");
+        assert_eq!(ends_by_itself(true, "saves"), (true, quit));
+        assert_eq!(ends_by_itself(false, "hangs"), (false, String::new()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

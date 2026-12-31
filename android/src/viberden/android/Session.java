@@ -66,13 +66,14 @@ final class Session {
         new Thread(() -> run(game, docked), "session").start();
     }
 
-    void setInput(long buttons, int leftX, int leftY, int rightX, int rightY) {
+    /** Buttons of both count; a stick that the gamepad leaves alone is the drawn one. */
+    void setInput(Pad pad, TouchPad touchPad) {
         synchronized (lock) {
-            this.buttons = buttons;
-            this.leftX = leftX;
-            this.leftY = leftY;
-            this.rightX = rightX;
-            this.rightY = rightY;
+            buttons = pad.buttons() | touchPad.buttons();
+            leftX = pad.leftX != 0 ? pad.leftX : touchPad.leftX();
+            leftY = pad.leftY != 0 ? pad.leftY : touchPad.leftY();
+            rightX = pad.rightX != 0 ? pad.rightX : touchPad.rightX();
+            rightY = pad.rightY != 0 ? pad.rightY : touchPad.rightY();
             inputVersion++;
             lock.notifyAll();
         }

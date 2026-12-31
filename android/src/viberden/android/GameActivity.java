@@ -158,11 +158,7 @@ public final class GameActivity extends Activity implements Session.Listener {
     }
 
     private void sendInput() {
-        session.setInput(pad.buttons() | touchPad.buttons(),
-            pad.leftX != 0 ? pad.leftX : touchPad.leftX(),
-            pad.leftY != 0 ? pad.leftY : touchPad.leftY(),
-            pad.rightX != 0 ? pad.rightX : touchPad.rightX(),
-            pad.rightY != 0 ? pad.rightY : touchPad.rightY());
+        session.setInput(pad, touchPad);
     }
 
     @Override

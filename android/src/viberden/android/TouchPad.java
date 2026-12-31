@@ -99,10 +99,10 @@ final class TouchPad extends View {
         return right.outY();
     }
 
-    /** Middle of a button, null for the directions, which are one cross. */
-    float[] centerOf(long bit) {
+    /** Middle of a button by its label, null for the directions, which are one cross. */
+    float[] centerOf(String label) {
         for (Button button : buttons) {
-            if (button.bit == bit) {
+            if (button.label.equals(label)) {
                 return new float[] {button.x, button.y};
             }
         }

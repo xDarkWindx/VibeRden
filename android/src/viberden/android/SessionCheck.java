@@ -16,6 +16,8 @@ import android.media.ImageReader;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -38,9 +40,11 @@ import java.util.concurrent.TimeUnit;
  * Tries the app with nobody at the phone, also while its screen is locked. Leaves pictures in
  * `check/` next to the log.
  *
- * `adb shell am instrument -w -e game <path> [-e seconds 60] [-e tap_from 30] [-e docked true]
- * viberden.android/.SessionCheck` plays a game on a display that only the app sees: taps A on the
- * drawn buttons, pauses, resumes and closes it. The phone must be awake, or that display is off too.
+ * `adb shell am instrument -w -e game <path> [-e seconds 60] [-e tap_from 30] [-e tap A] [-e docked
+ * true] viberden.android/.SessionCheck` plays a game on a display that only the app sees: taps the
+ * drawn buttons, several at once for `-e tap L+R`, or those of a gamepad for `-e tap
+ * BUTTON_L1+BUTTON_R1`, pauses, resumes and closes it. The phone must be awake, or that display is
+ * off too.
  * Without `game` it only draws the list of games; with `-e keys <file> -e driver <file> -e folder
  * <path>` it first adds the files and picks the folder through the buttons, as on a new phone.
  */
@@ -51,6 +55,8 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
     /** Enough to read the titles of a few new packages. */
     private static final long LIST_MS = 8000;
     private static final long PAUSE_MS = 3000;
+    /** Between the fingers of one tap. */
+    private static final long FINGER_MS = 50;
     /** Frames that were on their way when the pause was asked for. */
     private static final long LATE_FRAMES = 30;
 
@@ -59,7 +65,9 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
     private Bundle arguments;
     private File pictures;
     private FrameView frames;
+    private final Pad pad = new Pad();
     private TouchPad touchPad;
+    private FrameLayout screen;
     private volatile long received;
     private volatile long guestFrame;
 
@@ -87,6 +95,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         String game = arguments.getString("game");
         long seconds = Long.parseLong(arguments.getString("seconds", "60"));
         long tapFrom = Long.parseLong(arguments.getString("tap_from", "30"));
+        String[] taps = arguments.getString("tap", "A").split("\\+");
         pictures = new File(getTargetContext().getExternalFilesDir(null), "check");
         pictures.mkdirs();
         for (File old : pictures.listFiles((folder, name) -> name.endsWith(".jpg"))) {
@@ -120,9 +129,13 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
                 }
             }
             if (secondsSince(start) >= tapFrom) {
-                touch(MotionEvent.ACTION_DOWN);
-                Thread.sleep(400);
-                touch(MotionEvent.ACTION_UP);
+                if (taps[0].startsWith("BUTTON_")) {
+                    press(session, KeyEvent.ACTION_DOWN, taps);
+                    Thread.sleep(400);
+                    press(session, KeyEvent.ACTION_UP, taps);
+                } else {
+                    tap(taps);
+                }
             }
         }
         report.putLong("frames_received", received);
@@ -163,13 +176,12 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
     private void show(Session session, VirtualDisplay display) {
         Context context = getTargetContext();
         frames = new FrameView(context);
-        touchPad = new TouchPad(context, () -> session.setInput(touchPad.buttons(),
-            touchPad.leftX(), touchPad.leftY(), touchPad.rightX(), touchPad.rightY()));
-        FrameLayout root = new FrameLayout(context);
-        root.addView(frames);
-        root.addView(touchPad);
+        touchPad = new TouchPad(context, () -> session.setInput(pad, touchPad));
+        screen = new FrameLayout(context);
+        screen.addView(frames);
+        screen.addView(touchPad);
         Presentation window = new Presentation(context, display.getDisplay(), R.style.Game);
-        window.setContentView(root);
+        window.setContentView(screen);
         window.show();
     }
 
@@ -288,11 +300,51 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         return (SystemClock.elapsedRealtime() - start) / 1000;
     }
 
-    private void touch(int action) {
-        long now = SystemClock.uptimeMillis();
-        float[] at = touchPad.centerOf(Pad.A);
-        MotionEvent event = MotionEvent.obtain(now, now, action, at[0], at[1], 0);
-        runOnMainSync(() -> touchPad.dispatchTouchEvent(event));
+    /** The named keys of a gamepad go down or up. */
+    private void press(Session session, int action, String[] names) {
+        for (String name : names) {
+            KeyEvent event = new KeyEvent(0, 0, action, KeyEvent.keyCodeFromString(name), 0, 0,
+                0, 0, 0, InputDevice.SOURCE_GAMEPAD);
+            runOnMainSync(() -> {
+                pad.onKey(event);
+                session.setInput(pad, touchPad);
+            });
+        }
+    }
+
+    /** Holds the named buttons for a moment, each with a finger of its own. */
+    private void tap(String[] names) throws InterruptedException {
+        MotionEvent.PointerProperties[] fingers = new MotionEvent.PointerProperties[names.length];
+        MotionEvent.PointerCoords[] places = new MotionEvent.PointerCoords[names.length];
+        for (int i = 0; i < names.length; i++) {
+            float[] at = touchPad.centerOf(names[i]);
+            fingers[i] = new MotionEvent.PointerProperties();
+            fingers[i].id = i;
+            places[i] = new MotionEvent.PointerCoords();
+            places[i].x = at[0];
+            places[i].y = at[1];
+        }
+        long start = SystemClock.uptimeMillis();
+        for (int count = 1; count <= names.length; count++) {
+            int action = count == 1 ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_POINTER_DOWN;
+            touch(start, action, count, fingers, places);
+            Thread.sleep(FINGER_MS);
+        }
+        Thread.sleep(400);
+        for (int count = names.length; count >= 1; count--) {
+            int action = count == 1 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_POINTER_UP;
+            touch(start, action, count, fingers, places);
+            Thread.sleep(FINGER_MS);
+        }
+    }
+
+    /** The last of `count` fingers goes down or up. */
+    private void touch(long start, int action, int count, MotionEvent.PointerProperties[] fingers,
+            MotionEvent.PointerCoords[] places) {
+        int whose = (count - 1) << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        MotionEvent event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action | whose,
+            count, fingers, places, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        runOnMainSync(() -> screen.dispatchTouchEvent(event));
         event.recycle();
     }
 

@@ -747,8 +747,8 @@ python android/build.py --driver <vulkan.so> --ffmpeg <pasta> --install
   `/sdcard/Android/data/viberden.android/files/games`.
 - O log da última partida fica em `files/log.txt`. "Salvar log" o copia para a pasta Download, com o modelo do telefone e as
   mensagens que o Android guardou.
-- Teste sem ninguém no telefone, mesmo com a tela bloqueada (mas acesa): abre o jogo, toca em A, pausa, continua, fecha e deixa
-  fotos em `files/check`. Sem `-e game`, só desenha a lista; com `-e keys <arquivo> -e folder <pasta>`, antes adiciona as
+- Teste sem ninguém no telefone, mesmo com a tela bloqueada (mas acesa): abre o jogo, toca em A (ou no que vier em
+  `-e tap`, vários de uma vez com `-e tap L+R`, num controle com `-e tap BUTTON_L1+BUTTON_R1`), pausa, continua, fecha e deixa fotos em `files/check`. Sem `-e game`, só desenha a lista; com `-e keys <arquivo> -e folder <pasta>`, antes adiciona as
   chaves e escolhe a pasta pelos botões. `--package viberden.first` instala uma segunda cópia, sem os arquivos da primeira, para
   testar o primeiro uso.
 

@@ -146,18 +146,6 @@ impl UniformKeepCache {
         Err(idx)
     }
 
-    /// Looks up `(cbuf_id, upload_len)`. Returns `Ok((phys_off, pos_abs))` on hit, or `Err(set_idx)`
-    /// on miss so [`Self::insert_at_set_after_miss`] skips rehashing.
-    #[inline(always)]
-    pub(super) fn get_or_set_idx(
-        &mut self,
-        cbuf_id: u64,
-        upload_len: u32,
-        ring_head_abs: u64,
-    ) -> Result<(u64, u64), usize> {
-        self.get_or_set_idx_for_binding(0, cbuf_id, upload_len, ring_head_abs)
-    }
-
     #[inline(always)]
     pub(super) fn insert_at_set_after_miss_for_binding(
         &mut self,
@@ -194,17 +182,6 @@ impl UniformKeepCache {
         if let Some(dst) = ways.get_mut(victim) {
             *dst = entry;
         }
-    }
-
-    #[inline(always)]
-    pub(super) fn insert_at_set_after_miss(
-        &mut self,
-        idx: usize,
-        cbuf_id: u64,
-        upload_len: u32,
-        pos_abs: u64,
-    ) {
-        self.insert_at_set_after_miss_for_binding(0, idx, cbuf_id, upload_len, pos_abs);
     }
 
     pub(super) fn clear(&mut self) {
@@ -3317,7 +3294,8 @@ pub(super) fn prepare_descriptors(
         } else {
             Some(validate_cbufs_compact(cbufs)?)
         };
-        let mut alloc_or_keep_cbuf = |data: &[u8],
+        let mut alloc_or_keep_cbuf = |binding_idx: usize,
+                                      data: &[u8],
                                       cbuf_id: u64,
                                       upload_u64: u64,
                                       upload_usize: usize,
@@ -3330,7 +3308,7 @@ pub(super) fn prepare_descriptors(
                     && let Some(ulen) = upload_u32
                     && let Some(cache) = uniform_keep_cache.as_deref_mut()
                 {
-                    match cache.get_or_set_idx(cbuf_id, ulen, ring.head_abs()) {
+                    match cache.get_or_set_idx_for_binding(binding_idx, cbuf_id, ulen, ring.head_abs()) {
                         Ok((off, pos_abs)) => {
                             let buf = ring.vk_buffer();
                             if buf != vk::Buffer::null() {
@@ -3353,7 +3331,7 @@ pub(super) fn prepare_descriptors(
                     if let Some((set_idx, ulen)) = miss_set
                         && let Some(cache) = uniform_keep_cache.as_deref_mut()
                     {
-                        cache.insert_at_set_after_miss(set_idx, cbuf_id, ulen, pos_abs);
+                        cache.insert_at_set_after_miss_for_binding(binding_idx, set_idx, cbuf_id, ulen, pos_abs);
                     }
                     return Ok((buf, off));
                 }
@@ -3444,6 +3422,7 @@ pub(super) fn prepare_descriptors(
             });
             let eff_cbuf_id = if patch_off.is_some() { 0 } else { cbuf_id };
             let (buf, offset) = alloc_or_keep_cbuf(
+                binding_idx,
                 data,
                 eff_cbuf_id,
                 upload_u64,
@@ -3477,6 +3456,7 @@ pub(super) fn prepare_descriptors(
                     max_uniform_buffer_range,
                 )?;
                 let (buf, offset) = alloc_or_keep_cbuf(
+                    binding_idx,
                     data,
                     cbuf_id,
                     upload_u64,

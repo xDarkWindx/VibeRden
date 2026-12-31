@@ -1,9 +1,12 @@
 //! Table-based AES-128 for hosts where the `aes` crate is not used.
 //!
 //! Outside x86 that crate runs in software too unless built with extra flags, and on Android it
-//! pulls in `libc`, which pure crates must not depend on.
+//! pulls in `libc`, which pure crates must not depend on. The application can hand over rounds on
+//! the instructions of the processor ([`use_rounds`]).
 
-use super::crypto::AES_BLOCK_SIZE;
+use std::sync::OnceLock;
+
+use super::crypto::{AES_BLOCK_SIZE, AesRounds};
 
 #[rustfmt::skip]
 const SBOX: [u8; 256] = [
@@ -128,6 +131,25 @@ fn round_word(b: u8) -> u32 {
 
 pub(super) type Block = [u8; AES_BLOCK_SIZE];
 
+/// What encrypts instead of the tables. A fact about the host, the same for every session.
+static HOST_ROUNDS: OnceLock<AesRounds> = OnceLock::new();
+
+/// See [`super::crypto::use_host_aes`].
+pub(super) fn use_rounds(rounds: AesRounds) -> bool {
+    // More blocks than such rounds take together, and an odd number of them.
+    let mut ours: [Block; 67] = std::array::from_fn(|i| [i.to_le_bytes()[0]; AES_BLOCK_SIZE]);
+    let mut theirs = ours;
+    let cipher = Cipher::new(&[0x5a; AES_BLOCK_SIZE]);
+    cipher.encrypt_in_tables(&mut ours);
+    rounds(&cipher.round_keys, &mut theirs);
+    ours == theirs && HOST_ROUNDS.set(rounds).is_ok()
+}
+
+/// Whether [`use_rounds`] took any.
+pub(super) fn has_rounds() -> bool {
+    HOST_ROUNDS.get().is_some()
+}
+
 #[derive(Clone)]
 pub(super) struct Cipher {
     round_keys: [Block; 11],
@@ -169,19 +191,26 @@ impl Cipher {
     }
 
     pub(super) fn encrypt_blocks(&self, blocks: &mut [Block]) {
-        for block in blocks {
-            self.encrypt_block(block);
+        match HOST_ROUNDS.get() {
+            Some(rounds) => rounds(&self.round_keys, blocks),
+            None => self.encrypt_in_tables(blocks),
         }
     }
 
     pub(super) fn encrypt_block(&self, block: &mut Block) {
-        add_round_key(block, &self.round_keys[0]);
-        for rk in &self.round_keys[1..10] {
-            encrypt_round(block, rk);
+        self.encrypt_blocks(std::slice::from_mut(block));
+    }
+
+    fn encrypt_in_tables(&self, blocks: &mut [Block]) {
+        for block in blocks {
+            add_round_key(block, &self.round_keys[0]);
+            for rk in &self.round_keys[1..10] {
+                encrypt_round(block, rk);
+            }
+            sub_bytes(block);
+            shift_rows(block);
+            add_round_key(block, &self.round_keys[10]);
         }
-        sub_bytes(block);
-        shift_rows(block);
-        add_round_key(block, &self.round_keys[10]);
     }
 
     pub(super) fn decrypt_block(&self, block: &mut Block) {
@@ -303,7 +332,33 @@ fn inv_mix_columns(s: &mut [u8; AES_BLOCK_SIZE]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AES_BLOCK_SIZE, Cipher};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{AES_BLOCK_SIZE, Block, Cipher, has_rounds, use_rounds};
+
+    #[test]
+    fn rounds_of_the_host_are_taken_if_they_encrypt_as_the_tables_do() {
+        static BLOCKS: AtomicUsize = AtomicUsize::new(0);
+        fn wrong(keys: &[Block; 11], blocks: &mut [Block]) {
+            let (last, others) = blocks.split_last_mut().unwrap();
+            Cipher { round_keys: *keys }.encrypt_in_tables(others);
+            last[15] ^= 1;
+        }
+        // The other tests of this process may go through these rounds, and still test the tables.
+        fn right(keys: &[Block; 11], blocks: &mut [Block]) {
+            BLOCKS.fetch_add(blocks.len(), Ordering::Relaxed);
+            Cipher { round_keys: *keys }.encrypt_in_tables(blocks);
+        }
+        assert!(!use_rounds(wrong));
+        assert!(!has_rounds());
+        assert!(use_rounds(right));
+        assert!(has_rounds());
+        assert!(!use_rounds(right), "only once");
+
+        let before = BLOCKS.load(Ordering::Relaxed);
+        Cipher::new(&[1; AES_BLOCK_SIZE]).encrypt_blocks(&mut [[2; AES_BLOCK_SIZE]; 1000]);
+        assert!(BLOCKS.load(Ordering::Relaxed) >= before + 1000);
+    }
 
     #[test]
     fn matches_fips197_and_inverts() {
@@ -332,13 +387,13 @@ mod tests {
         let mut block = [0u8; AES_BLOCK_SIZE];
         for round in 0..1000 {
             let (soft, cpu) = (Cipher::new(&key), Aes128::new(&key));
-            let mut encrypted = [block];
-            soft.encrypt_blocks(&mut encrypted);
-            assert_eq!(encrypted[0], cpu.encrypt_block(&block), "round {round}");
+            let mut encrypted = block;
+            soft.encrypt_block(&mut encrypted);
+            assert_eq!(encrypted, cpu.encrypt_block(&block), "round {round}");
             let mut decrypted = block;
             soft.decrypt_block(&mut decrypted);
             assert_eq!(decrypted, cpu.decrypt_block(&block), "round {round}");
-            block = encrypted[0];
+            block = encrypted;
             key = decrypted;
         }
     }

@@ -1,0 +1,14 @@
+[package]
+name = "viberden-aes-arm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "AES-128 rounds on the instructions of AArch64 processors, with no dependencies"
+
+[lints]
+workspace = true
+
+[package.metadata.viberden]
+layer = "unsafe-island"

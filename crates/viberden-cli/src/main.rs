@@ -174,6 +174,12 @@ fn main() -> ExitCode {
         }
     }
     install_panic_log_hook(&cli_args);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(rounds) = viberden_aes_arm::rounds()
+        && !viberden_hos::container::crypto::use_host_aes(rounds)
+    {
+        let _ = writeln!(stderr, "viberden-cli: the AES of this processor is wrong; not used");
+    }
     #[cfg(target_os = "android")]
     if let Some(file) = user_config::vulkan_driver_file() {
         viberden_gpu_vk::set_driver_file(&file);

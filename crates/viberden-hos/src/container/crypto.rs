@@ -4,7 +4,8 @@
 //! AES-128-XTS (`0x200`-byte sectors with big-endian sector index tweak),
 //! and FIPS 180-4 SHA-256 without `unsafe` code of its own. On x86, AES comes from the `aes`
 //! crate, which uses the CPU's instructions: everything a game reads from an encrypted package goes
-//! through it. Other hosts use the `soft_aes` module.
+//! through it. Other hosts use the `soft_aes` module, with the instructions that the application
+//! hands to [`use_host_aes`].
 
 use std::error::Error;
 use std::fmt;
@@ -42,6 +43,34 @@ mod backend {
 
 /// AES-128 block size in bytes.
 pub const AES_BLOCK_SIZE: usize = 16;
+
+/// Rounds of AES-128 on the host's processor: they take the round keys in the order of encryption,
+/// and encrypt every block on its own.
+pub type AesRounds = fn(&[[u8; AES_BLOCK_SIZE]; 11], &mut [[u8; AES_BLOCK_SIZE]]);
+
+/// Encrypts with `rounds` from now on, in place of the tables of this crate. `false`, and nothing
+/// changes, if they do not encrypt as the tables do, or if there are others already.
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+pub fn use_host_aes(rounds: AesRounds) -> bool {
+    backend::use_rounds(rounds)
+}
+
+/// What encrypts and decrypts here, for the log.
+#[must_use]
+pub fn aes_backend() -> &'static str {
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        if backend::has_rounds() {
+            "processor"
+        } else {
+            "tables"
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        "aes_crate"
+    }
+}
 
 /// Keystream blocks computed per step of [`aes_128_ctr_apply`].
 const CTR_BATCH_BLOCKS: usize = 64;
@@ -152,8 +181,20 @@ pub fn aes_128_ctr_apply(
             .saturating_mul(AES_BLOCK_SIZE)
             .saturating_sub(offset_in_block);
         let (chunk, rest) = remaining.split_at_mut(remaining.len().min(batch));
-        let mask = keystream.iter().flatten().skip(offset_in_block);
-        for (dst, &ks) in chunk.iter_mut().zip(mask) {
+        // Whole blocks go at once: byte by byte takes longer than the encryption.
+        let (blocks, tail) = if offset_in_block == 0 {
+            chunk.as_chunks_mut::<AES_BLOCK_SIZE>()
+        } else {
+            (Default::default(), chunk)
+        };
+        let mut masks = keystream.iter();
+        for (block, mask) in blocks.iter_mut().zip(masks.by_ref()) {
+            let mut bytes = [0; AES_BLOCK_SIZE];
+            bytes.copy_from_slice(mask);
+            *block = (u128::from_ne_bytes(*block) ^ u128::from_ne_bytes(bytes)).to_ne_bytes();
+        }
+        let mask = masks.flatten().skip(offset_in_block);
+        for (dst, &ks) in tail.iter_mut().zip(mask) {
             *dst ^= ks;
         }
 

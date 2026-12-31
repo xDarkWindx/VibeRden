@@ -29066,6 +29066,10 @@ fn open_run_session_log(
         "[Log] fastmem_page_table={}",
         if fastmem_page_table_on { "on" } else { "off" }
     ))?;
+    writer.write_config_line(&format!(
+        "[Log] game_decryption={}",
+        viberden_hos::container::crypto::aes_backend()
+    ))?;
     if args.log.frame_tcp.is_some() {
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Gpu,

@@ -99,6 +99,7 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
 │   viberden-cpu-dynarmic   ponte FFI C para dynarmic A64 (sem panic em FFI) │
 │   viberden-gpu-vk         Vulkan direto (ash), caches físicos, swapchain   │
 │   viberden-alloc          blocos pequenos do host, em listas por thread    │
+│   viberden-aes-arm        AES nas instruções do AArch64, para o viberden-hos│
 │   viberden-audio-host     saída de áudio do host (WASAPI + mixer multi-stream)│
 │   viberden-video-dec      FFI libavcodec/libdav1d (NVDEC, vídeo nativo)    │
 └────────────────────────────────────────────────────────────────────────────┘

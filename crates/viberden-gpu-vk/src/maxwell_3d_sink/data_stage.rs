@@ -121,6 +121,12 @@ pub(super) struct DataStage {
         reason = "the boxes themselves are recycled into ByDrawState"
     )]
     pub(super) recycled_preamble_boxes: Vec<Box<LastDrawPreambleCache>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "reused scratch buffer for ByDrawState evictions"
+    )]
+    pub(super) scratch_evicted_preambles: Vec<Box<LastDrawPreambleCache>>,
+    pub(super) scratch_mesh_cmd: Option<Box<Maxwell3dDrawSnapshot>>,
     pub(super) compute_dummy_target: ActiveSessionKey,
     pub(super) scratch_cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) scratch_compute_cbufs: Vec<(ShaderStage, u32, CbufData)>,

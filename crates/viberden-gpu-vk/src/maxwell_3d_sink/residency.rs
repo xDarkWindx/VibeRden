@@ -791,10 +791,15 @@ pub(super) fn build_fermi2d_resident_key(
 }
 
 impl DataStage {
+    #[inline]
     pub(super) fn keep_draw_preamble(&mut self, cached: Box<LastDrawPreambleCache>) {
-        for unused in self.draw_preambles.keep(cached.state_epoch, cached) {
+        let mut evicted = std::mem::take(&mut self.scratch_evicted_preambles);
+        self.draw_preambles
+            .keep(cached.state_epoch, cached, &mut evicted);
+        for unused in evicted.drain(..) {
             self.recycle_missed_preamble(unused);
         }
+        self.scratch_evicted_preambles = evicted;
     }
 
     /// Whether the shaders of `cmd` that branch through tables in constant buffers find the same

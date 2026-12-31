@@ -2448,6 +2448,7 @@ struct CachedDrawSnap {
     gens: DrawStateGens,
     cbuf_exec_id: u64,
     cbuf_stage_gens: [u64; super::NUM_BIND_GROUP_STAGES],
+    program_region: GpuVAddr,
     snap: Box<super::Maxwell3dDrawSnapshot>,
 }
 
@@ -5455,9 +5456,11 @@ impl MaxwellBackExecutor {
                             );
                             base.cached_cbuf_gen = 0;
                         }
+                        cached.program_region = base.state.program_region;
                         cached.gens = base.gens;
                     })
                 } else {
+                    let program_region = base.state.program_region;
                     match base.kind {
                         BackDrawKind::Arrays {
                             first_vertex,
@@ -5490,6 +5493,7 @@ impl MaxwellBackExecutor {
                             gens: base.gens,
                             cbuf_exec_id,
                             cbuf_stage_gens,
+                            program_region,
                             snap: Box::new(snap),
                         });
                     })
@@ -5581,7 +5585,110 @@ impl MaxwellBackExecutor {
                         "maxwell3d_draw_delta_without_base",
                     ));
                 }
+                let resolved_shaders = if delta.shaders_changed {
+                    let vertex_a_enabled = if delta.gens.ampere_mode {
+                        delta.ampere_shader_addresses[0].is_some()
+                    } else {
+                        delta.shader_offsets[0].is_some()
+                    };
+                    if vertex_a_enabled {
+                        self.recycle_draw_delta_box(delta);
+                        if let Some(t) = t_dapp {
+                            stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
+                        let res = count_or_skip(
+                            Err(GpuExecError::UnsupportedOp {
+                                op: "maxwell3d_vertex_a_shader_stage",
+                            }),
+                            sink_3d,
+                            &mut stats.draws_3d,
+                        );
+                        if let Some(t) = t_3o {
+                            stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
+                        res?;
+                        return Ok(None);
+                    }
+                    if delta.gens.ampere_mode {
+                        Some((
+                            super::exec_3d::resolve_ampere_shader_program(
+                                delta.ampere_shader_addresses[1],
+                            ),
+                            super::exec_3d::resolve_ampere_shader_program(
+                                delta.ampere_shader_addresses[2],
+                            ),
+                            super::exec_3d::resolve_ampere_shader_program(
+                                delta.ampere_shader_addresses[3],
+                            ),
+                            super::exec_3d::resolve_ampere_shader_program(
+                                delta.ampere_shader_addresses[4],
+                            ),
+                            super::exec_3d::resolve_ampere_shader_program(
+                                delta.ampere_shader_addresses[5],
+                            ),
+                            delta.mesh,
+                        ))
+                    } else {
+                        let resolved = super::exec_3d::resolve_optional_stage_programs(
+                            cached.program_region,
+                            &delta.shader_offsets,
+                        )
+                        .and_then(|[tcs, tes, gs]| {
+                            let vs = super::exec_3d::resolve_shader_program(
+                                cached.program_region,
+                                delta.shader_offsets[1],
+                            )?;
+                            let fs = super::exec_3d::resolve_shader_program(
+                                cached.program_region,
+                                delta.shader_offsets[5],
+                            )?;
+                            Ok((vs, tcs, tes, gs, fs, None))
+                        });
+                        match resolved {
+                            Ok(tuple) => Some(tuple),
+                            Err(err) => {
+                                self.recycle_draw_delta_box(delta);
+                                if let Some(t) = t_dapp {
+                                    stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
+                                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                    );
+                                }
+                                let res = count_or_skip(Err(err), sink_3d, &mut stats.draws_3d);
+                                if let Some(t) = t_3o {
+                                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(
+                                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                    );
+                                }
+                                res?;
+                                return Ok(None);
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
                 let snap = &mut cached.snap;
+                if let Some((vs, tcs, tes, gs, fs, mesh)) = resolved_shaders {
+                    snap.vertex_program = vs;
+                    snap.tcs_program = tcs;
+                    snap.tes_program = tes;
+                    snap.gs_program = gs;
+                    snap.fragment_program = fs;
+                    snap.mesh = mesh;
+                    cached.gens.shader_programs_gen = delta.gens.shader_programs_gen;
+                }
+                if delta.vertex_attribs_changed {
+                    std::mem::swap(&mut snap.vertex_attribs, &mut delta.vertex_attribs);
+                    cached.gens.vertex_layout_gen = delta.gens.vertex_layout_gen;
+                }
+                if delta.primitive_restart_changed {
+                    snap.primitive_restart = delta.primitive_restart;
+                    cached.gens.primitive_restart_gen = delta.gens.primitive_restart_gen;
+                }
                 snap.topology = delta.topology;
                 match delta.kind {
                     BackDrawKind::Arrays {

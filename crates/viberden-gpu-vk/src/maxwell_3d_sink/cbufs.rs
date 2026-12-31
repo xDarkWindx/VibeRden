@@ -935,6 +935,8 @@ pub(crate) struct CbufReadCache {
     pub(super) native_root_cache: Box<
         [Option<(
             usize,
+            u64,
+            u64,
             [u32; NativeRootTables::WORDS_PER_TABLE],
             CbufData,
             u64,
@@ -3808,6 +3810,95 @@ pub(super) fn fetch_compute_cbufs_cached_into(
     Ok(())
 }
 
+/// Resolves one Ampere `NativeRootTables` bank (`24..=31`) into `(CbufData, cbuf_id)` using
+/// O(1) `(cache_tag, bank_gen)` validation before falling back to 256-byte word comparison.
+#[inline]
+fn fetch_native_root_table_cached(
+    cbuf_cache: &mut CbufReadCache,
+    native_root_tables: Option<&NativeRootTables>,
+    binding: u32,
+    is_dynamic: bool,
+    min_bytes: u64,
+) -> Result<(CbufData, u64), GpuExecError> {
+    let bytes = if is_dynamic {
+        cbuf_cache.whole_cbuf_len(NativeRootTables::SIZE_BYTES as u64, min_bytes)
+    } else {
+        min_bytes
+    };
+    let min_usize = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
+        field: "max_surface_bytes",
+        actual: usize::MAX,
+        limit: DEFAULT_MAX_SURFACE_BYTES,
+    })?;
+    let len = min_usize.max(NativeRootTables::SIZE_BYTES);
+    let rt_slot_idx = usize::try_from(binding.saturating_sub(NativeRootTables::FIRST_BANK)).ok();
+    if let Some(rt) = native_root_tables
+        && let Some(words) = rt.data(binding)
+        && let Some(slot_idx) = rt_slot_idx
+    {
+        let rt_tag = rt.cache_tag();
+        let rt_gen = rt.generation(binding);
+        if let Some((l, c_tag, c_gen, w, cached, cid)) = cbuf_cache
+            .native_root_cache
+            .get_mut(slot_idx)
+            .and_then(Option::as_mut)
+            && *l == len
+        {
+            if rt_tag != 0 && *c_tag == rt_tag && *c_gen == rt_gen {
+                return Ok((cached.clone(), *cid));
+            }
+            if w == words {
+                *c_tag = rt_tag;
+                *c_gen = rt_gen;
+                return Ok((cached.clone(), *cid));
+            }
+        }
+        check_surface_limit(len)?;
+        if cbuf_cache.read_scratch.len() < len {
+            cbuf_cache.read_scratch.resize(len, 0);
+        }
+        let scratch_slice = cbuf_cache.read_scratch.get_mut(..len).unwrap_or_default();
+        if len > NativeRootTables::SIZE_BYTES {
+            scratch_slice.fill(0);
+        }
+        for (dst, &w) in scratch_slice
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(words.iter())
+        {
+            *dst = w.to_le_bytes();
+        }
+        let data = if len <= INLINE_CBUF_CAP {
+            CbufData::from_slice(cbuf_cache.read_scratch.get(..len).unwrap_or_default())
+        } else {
+            cbuf_cache.alloc_shared_scratch_from_pool(len)
+        };
+        let cid = if slot_idx < cbuf_cache.native_root_cache.len() {
+            let id = cbuf_cache.alloc_id();
+            if let Some(slot) = cbuf_cache.native_root_cache.get_mut(slot_idx) {
+                *slot = Some((len, rt_tag, rt_gen, *words, data.clone(), id));
+            }
+            id
+        } else {
+            0
+        };
+        return Ok((data, cid));
+    }
+    check_surface_limit(len)?;
+    if cbuf_cache.read_scratch.len() < len {
+        cbuf_cache.read_scratch.resize(len, 0);
+    }
+    let scratch_slice = cbuf_cache.read_scratch.get_mut(..len).unwrap_or_default();
+    scratch_slice.fill(0);
+    let data = if len <= INLINE_CBUF_CAP {
+        CbufData::from_slice(cbuf_cache.read_scratch.get(..len).unwrap_or_default())
+    } else {
+        cbuf_cache.alloc_shared_scratch_from_pool(len)
+    };
+    Ok((data, 0))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "fetches stage constant buffers from guest RAM, NativeRootTables, or GPU-dirty resident SSBOs"
@@ -3842,66 +3933,13 @@ fn fetch_stage_cbufs_cached(
                 .saturating_add(1)
                 .saturating_mul(16)
                 .max(16);
-            let bytes = if is_dynamic {
-                cbuf_cache.whole_cbuf_len(NativeRootTables::SIZE_BYTES as u64, min_bytes)
-            } else {
-                min_bytes
-            };
-            let min_usize = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
-                field: "max_surface_bytes",
-                actual: usize::MAX,
-                limit: DEFAULT_MAX_SURFACE_BYTES,
-            })?;
-            let len = min_usize.max(NativeRootTables::SIZE_BYTES);
-            let words_opt = native_root_tables.and_then(|rt| rt.data(cbuf.binding));
-            let rt_slot_idx =
-                usize::try_from(cbuf.binding.saturating_sub(NativeRootTables::FIRST_BANK)).ok();
-            if let Some(words) = words_opt
-                && let Some(slot_idx) = rt_slot_idx
-                && let Some((l, w, cached, cid)) = cbuf_cache
-                    .native_root_cache
-                    .get(slot_idx)
-                    .and_then(Option::as_ref)
-                && *l == len
-                && w == words
-            {
-                out.push((stage, cbuf.binding, cached.clone()));
-                out_ids.push(*cid);
-                continue;
-            }
-            check_surface_limit(len)?;
-            if cbuf_cache.read_scratch.len() < len {
-                cbuf_cache.read_scratch.resize(len, 0);
-            }
-            let scratch_slice = cbuf_cache.read_scratch.get_mut(..len).unwrap_or_default();
-            scratch_slice.fill(0);
-            if let Some(words) = words_opt {
-                for (dst, &w) in scratch_slice
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(words.iter())
-                {
-                    *dst = w.to_le_bytes();
-                }
-            }
-            let data = if len <= INLINE_CBUF_CAP {
-                CbufData::from_slice(cbuf_cache.read_scratch.get(..len).unwrap_or_default())
-            } else {
-                cbuf_cache.alloc_shared_scratch_from_pool(len)
-            };
-            let cid = if let Some(words) = words_opt
-                && let Some(slot_idx) = rt_slot_idx
-                && slot_idx < cbuf_cache.native_root_cache.len()
-            {
-                let id = cbuf_cache.alloc_id();
-                if let Some(slot) = cbuf_cache.native_root_cache.get_mut(slot_idx) {
-                    *slot = Some((len, *words, data.clone(), id));
-                }
-                id
-            } else {
-                0
-            };
+            let (data, cid) = fetch_native_root_table_cached(
+                cbuf_cache,
+                native_root_tables,
+                cbuf.binding,
+                is_dynamic,
+                min_bytes,
+            )?;
             out.push((stage, cbuf.binding, data));
             out_ids.push(cid);
             continue;
@@ -4222,9 +4260,15 @@ fn rollback_taken_cbufs_ahead(
     cbuf_ids: &mut Vec<u64>,
     found_slots: &mut [Option<Arc<viberden_gpu_core::maxwell::FoundConstants>>],
 ) -> bool {
-    for ((_, _, data), slot) in cbufs.drain(..).zip(found_slots.iter_mut()) {
-        if let CbufData::Found(arc, _) = data {
-            *slot = Some(arc);
+    let mut ahead_idx = 0usize;
+    for (_, binding, data) in cbufs.drain(..) {
+        if !NativeRootTables::is_bank(binding) {
+            if let CbufData::Found(arc, _) = data
+                && let Some(slot) = found_slots.get_mut(ahead_idx)
+            {
+                *slot = Some(arc);
+            }
+            ahead_idx = ahead_idx.saturating_add(1);
         }
     }
     cbuf_ids.clear();
@@ -4238,6 +4282,7 @@ fn rollback_taken_cbufs_ahead(
 #[inline]
 pub(super) fn try_take_precomputed_draw_cbufs_ahead(
     plan: &[PrecomputedDrawCbuf],
+    ahead_len: usize,
     matched_needs: &mut Option<(Arc<DrawConstantNeeds>, bool)>,
     cmd: &Maxwell3dDrawSnapshot,
     cur_mapping: (Option<u64>, Option<u64>),
@@ -4251,9 +4296,9 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
 ) -> bool {
     let n = plan.len();
     if n == 0
-        || ahead.found.len() != n
+        || ahead.found.len() != ahead_len
         || shared.mode() != viberden_policy::ConstantsAheadMode::On
-        || cur_mapping != (Some(ahead.mapping.0), Some(ahead.mapping.1))
+        || (ahead_len > 0 && cur_mapping != (Some(ahead.mapping.0), Some(ahead.mapping.1)))
     {
         return false;
     }
@@ -4267,13 +4312,17 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
     {
         true
     } else if needs_arc.is_zero_past_range == zero_past_range
-        && needs_arc.windows.len() == n
-        && plan.iter().zip(needs_arc.windows.iter()).all(|(p, w)| {
-            w.group == p.group
-                && w.slot == p.slot
-                && w.whole == p.whole
-                && w.declared == p.declared
-        })
+        && needs_arc.windows.len() == ahead_len
+        && plan
+            .iter()
+            .filter(|p| !p.is_root_table)
+            .zip(needs_arc.windows.iter())
+            .all(|(p, w)| {
+                w.group == p.group
+                    && w.slot == p.slot
+                    && w.whole == p.whole
+                    && w.declared == p.declared
+            })
     {
         *matched_needs = Some((Arc::clone(needs_arc), zero_past_range));
         true
@@ -4284,10 +4333,10 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
         return false;
     }
     let mut prechecked = [ConstantsAheadCheck::Unchecked; 32];
-    let Some(prechecked_slice) = prechecked.get_mut(..n) else {
+    let Some(prechecked_slice) = prechecked.get_mut(..ahead_len) else {
         return false;
     };
-    if !bus.verify_constants_ahead_batch(&ahead.found, prechecked_slice) {
+    if ahead_len > 0 && !bus.verify_constants_ahead_batch(&ahead.found, prechecked_slice) {
         return false;
     }
     cbufs.clear();
@@ -4299,16 +4348,38 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
     if cbuf_ids.capacity() < n {
         cbuf_ids.reserve(n);
     }
-    // Fuse validation and extraction into one pass over `ahead.found` so each `FoundConstants`
-    // metadata cache line is loaded once; the `<0.03%` miss path restores taken slots losslessly
-    // without atomic refcount churn on the 99.97% hit path.
+    // Fuse validation and extraction into one pass over `plan` (handling both memory-backed
+    // `ConstantsAhead` windows and Ampere `NativeRootTables` banks `24..=31`); the `<0.03%` miss
+    // path restores taken slots losslessly without atomic refcount churn on the 99.97% hit path.
     let mut compared = 0_u64;
+    let mut ahead_idx = 0usize;
     let mut all_ok = true;
-    for ((p, opt_f), &status) in plan
-        .iter()
-        .zip(ahead.found.iter_mut())
-        .zip(prechecked_slice.iter())
-    {
+    let native_root_tables = cmd.native_root_tables.as_deref();
+    for p in plan {
+        if p.is_root_table {
+            let Ok((data, cid)) = fetch_native_root_table_cached(
+                cbuf_cache,
+                native_root_tables,
+                u32::from(p.slot),
+                p.whole,
+                u64::from(p.declared).max(16),
+            ) else {
+                all_ok = false;
+                break;
+            };
+            cbufs.push((p.stage, u32::from(p.slot), data));
+            cbuf_ids.push(cid);
+            continue;
+        }
+        let Some(&status) = prechecked_slice.get(ahead_idx) else {
+            all_ok = false;
+            break;
+        };
+        let Some(opt_f) = ahead.found.get_mut(ahead_idx) else {
+            all_ok = false;
+            break;
+        };
+        ahead_idx = ahead_idx.saturating_add(1);
         if status == ConstantsAheadCheck::EqualBytes {
             compared = compared.saturating_add(1);
         } else if status != ConstantsAheadCheck::Clean {
@@ -4362,9 +4433,11 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
         return rollback_taken_cbufs_ahead(cbufs, cbuf_ids, &mut ahead.found);
     }
     ahead.found.clear();
-    cbuf_cache
-        .ahead_counters
-        .record_fast_batch(shared, n as u64, compared);
+    if ahead_len > 0 {
+        cbuf_cache
+            .ahead_counters
+            .record_fast_batch(shared, ahead_len as u64, compared);
+    }
     true
 }
 

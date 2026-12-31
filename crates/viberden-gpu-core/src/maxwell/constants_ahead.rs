@@ -1288,6 +1288,26 @@ impl Programs {
             is_ampere: state.is_ampere_shader,
         }
     }
+
+    fn of_delta(delta: &BackDrawDelta, program_region: u64) -> Self {
+        let (region, at) = if delta.gens.ampere_mode {
+            (
+                0,
+                delta
+                    .ampere_shader_addresses
+                    .map(|at| at.map(GpuVAddr::get)),
+            )
+        } else {
+            let at = delta.shader_offsets.map(|at| at.map(u64::from));
+            (program_region, at)
+        };
+        Self {
+            region,
+            at,
+            has_mesh: delta.mesh.is_some(),
+            is_ampere: delta.gens.ampere_mode,
+        }
+    }
 }
 
 /// The last draw of a channel, which the next one only tells the difference to.
@@ -1297,6 +1317,7 @@ struct LastDraw {
     executor: u64,
     bound: Box<Bound>,
     bound_gen: u64,
+    program_region: u64,
     programs: Option<u32>,
     /// Which copy each window had.
     copies: Vec<u32>,
@@ -1482,6 +1503,7 @@ impl ConstantsTracker {
                 executor,
                 bound: Box::new([[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]),
                 bound_gen: 0,
+                program_region: 0,
                 programs: None,
                 copies: Vec::new(),
             });
@@ -1497,6 +1519,7 @@ impl ConstantsTracker {
             *draw.bound = *base.state.const_buffers;
             draw.bound_gen = const_buffers_gen;
         }
+        draw.program_region = base.state.program_region.get();
         draw.programs = programs;
         self.state
             .look_up(draw, base.state_epoch, &mut base.ahead, shared, memory);
@@ -1533,6 +1556,10 @@ impl ConstantsTracker {
         let Some(draw) = self.draws.get_mut(at) else {
             return;
         };
+        if delta.shaders_changed {
+            let known = Programs::of_delta(delta, draw.program_region);
+            draw.programs = self.state.resolve_program(known);
+        }
         if !delta.const_buffer_updates.is_empty() {
             for &(stage, slot, binding) in &delta.const_buffer_updates {
                 if let Some(slot) = (draw.bound.get_mut(usize::from(stage)))

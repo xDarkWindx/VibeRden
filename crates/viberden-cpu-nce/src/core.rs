@@ -2,8 +2,8 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use viberden_cpu_interp::InterpA64;
 use viberden_host_mem::{FastmemArena, OsVmError};
@@ -14,6 +14,7 @@ use viberden_types::cpu::{
 };
 use viberden_types::{ByteLen, GuestVAddr};
 
+use crate::host_thread::HostThread;
 use crate::patch::{self, Exclusive};
 use crate::sys::{self, Stop};
 
@@ -54,6 +55,8 @@ pub struct NceCounters {
     exclusives: AtomicU64,
     /// Calls from other threads.
     calls: AtomicU64,
+    /// The thread that ran the core first.
+    host_thread: OnceLock<HostThread>,
 }
 
 /// The [`NceCounters`] of a core at one moment, or of several together.
@@ -68,6 +71,12 @@ pub struct NceStats {
 }
 
 impl NceCounters {
+    /// How the host treats the thread of this core, `None` as long as it has not run.
+    #[must_use]
+    pub fn host_thread(&self) -> Option<HostThread> {
+        self.host_thread.get().copied()
+    }
+
     #[must_use]
     pub fn stats(&self) -> NceStats {
         // Each is right by itself; together they may be from different moments.
@@ -291,6 +300,7 @@ impl<E: CpuEnv> CpuCore<E> for NceA64<E> {
                     Stop::Called
                 } else {
                     count(&self.counters.entries);
+                    (self.counters.host_thread).get_or_init(|| thread.host_thread());
                     thread.enter(&mut self.ctx)
                 };
                 self.running_on.0.store(0, Ordering::SeqCst);

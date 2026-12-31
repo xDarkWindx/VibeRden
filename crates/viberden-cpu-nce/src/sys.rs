@@ -16,6 +16,8 @@ use std::sync::OnceLock;
 
 use viberden_types::cpu::{CpuContext, Fpcr, Fpsr, Pstate};
 
+use crate::host_thread::HostThread;
+
 const SYS_SIGALTSTACK: c_long = 132;
 const SYS_RT_SIGACTION: c_long = 134;
 const SYS_RT_SIGPROCMASK: c_long = 135;
@@ -468,6 +470,7 @@ pub(crate) struct GuestThread {
     area: NonNull<Area>,
     id: i32,
     mask_before: u64,
+    host_thread: HostThread,
 }
 
 impl fmt::Debug for GuestThread {
@@ -500,6 +503,7 @@ impl GuestThread {
             area,
             id: thread_id(),
             mask_before: 0,
+            host_thread: HostThread::of_this_core(),
         };
         let stack = AltStack {
             start,
@@ -531,6 +535,10 @@ impl GuestThread {
 
     pub(crate) const fn id(&self) -> i32 {
         self.id
+    }
+
+    pub(crate) const fn host_thread(&self) -> HostThread {
+        self.host_thread
     }
 
     /// Runs the guest from the registers in `ctx` until something stops it, and leaves them there.

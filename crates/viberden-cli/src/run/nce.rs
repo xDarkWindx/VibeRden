@@ -78,6 +78,9 @@ pub(super) fn run(
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     let stats: NceStats = counters.iter().map(|core| core.stats()).sum();
+    let host_threads: Vec<_> = (counters.iter().filter_map(|core| core.host_thread()))
+        .map(|thread| format!("[{thread}]"))
+        .collect();
     if let Some(log) = log
         && let Ok(mut log) = log.lock()
     {
@@ -90,7 +93,8 @@ pub(super) fn run(
             calls,
         } = stats;
         log.write_config_line(&format!(
-            "[Stop] nce: entries={entries} code_pieces={code_pieces} traps={traps} accesses={accesses} exclusives={exclusives} calls={calls}"
+            "[Stop] nce: entries={entries} code_pieces={code_pieces} traps={traps} accesses={accesses} exclusives={exclusives} calls={calls} host_threads={}",
+            host_threads.join(" ")
         ))?;
     }
     let ((report, gpu_exec_diag, service_diag), fastmem_diag, producer_access_diag) = outcome?;

@@ -18,6 +18,11 @@ mod core;
     target_arch = "aarch64",
     any(target_os = "linux", target_os = "android")
 ))]
+mod host_thread;
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
 mod sys;
 
 #[cfg(all(
@@ -25,3 +30,8 @@ mod sys;
     any(target_os = "linux", target_os = "android")
 ))]
 pub use crate::core::{NceA64, NceCounters, NceStats};
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+pub use crate::host_thread::HostThread;

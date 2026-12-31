@@ -1,6 +1,7 @@
 //! Decoded texture cache and its page epochs.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_gpu_core::GpuVAddrRange;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
@@ -8,7 +9,7 @@ use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_policy::GpuResidencyMode;
 use viberden_types::{
     ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT,
-    REGION_WRITE_EPOCH_SHIFT,
+    REGION_WRITE_EPOCH_SHIFT, SUBREGION_ARMED_EPOCH_PAGE_SHIFT,
 };
 
 use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode, WatchedHeapRange};
@@ -48,14 +49,71 @@ pub(super) fn read_armed_region_epoch(bus: &dyn GpuMemoryBus, reg: usize) -> Opt
         .or_else(|| bus.physical_region_write_epoch(reg))
 }
 
-/// Per-2 MiB physical region epochs backed by `GpuMemoryBus::physical_region_armed_invalidation_epoch`
-/// (falling back to `physical_region_write_epoch` when armed tracking is unavailable).
+/// Granularity of the dirty indices produced by [`ArmedRegionEpochs::collect_dirty_scope_with_updates`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirtyEpochScope {
+    /// Dirty 2 MiB region indices (`page >> 9`).
+    Regions,
+    /// Dirty 64 KiB sub-region indices (`page >> 4`, sorted ascending).
+    SubRegions,
+}
+
+/// Shift between a 2 MiB coarse region (`page >> 9`) and a 64 KiB sub-region (`page >> 4`).
+const SUBREGIONS_PER_REGION_SHIFT: u32 =
+    REGION_WRITE_EPOCH_PAGE_SHIFT - SUBREGION_ARMED_EPOCH_PAGE_SHIFT;
+
+#[derive(Default)]
+enum ArmedEpochsInner {
+    #[default]
+    None,
+    /// Coarse 2 MiB fallback (used by `from_region_indices` and buses without 64 KiB epochs).
+    Legacy(RegionEpochs),
+    /// Single 64 KiB sub-region (`<= 64 KiB` resource: 1 inline `AtomicU32` load, zero heap alloc).
+    SubOne(usize, u32),
+    /// Multiple 64 KiB sub-regions all inside ONE 2 MiB region (`<= 2 MiB` resource):
+    /// clean hits execute 1 inline `AtomicU64` load (zero heap deref), refined by sorted 64 KiB
+    /// `subs` ONLY when that 2 MiB region actually advances (settling `reg_ep` inline even via `&self`).
+    OneRegWithSubs {
+        reg: usize,
+        reg_ep: AtomicU64,
+        subs: Box<[(usize, u32)]>,
+    },
+    /// Multi-region (`> 2 MiB` resource): coarse 2 MiB `regs` checked first in O(regions) on clean
+    /// hits, refined by sorted 64 KiB `subs` ONLY for dirty 2 MiB regions.
+    TwoLevel {
+        regs: Box<[(usize, u64)]>,
+        subs: Box<[(usize, u32)]>,
+    },
+}
+
+impl Clone for ArmedEpochsInner {
+    fn clone(&self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Legacy(r) => Self::Legacy(r.clone()),
+            Self::SubOne(s, ep) => Self::SubOne(*s, *ep),
+            Self::OneRegWithSubs { reg, reg_ep, subs } => Self::OneRegWithSubs {
+                reg: *reg,
+                reg_ep: AtomicU64::new(reg_ep.load(Ordering::Relaxed)),
+                subs: subs.clone(),
+            },
+            Self::TwoLevel { regs, subs } => Self::TwoLevel {
+                regs: regs.clone(),
+                subs: subs.clone(),
+            },
+        }
+    }
+}
+
+/// Per-64 KiB sub-region (with coarse 2 MiB top level for > 1 MiB entries) armed-invalidation
+/// epoch snapshot backed by `GpuMemoryBus::physical_subregion_armed_invalidation_epoch` and
+/// `physical_region_armed_invalidation_epoch` (falling back to 2 MiB epochs when unsupported).
 ///
 /// Sound for any range whose `page_stamps` were strictly RO-`Armed` at capture time: writes to
-/// unarmed (`Quiet`/`Volatile`/hot) pages in the same 2 MiB region and armed disarms in other
-/// regions never invalidate this snapshot.
+/// unarmed (`Quiet`/`Volatile`/hot) pages and armed disarms in other 64 KiB sub-regions never
+/// invalidate this snapshot.
 #[derive(Clone, Default)]
-pub(super) struct ArmedRegionEpochs(RegionEpochs);
+pub(super) struct ArmedRegionEpochs(ArmedEpochsInner);
 
 /// How many writes had begun when a check of pages did.
 #[derive(Debug, Clone, Copy)]
@@ -90,19 +148,35 @@ impl ArmedRegionEpochs {
     /// since then nobody knows whether the check saw it, so the next one looks at the pages again.
     pub(super) fn follow(&mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) {
         if !self.refresh_in_place(bus) || !seen.nobody_wrote_watched_pages(bus) {
-            self.0.expire();
+            self.expire();
         }
     }
 
     /// The same for numbers that were just read.
     pub(super) fn read_since(mut self, seen: WritesSeen, bus: &dyn GpuMemoryBus) -> Self {
         if !seen.nobody_wrote_watched_pages(bus) {
-            self.0.expire();
+            self.expire();
         }
         self
     }
 
-    pub(super) const NONE: Self = Self(RegionEpochs::None);
+    fn expire(&mut self) {
+        match &mut self.0 {
+            ArmedEpochsInner::None => {}
+            ArmedEpochsInner::Legacy(inner) => inner.expire(),
+            ArmedEpochsInner::SubOne(_, ep) => *ep = u32::MAX,
+            ArmedEpochsInner::OneRegWithSubs { reg_ep, subs, .. } => {
+                *reg_ep.get_mut() = u64::MAX;
+                subs.iter_mut().for_each(|(_, ep)| *ep = u32::MAX);
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                regs.iter_mut().for_each(|(_, ep)| *ep = u64::MAX);
+                subs.iter_mut().for_each(|(_, ep)| *ep = u32::MAX);
+            }
+        }
+    }
+
+    pub(super) const NONE: Self = Self(ArmedEpochsInner::None);
 
     pub(super) fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
         Self::capture_from_slices(bus, &[stamps])
@@ -145,12 +219,14 @@ impl ArmedRegionEpochs {
                 };
                 pairs.push((reg, ep));
             }
-            return Self(RegionEpochs::Many(pairs.into_boxed_slice()));
+            return Self(ArmedEpochsInner::Legacy(RegionEpochs::Many(
+                pairs.into_boxed_slice(),
+            )));
         }
         match len {
             0 => Self::NONE,
             1 => read_armed_region_epoch(bus, regs[0])
-                .map_or(Self::NONE, |ep| Self(RegionEpochs::One(regs[0], ep))),
+                .map_or(Self::NONE, |ep| Self(ArmedEpochsInner::Legacy(RegionEpochs::One(regs[0], ep)))),
             _ => {
                 let mut pairs = Vec::with_capacity(len);
                 for &reg in regs.iter().take(len) {
@@ -159,12 +235,129 @@ impl ArmedRegionEpochs {
                     };
                     pairs.push((reg, ep));
                 }
-                Self(RegionEpochs::Many(pairs.into_boxed_slice()))
+                Self(ArmedEpochsInner::Legacy(RegionEpochs::Many(
+                    pairs.into_boxed_slice(),
+                )))
             }
         }
     }
 
     pub(super) fn capture_from_slices(
+        bus: &dyn GpuMemoryBus,
+        stamp_slices: &[&[(PageIndex, ContentEpoch)]],
+    ) -> Self {
+        if bus.physical_subregion_armed_invalidation_epoch(0).is_some() {
+            let mut subs = [0usize; 64];
+            let mut len = 0usize;
+            let mut is_sorted = true;
+            let mut overflow: Vec<usize> = Vec::new();
+            for &stamps in stamp_slices {
+                for &(page, _) in stamps {
+                    let Ok(sub) = usize::try_from(page.get() >> SUBREGION_ARMED_EPOCH_PAGE_SHIFT)
+                    else {
+                        return Self::NONE;
+                    };
+                    if !overflow.is_empty() {
+                        if overflow.last() != Some(&sub) {
+                            overflow.push(sub);
+                        }
+                        continue;
+                    }
+                    if let Some(&last) = subs.get(..len).and_then(<[usize]>::last) {
+                        if sub == last {
+                            continue;
+                        }
+                        if sub < last {
+                            is_sorted = false;
+                            if subs.get(..len).unwrap_or(&subs).contains(&sub) {
+                                continue;
+                            }
+                        } else if !is_sorted && subs.get(..len).unwrap_or(&subs).contains(&sub) {
+                            continue;
+                        }
+                    }
+                    if let Some(slot) = subs.get_mut(len) {
+                        *slot = sub;
+                        len = len.saturating_add(1);
+                    } else {
+                        overflow.reserve(256);
+                        overflow.extend_from_slice(&subs);
+                        overflow.push(sub);
+                    }
+                }
+            }
+            if !overflow.is_empty() {
+                overflow.sort_unstable();
+                overflow.dedup();
+                return Self::capture_two_level(bus, &overflow);
+            }
+            if !is_sorted
+                && let Some(slice) = subs.get_mut(..len)
+            {
+                slice.sort_unstable();
+            }
+            return match len {
+                0 => Self::NONE,
+                1 => bus
+                    .physical_subregion_armed_invalidation_epoch(subs[0])
+                    .map_or(Self::NONE, |ep| Self(ArmedEpochsInner::SubOne(subs[0], ep))),
+                _ => Self::capture_two_level(bus, subs.get(..len).unwrap_or(&subs)),
+            };
+        }
+        Self::capture_legacy_2mib(bus, stamp_slices)
+    }
+
+    /// Captures `OneRegWithSubs` (1 coarse 2 MiB region) or `TwoLevel` (2+ coarse 2 MiB regions)
+    /// from sorted, deduplicated 64 KiB `sorted_subs`.
+    /// Reads coarse 2 MiB epochs FIRST and fine 64 KiB epochs SECOND so `HostMemory`'s
+    /// `Release(sub) -> Release(reg)` ordering never loses a concurrent invalidation.
+    fn capture_two_level(bus: &dyn GpuMemoryBus, sorted_subs: &[usize]) -> Self {
+        let (Some(&first_sub), Some(&last_sub)) = (sorted_subs.first(), sorted_subs.last()) else {
+            return Self::NONE;
+        };
+        let first_reg = first_sub >> SUBREGIONS_PER_REGION_SHIFT;
+        let last_reg = last_sub >> SUBREGIONS_PER_REGION_SHIFT;
+        if first_reg == last_reg {
+            let Some(reg_ep) = bus.physical_region_armed_invalidation_epoch(first_reg) else {
+                return Self::NONE;
+            };
+            let mut subs: Vec<(usize, u32)> = Vec::with_capacity(sorted_subs.len());
+            for &sub in sorted_subs {
+                let Some(ep) = bus.physical_subregion_armed_invalidation_epoch(sub) else {
+                    return Self::NONE;
+                };
+                subs.push((sub, ep));
+            }
+            return Self(ArmedEpochsInner::OneRegWithSubs {
+                reg: first_reg,
+                reg_ep: AtomicU64::new(reg_ep),
+                subs: subs.into_boxed_slice(),
+            });
+        }
+        let mut regs: Vec<(usize, u64)> = Vec::new();
+        for &sub in sorted_subs {
+            let reg = sub >> SUBREGIONS_PER_REGION_SHIFT;
+            if regs.last().is_none_or(|&(last_r, _)| last_r != reg) {
+                let Some(ep) = bus.physical_region_armed_invalidation_epoch(reg) else {
+                    return Self::NONE;
+                };
+                regs.push((reg, ep));
+            }
+        }
+        let mut subs: Vec<(usize, u32)> = Vec::with_capacity(sorted_subs.len());
+        for &sub in sorted_subs {
+            let Some(ep) = bus.physical_subregion_armed_invalidation_epoch(sub) else {
+                return Self::NONE;
+            };
+            subs.push((sub, ep));
+        }
+        Self(ArmedEpochsInner::TwoLevel {
+            regs: regs.into_boxed_slice(),
+            subs: subs.into_boxed_slice(),
+        })
+    }
+
+    fn capture_legacy_2mib(
         bus: &dyn GpuMemoryBus,
         stamp_slices: &[&[(PageIndex, ContentEpoch)]],
     ) -> Self {
@@ -220,12 +413,14 @@ impl ArmedRegionEpochs {
                 };
                 pairs.push((reg, ep));
             }
-            return Self(RegionEpochs::Many(pairs.into_boxed_slice()));
+            return Self(ArmedEpochsInner::Legacy(RegionEpochs::Many(
+                pairs.into_boxed_slice(),
+            )));
         }
         match len {
             0 => Self::NONE,
             1 => read_armed_region_epoch(bus, regs[0])
-                .map_or(Self::NONE, |ep| Self(RegionEpochs::One(regs[0], ep))),
+                .map_or(Self::NONE, |ep| Self(ArmedEpochsInner::Legacy(RegionEpochs::One(regs[0], ep)))),
             _ => {
                 let mut pairs = Vec::with_capacity(len);
                 for &reg in regs.iter().take(len) {
@@ -234,22 +429,30 @@ impl ArmedRegionEpochs {
                     };
                     pairs.push((reg, ep));
                 }
-                Self(RegionEpochs::Many(pairs.into_boxed_slice()))
+                Self(ArmedEpochsInner::Legacy(RegionEpochs::Many(
+                    pairs.into_boxed_slice(),
+                )))
             }
         }
     }
 
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        matches!(
+            self.0,
+            ArmedEpochsInner::None | ArmedEpochsInner::Legacy(RegionEpochs::None)
+        )
     }
 
     #[inline]
     pub(super) fn is_valid(&self, bus: &dyn GpuMemoryBus) -> bool {
         match &self.0 {
-            RegionEpochs::None => false,
-            RegionEpochs::One(reg, ep) => read_armed_region_epoch(bus, *reg) == Some(*ep),
-            RegionEpochs::Many(pairs) => {
+            ArmedEpochsInner::None => false,
+            ArmedEpochsInner::Legacy(RegionEpochs::None) => false,
+            ArmedEpochsInner::Legacy(RegionEpochs::One(reg, ep)) => {
+                read_armed_region_epoch(bus, *reg) == Some(*ep)
+            }
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
                 if pairs.len() > 2
                     && let Some(ok) = bus.all_physical_region_armed_epochs_match(pairs)
                 {
@@ -259,13 +462,93 @@ impl ArmedRegionEpochs {
                     .iter()
                     .all(|&(reg, ep)| read_armed_region_epoch(bus, reg) == Some(ep))
             }
+            ArmedEpochsInner::SubOne(sub, ep) => {
+                bus.physical_subregion_armed_invalidation_epoch(*sub) == Some(*ep)
+            }
+            ArmedEpochsInner::OneRegWithSubs { reg, reg_ep, subs } => {
+                let Some(cur_reg) = bus.physical_region_armed_invalidation_epoch(*reg) else {
+                    return false;
+                };
+                if cur_reg == reg_ep.load(Ordering::Relaxed) {
+                    return true;
+                }
+                let ok = if subs.len() > 2 {
+                    bus.all_physical_subregion_armed_epochs_match(subs) == Some(true)
+                } else {
+                    subs.iter()
+                        .all(|&(s, ep)| bus.physical_subregion_armed_invalidation_epoch(s) == Some(ep))
+                };
+                if ok {
+                    // Safe: `cur_reg` was loaded with Acquire BEFORE checking `subs` with Acquire,
+                    // and `HostMemory` stores `subs` with Release BEFORE storing `regs` with Release.
+                    reg_ep.store(cur_reg, Ordering::Relaxed);
+                }
+                ok
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                if bus.all_physical_region_armed_epochs_match(regs) == Some(true) {
+                    return true;
+                }
+                for &(reg, reg_ep) in regs.iter() {
+                    let Some(cur_reg) = bus.physical_region_armed_invalidation_epoch(reg) else {
+                        return false;
+                    };
+                    if cur_reg == reg_ep {
+                        continue;
+                    }
+                    let sub_lo = reg << SUBREGIONS_PER_REGION_SHIFT;
+                    let sub_hi = reg.saturating_add(1) << SUBREGIONS_PER_REGION_SHIFT;
+                    let lo = subs.partition_point(|&(s, _)| s < sub_lo);
+                    let hi = subs.partition_point(|&(s, _)| s < sub_hi);
+                    if let Some(slice) = subs.get(lo..hi)
+                        && bus.all_physical_subregion_armed_epochs_match(slice) != Some(true)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
         }
+    }
+
+    /// Like [`Self::is_valid`], also advancing coarse 2 MiB `TwoLevel` region epochs in place when
+    /// an unrelated 64 KiB sub-region inside the same 2 MiB block caused the coarse bump.
+    #[inline]
+    pub(super) fn is_valid_or_settle(&mut self, bus: &dyn GpuMemoryBus) -> bool {
+        let ArmedEpochsInner::TwoLevel { regs, subs } = &mut self.0 else {
+            return self.is_valid(bus);
+        };
+        if bus.all_physical_region_armed_epochs_match(regs) == Some(true) {
+            return true;
+        }
+        for (reg, reg_ep) in regs.iter_mut() {
+            let Some(cur_reg) = bus.physical_region_armed_invalidation_epoch(*reg) else {
+                return false;
+            };
+            if cur_reg == *reg_ep {
+                continue;
+            }
+            let sub_lo = *reg << SUBREGIONS_PER_REGION_SHIFT;
+            let sub_hi = reg.saturating_add(1) << SUBREGIONS_PER_REGION_SHIFT;
+            let lo = subs.partition_point(|&(s, _)| s < sub_lo);
+            let hi = subs.partition_point(|&(s, _)| s < sub_hi);
+            if let Some(slice) = subs.get(lo..hi)
+                && bus.all_physical_subregion_armed_epochs_match(slice) != Some(true)
+            {
+                return false;
+            }
+            // Safe: `cur_reg` was loaded with Acquire BEFORE checking `subs` with Acquire, and
+            // `HostMemory` stores `subs` with Release BEFORE storing `regs` with Release.
+            *reg_ep = cur_reg;
+        }
+        true
     }
 
     pub(super) fn refresh_in_place(&mut self, bus: &dyn GpuMemoryBus) -> bool {
         match &mut self.0 {
-            RegionEpochs::None => false,
-            RegionEpochs::One(reg, ep) => {
+            ArmedEpochsInner::None => false,
+            ArmedEpochsInner::Legacy(RegionEpochs::None) => false,
+            ArmedEpochsInner::Legacy(RegionEpochs::One(reg, ep)) => {
                 if let Some(cur) = read_armed_region_epoch(bus, *reg) {
                     *ep = cur;
                     true
@@ -273,9 +556,46 @@ impl ArmedRegionEpochs {
                     false
                 }
             }
-            RegionEpochs::Many(pairs) => {
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
                 for (reg, ep) in pairs.iter_mut() {
                     let Some(cur) = read_armed_region_epoch(bus, *reg) else {
+                        return false;
+                    };
+                    *ep = cur;
+                }
+                true
+            }
+            ArmedEpochsInner::SubOne(sub, ep) => {
+                if let Some(cur) = bus.physical_subregion_armed_invalidation_epoch(*sub) {
+                    *ep = cur;
+                    true
+                } else {
+                    false
+                }
+            }
+            ArmedEpochsInner::OneRegWithSubs { reg, reg_ep, subs } => {
+                let Some(cur_reg) = bus.physical_region_armed_invalidation_epoch(*reg) else {
+                    return false;
+                };
+                *reg_ep.get_mut() = cur_reg;
+                for (sub, ep) in subs.iter_mut() {
+                    let Some(cur) = bus.physical_subregion_armed_invalidation_epoch(*sub) else {
+                        return false;
+                    };
+                    *ep = cur;
+                }
+                true
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                // Read coarse 2 MiB epochs FIRST, fine 64 KiB epochs SECOND.
+                for (reg, ep) in regs.iter_mut() {
+                    let Some(cur) = bus.physical_region_armed_invalidation_epoch(*reg) else {
+                        return false;
+                    };
+                    *ep = cur;
+                }
+                for (sub, ep) in subs.iter_mut() {
+                    let Some(cur) = bus.physical_subregion_armed_invalidation_epoch(*sub) else {
                         return false;
                     };
                     *ep = cur;
@@ -285,10 +605,15 @@ impl ArmedRegionEpochs {
         }
     }
 
-    pub(super) fn update_regions(&mut self, bus: &dyn GpuMemoryBus, regions: &[usize]) -> bool {
+    pub(super) fn update_regions(
+        &mut self,
+        bus: &dyn GpuMemoryBus,
+        regions: &[usize],
+        subregions: &[usize],
+    ) -> bool {
         match &mut self.0 {
-            RegionEpochs::None => false,
-            RegionEpochs::One(reg, ep) => {
+            ArmedEpochsInner::None | ArmedEpochsInner::Legacy(RegionEpochs::None) => false,
+            ArmedEpochsInner::Legacy(RegionEpochs::One(reg, ep)) => {
                 if regions.contains(reg) {
                     if let Some(cur) = read_armed_region_epoch(bus, *reg) {
                         *ep = cur;
@@ -299,7 +624,7 @@ impl ArmedRegionEpochs {
                 }
                 true
             }
-            RegionEpochs::Many(pairs) => {
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
                 for &target in regions {
                     if let Some((_, ep)) = pairs.iter_mut().find(|(r, _)| *r == target) {
                         if let Some(cur) = read_armed_region_epoch(bus, target) {
@@ -312,18 +637,81 @@ impl ArmedRegionEpochs {
                 }
                 true
             }
+            ArmedEpochsInner::SubOne(sub, ep) => {
+                if subregions.contains(sub) {
+                    if let Some(cur) = bus.physical_subregion_armed_invalidation_epoch(*sub) {
+                        *ep = cur;
+                    } else {
+                        *ep = u32::MAX;
+                        return false;
+                    }
+                }
+                true
+            }
+            ArmedEpochsInner::OneRegWithSubs { reg, reg_ep, subs } => {
+                if regions.contains(reg) {
+                    if let Some(cur) = bus.physical_region_armed_invalidation_epoch(*reg) {
+                        *reg_ep.get_mut() = cur;
+                    } else {
+                        *reg_ep.get_mut() = u64::MAX;
+                        return false;
+                    }
+                }
+                for &target in subregions {
+                    if let Ok(idx) = subs.binary_search_by_key(&target, |&(s, _)| s)
+                        && let Some((_, ep)) = subs.get_mut(idx)
+                    {
+                        if let Some(cur) = bus.physical_subregion_armed_invalidation_epoch(target) {
+                            *ep = cur;
+                        } else {
+                            *ep = u32::MAX;
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                for &target in regions {
+                    if let Ok(idx) = regs.binary_search_by_key(&target, |&(r, _)| r)
+                        && let Some((_, ep)) = regs.get_mut(idx)
+                    {
+                        if let Some(cur) = bus.physical_region_armed_invalidation_epoch(target) {
+                            *ep = cur;
+                        } else {
+                            *ep = u64::MAX;
+                            return false;
+                        }
+                    }
+                }
+                for &target in subregions {
+                    if let Ok(idx) = subs.binary_search_by_key(&target, |&(s, _)| s)
+                        && let Some((_, ep)) = subs.get_mut(idx)
+                    {
+                        if let Some(cur) = bus.physical_subregion_armed_invalidation_epoch(target) {
+                            *ep = cur;
+                        } else {
+                            *ep = u32::MAX;
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
         }
     }
 
-    /// Advances each tracked region in `transitions` `(reg, pre_ep, post_ep)` whose saved epoch
-    /// equals `pre_ep` directly to `post_ep`. Returns `(any_changed, all_matched)`: `all_matched`
-    /// is `true` iff `self` is non-empty and every tracked region appearing in `transitions`
-    /// matched `pre_ep`.
-    pub(super) fn advance_exact_transitions(&mut self, transitions: &[(usize, u64, u64)]) -> (bool, bool) {
+    /// Advances each tracked region/sub-region whose saved epoch equals its pre-mark epoch
+    /// directly to its post-mark epoch. Returns `(any_changed, all_matched)`.
+    pub(super) fn advance_exact_transitions(
+        &mut self,
+        reg_transitions: &[(usize, u64, u64)],
+        sub_transitions: &[(usize, u32, u32)],
+    ) -> (bool, bool) {
         match &mut self.0 {
-            RegionEpochs::None => (false, false),
-            RegionEpochs::One(reg, ep) => {
-                for &(t_reg, pre_ep, post_ep) in transitions {
+            ArmedEpochsInner::None | ArmedEpochsInner::Legacy(RegionEpochs::None) => (false, false),
+            ArmedEpochsInner::Legacy(RegionEpochs::One(reg, ep)) => {
+                for &(t_reg, pre_ep, post_ep) in reg_transitions {
                     if t_reg == *reg {
                         if *ep == pre_ep {
                             let changed = *ep != post_ep;
@@ -335,10 +723,10 @@ impl ArmedRegionEpochs {
                 }
                 (false, true)
             }
-            RegionEpochs::Many(pairs) => {
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
                 let mut any_changed = false;
                 let mut all_matched = true;
-                for &(t_reg, pre_ep, post_ep) in transitions {
+                for &(t_reg, pre_ep, post_ep) in reg_transitions {
                     if let Some((_, ep)) = pairs.iter_mut().find(|(r, _)| *r == t_reg) {
                         if *ep == pre_ep {
                             if *ep != post_ep {
@@ -352,75 +740,284 @@ impl ArmedRegionEpochs {
                 }
                 (any_changed, all_matched)
             }
+            ArmedEpochsInner::SubOne(sub, ep) => {
+                if sub_transitions.is_empty() {
+                    return (false, false);
+                }
+                for &(t_sub, pre_ep, post_ep) in sub_transitions {
+                    if t_sub == *sub {
+                        if *ep == pre_ep {
+                            let changed = *ep != post_ep;
+                            *ep = post_ep;
+                            return (changed, true);
+                        }
+                        return (false, false);
+                    }
+                }
+                (false, true)
+            }
+            ArmedEpochsInner::OneRegWithSubs { reg, reg_ep, subs } => {
+                if sub_transitions.is_empty() {
+                    return (false, false);
+                }
+                let mut any_changed = false;
+                let mut all_subs_matched = true;
+                for &(t_sub, pre_ep, post_ep) in sub_transitions {
+                    if let Ok(idx) = subs.binary_search_by_key(&t_sub, |&(s, _)| s)
+                        && let Some((_, ep)) = subs.get_mut(idx)
+                    {
+                        if *ep == pre_ep {
+                            if *ep != post_ep {
+                                *ep = post_ep;
+                                any_changed = true;
+                            }
+                        } else {
+                            all_subs_matched = false;
+                        }
+                    }
+                }
+                let ep_slot = reg_ep.get_mut();
+                for &(t_reg, pre_ep, post_ep) in reg_transitions {
+                    if t_reg == *reg && *ep_slot == pre_ep && *ep_slot != post_ep {
+                        *ep_slot = post_ep;
+                        any_changed = true;
+                    }
+                }
+                (any_changed, all_subs_matched)
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                if sub_transitions.is_empty() {
+                    return (false, false);
+                }
+                let mut any_changed = false;
+                let mut all_subs_matched = true;
+                for &(t_sub, pre_ep, post_ep) in sub_transitions {
+                    if let Ok(idx) = subs.binary_search_by_key(&t_sub, |&(s, _)| s)
+                        && let Some((_, ep)) = subs.get_mut(idx)
+                    {
+                        if *ep == pre_ep {
+                            if *ep != post_ep {
+                                *ep = post_ep;
+                                any_changed = true;
+                            }
+                        } else {
+                            all_subs_matched = false;
+                        }
+                    }
+                }
+                // Opportunistically advance coarse 2 MiB epochs when they also matched `pre_r`;
+                // an unrelated sub-region bump in the same 2 MiB block leaves `regs[r]` un-advanced
+                // and does not fail `all_subs_matched` (`is_valid_or_settle` settles it in O(1)).
+                for &(t_reg, pre_ep, post_ep) in reg_transitions {
+                    if let Ok(idx) = regs.binary_search_by_key(&t_reg, |&(r, _)| r)
+                        && let Some((_, ep)) = regs.get_mut(idx)
+                        && *ep == pre_ep
+                        && *ep != post_ep
+                    {
+                        *ep = post_ep;
+                        any_changed = true;
+                    }
+                }
+                (any_changed, all_subs_matched)
+            }
         }
     }
 
-    pub(super) fn expire_regions(&mut self, regions: &[usize]) {
+    pub(super) fn expire_regions(&mut self, regions: &[usize], subregions: &[usize]) {
         match &mut self.0 {
-            RegionEpochs::None => {}
-            RegionEpochs::One(reg, ep) => {
+            ArmedEpochsInner::None | ArmedEpochsInner::Legacy(RegionEpochs::None) => {}
+            ArmedEpochsInner::Legacy(RegionEpochs::One(reg, ep)) => {
                 if regions.contains(reg) {
                     *ep = u64::MAX;
                 }
             }
-            RegionEpochs::Many(pairs) => {
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
                 for (reg, ep) in pairs.iter_mut() {
                     if regions.contains(reg) {
                         *ep = u64::MAX;
                     }
                 }
             }
-        }
-    }
-
-    pub(super) fn collect_dirty_regions_with_updates(
-        &self,
-        bus: &dyn GpuMemoryBus,
-        out_regs: &mut Vec<usize>,
-        out_updates: &mut Vec<(usize, u64)>,
-    ) -> bool {
-        out_regs.clear();
-        out_updates.clear();
-        match &self.0 {
-            RegionEpochs::None => false,
-            RegionEpochs::One(reg, ep) => {
-                let Some(cur) = read_armed_region_epoch(bus, *reg) else {
-                    return false;
-                };
-                if cur != *ep {
-                    out_regs.push(*reg);
-                    out_updates.push((0, cur));
+            ArmedEpochsInner::SubOne(sub, ep) => {
+                if subregions.contains(sub) {
+                    *ep = u32::MAX;
                 }
-                true
             }
-            RegionEpochs::Many(pairs) => {
-                for (pair_idx, &(reg, ep)) in pairs.iter().enumerate() {
-                    let Some(cur) = read_armed_region_epoch(bus, reg) else {
-                        out_regs.clear();
-                        out_updates.clear();
-                        return false;
-                    };
-                    if cur != ep {
-                        out_regs.push(reg);
-                        out_updates.push((pair_idx, cur));
+            ArmedEpochsInner::OneRegWithSubs { reg, reg_ep, subs } => {
+                if regions.contains(reg) {
+                    *reg_ep.get_mut() = u64::MAX;
+                }
+                for &target in subregions {
+                    if let Ok(idx) = subs.binary_search_by_key(&target, |&(s, _)| s)
+                        && let Some((_, ep)) = subs.get_mut(idx)
+                    {
+                        *ep = u32::MAX;
                     }
                 }
-                true
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                for &target in regions {
+                    if let Ok(idx) = regs.binary_search_by_key(&target, |&(r, _)| r)
+                        && let Some((_, ep)) = regs.get_mut(idx)
+                    {
+                        *ep = u64::MAX;
+                    }
+                }
+                for &target in subregions {
+                    if let Ok(idx) = subs.binary_search_by_key(&target, |&(s, _)| s)
+                        && let Some((_, ep)) = subs.get_mut(idx)
+                    {
+                        *ep = u32::MAX;
+                    }
+                }
             }
         }
     }
 
-    pub(super) fn apply_dirty_updates(&mut self, updates: &[(usize, u64)]) {
+    /// Collects dirty region or 64 KiB sub-region indices into `out_dirty` together with pre-scan
+    /// epoch updates into `out_reg_updates` / `out_sub_updates`. Returns `None` when empty or the
+    /// bus does not expose the tracked epochs.
+    pub(super) fn collect_dirty_scope_with_updates(
+        &self,
+        bus: &dyn GpuMemoryBus,
+        out_dirty: &mut Vec<usize>,
+        out_reg_updates: &mut Vec<(usize, u64)>,
+        out_sub_updates: &mut Vec<(usize, u32)>,
+    ) -> Option<DirtyEpochScope> {
+        out_dirty.clear();
+        out_reg_updates.clear();
+        out_sub_updates.clear();
+        match &self.0 {
+            ArmedEpochsInner::None | ArmedEpochsInner::Legacy(RegionEpochs::None) => None,
+            ArmedEpochsInner::Legacy(RegionEpochs::One(reg, ep)) => {
+                let cur = read_armed_region_epoch(bus, *reg)?;
+                if cur != *ep {
+                    out_dirty.push(*reg);
+                    out_reg_updates.push((0, cur));
+                }
+                Some(DirtyEpochScope::Regions)
+            }
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
+                for (pair_idx, &(reg, ep)) in pairs.iter().enumerate() {
+                    let Some(cur) = read_armed_region_epoch(bus, reg) else {
+                        out_dirty.clear();
+                        out_reg_updates.clear();
+                        return None;
+                    };
+                    if cur != ep {
+                        out_dirty.push(reg);
+                        out_reg_updates.push((pair_idx, cur));
+                    }
+                }
+                Some(DirtyEpochScope::Regions)
+            }
+            ArmedEpochsInner::SubOne(sub, ep) => {
+                let cur = bus.physical_subregion_armed_invalidation_epoch(*sub)?;
+                if cur != *ep {
+                    out_dirty.push(*sub);
+                    out_sub_updates.push((0, cur));
+                }
+                Some(DirtyEpochScope::SubRegions)
+            }
+            ArmedEpochsInner::OneRegWithSubs { reg, reg_ep, subs } => {
+                let cur_reg = bus.physical_region_armed_invalidation_epoch(*reg)?;
+                if cur_reg == reg_ep.load(Ordering::Relaxed) {
+                    return Some(DirtyEpochScope::SubRegions);
+                }
+                out_reg_updates.push((0, cur_reg));
+                for (pair_idx, &(sub, ep)) in subs.iter().enumerate() {
+                    let Some(cur) = bus.physical_subregion_armed_invalidation_epoch(sub) else {
+                        out_dirty.clear();
+                        out_reg_updates.clear();
+                        out_sub_updates.clear();
+                        return None;
+                    };
+                    if cur != ep {
+                        out_dirty.push(sub);
+                        out_sub_updates.push((pair_idx, cur));
+                    }
+                }
+                Some(DirtyEpochScope::SubRegions)
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                for (r_idx, &(reg, reg_ep)) in regs.iter().enumerate() {
+                    let Some(cur_reg) = bus.physical_region_armed_invalidation_epoch(reg) else {
+                        out_dirty.clear();
+                        out_reg_updates.clear();
+                        out_sub_updates.clear();
+                        return None;
+                    };
+                    if cur_reg == reg_ep {
+                        continue;
+                    }
+                    out_reg_updates.push((r_idx, cur_reg));
+                    let sub_lo = reg << SUBREGIONS_PER_REGION_SHIFT;
+                    let sub_hi = reg.saturating_add(1) << SUBREGIONS_PER_REGION_SHIFT;
+                    let lo = subs.partition_point(|&(s, _)| s < sub_lo);
+                    let hi = subs.partition_point(|&(s, _)| s < sub_hi);
+                    if let Some(slice) = subs.get(lo..hi) {
+                        for (rel_i, &(sub, sub_ep)) in slice.iter().enumerate() {
+                            let Some(cur_sub) = bus.physical_subregion_armed_invalidation_epoch(sub)
+                            else {
+                                out_dirty.clear();
+                                out_reg_updates.clear();
+                                out_sub_updates.clear();
+                                return None;
+                            };
+                            if cur_sub != sub_ep {
+                                out_dirty.push(sub);
+                                out_sub_updates.push((lo.saturating_add(rel_i), cur_sub));
+                            }
+                        }
+                    }
+                }
+                Some(DirtyEpochScope::SubRegions)
+            }
+        }
+    }
+
+    pub(super) fn apply_dirty_updates(
+        &mut self,
+        reg_updates: &[(usize, u64)],
+        sub_updates: &[(usize, u32)],
+    ) {
         match &mut self.0 {
-            RegionEpochs::None => {}
-            RegionEpochs::One(_, ep) => {
-                if let Some(&(_, cur)) = updates.first() {
+            ArmedEpochsInner::None | ArmedEpochsInner::Legacy(RegionEpochs::None) => {}
+            ArmedEpochsInner::Legacy(RegionEpochs::One(_, ep)) => {
+                if let Some(&(_, cur)) = reg_updates.first() {
                     *ep = cur;
                 }
             }
-            RegionEpochs::Many(pairs) => {
-                for &(pair_idx, cur) in updates {
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
+                for &(pair_idx, cur) in reg_updates {
                     if let Some((_, ep)) = pairs.get_mut(pair_idx) {
+                        *ep = cur;
+                    }
+                }
+            }
+            ArmedEpochsInner::SubOne(_, ep) => {
+                if let Some(&(_, cur)) = sub_updates.first() {
+                    *ep = cur;
+                }
+            }
+            ArmedEpochsInner::OneRegWithSubs { reg_ep, subs, .. } => {
+                if let Some(&(_, cur)) = reg_updates.first() {
+                    *reg_ep.get_mut() = cur;
+                }
+                for &(pair_idx, cur) in sub_updates {
+                    if let Some((_, ep)) = subs.get_mut(pair_idx) {
+                        *ep = cur;
+                    }
+                }
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                for &(r_idx, cur) in reg_updates {
+                    if let Some((_, ep)) = regs.get_mut(r_idx) {
+                        *ep = cur;
+                    }
+                }
+                for &(s_idx, cur) in sub_updates {
+                    if let Some((_, ep)) = subs.get_mut(s_idx) {
                         *ep = cur;
                     }
                 }
@@ -429,36 +1026,127 @@ impl ArmedRegionEpochs {
     }
 
     /// Takes the epochs from before the search that just looked at the pages: those `captured` when
-    /// there were none, or the `updates` of the regions that it `searched`.
+    /// there were none, or the updates of the regions/sub-regions that it `searched`.
     pub(super) fn settle(
         &mut self,
         captured: Option<Self>,
         searched: bool,
-        updates: &[(usize, u64)],
+        reg_updates: &[(usize, u64)],
+        sub_updates: &[(usize, u32)],
     ) {
         match captured {
             Some(captured) => *self = captured,
-            None if searched => self.apply_dirty_updates(updates),
+            None if searched => self.apply_dirty_updates(reg_updates, sub_updates),
             None => *self = Self::NONE,
         }
     }
 
-    /// Forces the next region scan to inspect `regions` without discarding tracked epochs for
-    /// all other untouched regions of a large SSBO window.
+    /// Forces the next scan to inspect `regions` (and all sub-regions within them) without
+    /// discarding tracked epochs for untouched regions of a large SSBO window.
     pub(super) fn invalidate_regions(&mut self, regions: &[usize]) {
         if regions.is_empty() {
             return;
         }
         match &mut self.0 {
-            RegionEpochs::None => {}
-            RegionEpochs::One(reg, ep) => {
+            ArmedEpochsInner::None | ArmedEpochsInner::Legacy(RegionEpochs::None) => {}
+            ArmedEpochsInner::Legacy(RegionEpochs::One(reg, ep)) => {
                 if regions.contains(reg) {
                     *ep = u64::MAX;
                 }
             }
-            RegionEpochs::Many(pairs) => {
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
                 for (reg, ep) in pairs.iter_mut() {
                     if regions.contains(reg) {
+                        *ep = u64::MAX;
+                    }
+                }
+            }
+            ArmedEpochsInner::SubOne(sub, ep) => {
+                if regions.contains(&(*sub >> SUBREGIONS_PER_REGION_SHIFT)) {
+                    *ep = u32::MAX;
+                }
+            }
+            ArmedEpochsInner::OneRegWithSubs { reg, reg_ep, subs } => {
+                if regions.contains(reg) {
+                    *reg_ep.get_mut() = u64::MAX;
+                    for (_, ep) in subs.iter_mut() {
+                        *ep = u32::MAX;
+                    }
+                }
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                for &r in regions {
+                    if let Ok(idx) = regs.binary_search_by_key(&r, |&(reg, _)| reg)
+                        && let Some((_, ep)) = regs.get_mut(idx)
+                    {
+                        *ep = u64::MAX;
+                    }
+                    let sub_lo = r << SUBREGIONS_PER_REGION_SHIFT;
+                    let sub_hi = r.saturating_add(1) << SUBREGIONS_PER_REGION_SHIFT;
+                    let lo = subs.partition_point(|&(s, _)| s < sub_lo);
+                    let hi = subs.partition_point(|&(s, _)| s < sub_hi);
+                    if let Some(slice) = subs.get_mut(lo..hi) {
+                        for (_, ep) in slice {
+                            *ep = u32::MAX;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forces the next scan to inspect ONLY 64 KiB `subregions` (and their enclosing coarse 2 MiB
+    /// regions in `TwoLevel`) without invalidating sibling sub-regions in the same 2 MiB block.
+    pub(super) fn invalidate_subregions(&mut self, subregions: &[usize]) {
+        if subregions.is_empty() {
+            return;
+        }
+        match &mut self.0 {
+            ArmedEpochsInner::None | ArmedEpochsInner::Legacy(RegionEpochs::None) => {}
+            ArmedEpochsInner::Legacy(RegionEpochs::One(reg, ep)) => {
+                if subregions
+                    .iter()
+                    .any(|&s| (s >> SUBREGIONS_PER_REGION_SHIFT) == *reg)
+                {
+                    *ep = u64::MAX;
+                }
+            }
+            ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
+                for &s in subregions {
+                    let r = s >> SUBREGIONS_PER_REGION_SHIFT;
+                    if let Some((_, ep)) = pairs.iter_mut().find(|(reg, _)| *reg == r) {
+                        *ep = u64::MAX;
+                    }
+                }
+            }
+            ArmedEpochsInner::SubOne(sub, ep) => {
+                if subregions.contains(sub) {
+                    *ep = u32::MAX;
+                }
+            }
+            ArmedEpochsInner::OneRegWithSubs { reg, reg_ep, subs } => {
+                for &s in subregions {
+                    if (s >> SUBREGIONS_PER_REGION_SHIFT) == *reg {
+                        *reg_ep.get_mut() = u64::MAX;
+                        if let Ok(idx) = subs.binary_search_by_key(&s, |&(sub, _)| sub)
+                            && let Some((_, ep)) = subs.get_mut(idx)
+                        {
+                            *ep = u32::MAX;
+                        }
+                    }
+                }
+            }
+            ArmedEpochsInner::TwoLevel { regs, subs } => {
+                for &s in subregions {
+                    if let Ok(idx) = subs.binary_search_by_key(&s, |&(sub, _)| sub)
+                        && let Some((_, ep)) = subs.get_mut(idx)
+                    {
+                        *ep = u32::MAX;
+                    }
+                    let r = s >> SUBREGIONS_PER_REGION_SHIFT;
+                    if let Ok(idx) = regs.binary_search_by_key(&r, |&(reg, _)| reg)
+                        && let Some((_, ep)) = regs.get_mut(idx)
+                    {
                         *ep = u64::MAX;
                     }
                 }

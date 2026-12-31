@@ -4805,11 +4805,23 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         Some(primary.host().all_region_armed_epochs_match(pairs))
     }
 
+    fn all_physical_subregion_armed_epochs_match(&self, pairs: &[(usize, u32)]) -> Option<bool> {
+        let primary = self.guards.first()?;
+        Some(primary.host().all_subregion_armed_epochs_match(pairs))
+    }
+
     fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
         self.guards
             .first()?
             .host()
             .physical_region_armed_invalidation_epoch(region_idx)
+    }
+
+    fn physical_subregion_armed_invalidation_epoch(&self, subregion_idx: usize) -> Option<u32> {
+        self.guards
+            .first()?
+            .host()
+            .physical_subregion_armed_invalidation_epoch(subregion_idx)
     }
 
     fn validate_gpu_page_epochs_for_range(
@@ -4869,6 +4881,20 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         primary
             .host()
             .find_dirty_physical_pages_in_regions(stamps, regions, out_dirty_pages)
+    }
+
+    fn find_dirty_gpu_pages_in_subregions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        subregions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        let Some(primary) = self.guards.first() else {
+            return false;
+        };
+        primary
+            .host()
+            .find_dirty_physical_pages_in_subregions(stamps, subregions, out_dirty_pages)
     }
 
     fn refresh_dirty_gpu_page_epochs(
@@ -4938,9 +4964,11 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         work_seq: WorkSeq,
         out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
         out_reg_transitions: &mut Vec<(usize, u64, u64)>,
+        out_subreg_transitions: &mut Vec<(usize, u32, u32)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         out_restamped.clear();
         out_reg_transitions.clear();
+        out_subreg_transitions.clear();
         if phys_ranges.is_empty() {
             return Ok(None);
         }
@@ -4979,6 +5007,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                             work_seq,
                             out_restamped,
                             out_reg_transitions,
+                            out_subreg_transitions,
                         )
                         .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
                     armed_triple = Some(triple);
@@ -5011,6 +5040,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                         work_seq,
                         out_restamped,
                         out_reg_transitions,
+                        out_subreg_transitions,
                     )
                     .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
                 armed_triple = Some(triple);
@@ -5760,9 +5790,18 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         self.inner.all_physical_region_armed_epochs_match(pairs)
     }
 
+    fn all_physical_subregion_armed_epochs_match(&self, pairs: &[(usize, u32)]) -> Option<bool> {
+        self.inner.all_physical_subregion_armed_epochs_match(pairs)
+    }
+
     fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
         self.inner
             .physical_region_armed_invalidation_epoch(region_idx)
+    }
+
+    fn physical_subregion_armed_invalidation_epoch(&self, subregion_idx: usize) -> Option<u32> {
+        self.inner
+            .physical_subregion_armed_invalidation_epoch(subregion_idx)
     }
 
     fn validate_gpu_page_epochs_for_range(
@@ -5811,6 +5850,16 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
             .find_dirty_gpu_pages_in_regions(stamps, regions, out_dirty_pages)
     }
 
+    fn find_dirty_gpu_pages_in_subregions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        subregions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner
+            .find_dirty_gpu_pages_in_subregions(stamps, subregions, out_dirty_pages)
+    }
+
     fn refresh_dirty_gpu_page_epochs(
         &self,
         stamps: &mut [(PageIndex, ContentEpoch)],
@@ -5856,6 +5905,7 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         work_seq: WorkSeq,
         out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
         out_reg_transitions: &mut Vec<(usize, u64, u64)>,
+        out_subreg_transitions: &mut Vec<(usize, u32, u32)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
@@ -5864,6 +5914,7 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
                 work_seq,
                 out_restamped,
                 out_reg_transitions,
+                out_subreg_transitions,
             )
     }
 
@@ -10140,6 +10191,10 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         self.inner.all_physical_region_armed_epochs_match(pairs)
     }
 
+    fn all_physical_subregion_armed_epochs_match(&self, pairs: &[(usize, u32)]) -> Option<bool> {
+        self.inner.all_physical_subregion_armed_epochs_match(pairs)
+    }
+
     fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
         self.inner.begun_armed_invalidation_epoch()
     }
@@ -10269,6 +10324,11 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
     fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
         self.inner
             .physical_region_armed_invalidation_epoch(region_idx)
+    }
+
+    fn physical_subregion_armed_invalidation_epoch(&self, subregion_idx: usize) -> Option<u32> {
+        self.inner
+            .physical_subregion_armed_invalidation_epoch(subregion_idx)
     }
 
     fn arm_ro_gpu_range(
@@ -10502,6 +10562,16 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
             .find_dirty_gpu_pages_in_regions(stamps, regions, out_dirty_pages)
     }
 
+    fn find_dirty_gpu_pages_in_subregions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        subregions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner
+            .find_dirty_gpu_pages_in_subregions(stamps, subregions, out_dirty_pages)
+    }
+
     fn refresh_dirty_gpu_page_epochs(
         &self,
         stamps: &mut [(PageIndex, ContentEpoch)],
@@ -10547,6 +10617,7 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         work_seq: WorkSeq,
         out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
         out_reg_transitions: &mut Vec<(usize, u64, u64)>,
+        out_subreg_transitions: &mut Vec<(usize, u32, u32)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
@@ -10555,6 +10626,7 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
                 work_seq,
                 out_restamped,
                 out_reg_transitions,
+                out_subreg_transitions,
             )
     }
 
@@ -11906,6 +11978,10 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         self.inner.all_physical_region_armed_epochs_match(pairs)
     }
 
+    fn all_physical_subregion_armed_epochs_match(&self, pairs: &[(usize, u32)]) -> Option<bool> {
+        self.inner.all_physical_subregion_armed_epochs_match(pairs)
+    }
+
     fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
         self.inner.begun_armed_invalidation_epoch()
     }
@@ -12249,6 +12325,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             .physical_region_armed_invalidation_epoch(region_idx)
     }
 
+    fn physical_subregion_armed_invalidation_epoch(&self, subregion_idx: usize) -> Option<u32> {
+        self.inner
+            .physical_subregion_armed_invalidation_epoch(subregion_idx)
+    }
+
     fn arm_ro_gpu_range(
         &mut self,
         gpu_va: GpuVAddr,
@@ -12474,6 +12555,16 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             .find_dirty_gpu_pages_in_regions(stamps, regions, out_dirty_pages)
     }
 
+    fn find_dirty_gpu_pages_in_subregions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        subregions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner
+            .find_dirty_gpu_pages_in_subregions(stamps, subregions, out_dirty_pages)
+    }
+
     fn refresh_dirty_gpu_page_epochs(
         &self,
         stamps: &mut [(PageIndex, ContentEpoch)],
@@ -12521,6 +12612,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         work_seq: WorkSeq,
         out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
         out_reg_transitions: &mut Vec<(usize, u64, u64)>,
+        out_subreg_transitions: &mut Vec<(usize, u32, u32)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         self.wait_rule2_for_phys(phys_ranges, "ssbo_wr")?;
         self.inner
@@ -12530,6 +12622,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 work_seq,
                 out_restamped,
                 out_reg_transitions,
+                out_subreg_transitions,
             )
     }
 

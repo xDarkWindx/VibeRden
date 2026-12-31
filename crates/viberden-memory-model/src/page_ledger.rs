@@ -1219,6 +1219,12 @@ pub struct PageLedger {
     /// Region indices whose `region_armed_invalidation_epochs` entry advanced since the last
     /// [`Self::drain_dirty_armed_regions`] mirror sync.
     dirty_armed_regions: Vec<usize>,
+    /// Per-64 KiB physical DRAM sub-region (`page >> 4`, 16 guest pages) armed-invalidation
+    /// counter (`u32::MAX` is reserved as an expired sentinel in caches and never stored).
+    subregion_armed_invalidation_epochs: Box<[u32]>,
+    /// Sub-region indices whose `subregion_armed_invalidation_epochs` entry advanced since the
+    /// last [`Self::drain_dirty_armed_subregions`] mirror sync.
+    dirty_armed_subregions: Vec<usize>,
     /// Monotonic high-water mark of every `ProducerExtent::write_pos` inserted into `producer_extents`.
     max_producer_write_pos: WritePos,
     /// Monotonic high-water mark of every `WritePos` inserted into `landed_work_seq`.
@@ -1275,6 +1281,9 @@ impl PageLedger {
         let region_count = usize::try_from(total_guest_pages.div_ceil(512))
             .unwrap_or(1)
             .max(1);
+        let subregion_count = usize::try_from(total_guest_pages.div_ceil(16))
+            .unwrap_or(1)
+            .max(1);
 
         Ok(Self {
             total_guest_pages,
@@ -1302,6 +1311,8 @@ impl PageLedger {
             armed_invalidation_epoch: 0,
             region_armed_invalidation_epochs: vec![0u64; region_count].into_boxed_slice(),
             dirty_armed_regions: Vec::new(),
+            subregion_armed_invalidation_epochs: vec![0u32; subregion_count].into_boxed_slice(),
+            dirty_armed_subregions: Vec::new(),
             max_producer_write_pos: WritePos::ZERO,
             max_landed_write_pos: WritePos::ZERO,
             armed_write_streaks: [ArmedWriteStreak::default(); 4],
@@ -1477,9 +1488,41 @@ impl PageLedger {
             .filter_map(|reg| epochs.get(reg).copied().map(|ep| (reg, ep)))
     }
 
+    /// Returns the monotonic armed-invalidation counter for 64 KiB physical sub-region `sub_idx`
+    /// (`page >> 4`), or `None` when out of bounds.
+    #[must_use]
+    pub fn subregion_armed_invalidation_epoch(&self, sub_idx: usize) -> Option<u32> {
+        self.subregion_armed_invalidation_epochs
+            .get(sub_idx)
+            .copied()
+    }
+
+    /// Drains all `(subregion_idx, latest_epoch)` pairs updated since the previous call so
+    /// `HostMemory` can publish them to its lock-free atomic mirror in `O(touched_subregions)`.
+    pub fn drain_dirty_armed_subregions(&mut self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        let epochs = &self.subregion_armed_invalidation_epochs;
+        self.dirty_armed_subregions
+            .drain(..)
+            .filter_map(|sub| epochs.get(sub).copied().map(|ep| (sub, ep)))
+    }
+
+    #[inline]
+    fn bump_armed_subregion_only(&mut self, sub: usize) {
+        if let Some(slot) = self.subregion_armed_invalidation_epochs.get_mut(sub) {
+            let next = slot.wrapping_add(1);
+            *slot = if next == u32::MAX { 0 } else { next };
+            if self.dirty_armed_subregions.last() != Some(&sub) {
+                self.dirty_armed_subregions.push(sub);
+            }
+        }
+    }
+
     #[inline]
     fn bump_armed_invalidation_for_page(&mut self, page: PageIndex) {
         self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
+        if let Ok(sub) = usize::try_from(page.get() >> 4) {
+            self.bump_armed_subregion_only(sub);
+        }
         if let Ok(reg) = usize::try_from(page.get() >> 9)
             && let Some(slot) = self.region_armed_invalidation_epochs.get_mut(reg)
         {
@@ -4811,12 +4854,16 @@ impl PageLedger {
                     any_prot_changed = true;
                 }
             }
-            if hit_armed
-                && let Ok(reg) = usize::try_from(idx >> 9)
-                && reg != last_armed_reg
-            {
-                last_armed_reg = reg;
-                self.bump_armed_region_only(reg);
+            if hit_armed {
+                if let Ok(sub) = usize::try_from(idx >> 4) {
+                    self.bump_armed_subregion_only(sub);
+                }
+                if let Ok(reg) = usize::try_from(idx >> 9)
+                    && reg != last_armed_reg
+                {
+                    last_armed_reg = reg;
+                    self.bump_armed_region_only(reg);
+                }
             }
             if promoted {
                 let _ = self.volatile_pages.insert(page);
@@ -4878,12 +4925,16 @@ impl PageLedger {
                     any_prot_changed = true;
                 }
             }
-            if hit_armed
-                && let Ok(reg) = usize::try_from(idx >> 9)
-                && reg != last_armed_reg
-            {
-                last_armed_reg = reg;
-                self.bump_armed_region_only(reg);
+            if hit_armed {
+                if let Ok(sub) = usize::try_from(idx >> 4) {
+                    self.bump_armed_subregion_only(sub);
+                }
+                if let Ok(reg) = usize::try_from(idx >> 9)
+                    && reg != last_armed_reg
+                {
+                    last_armed_reg = reg;
+                    self.bump_armed_region_only(reg);
+                }
             }
             if promoted {
                 let _ = self.volatile_pages.insert(page);

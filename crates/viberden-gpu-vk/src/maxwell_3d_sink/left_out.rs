@@ -6,7 +6,38 @@
 use std::ops::Range;
 
 use viberden_gpu_core::maxwell::GpuMemoryBus;
-use viberden_types::{ContentEpoch, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
+use viberden_types::{
+    ContentEpoch, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT, SUBREGION_ARMED_EPOCH_PAGE_SHIFT,
+};
+
+/// Scope of pages covered by the dirty-page scan passed into [`LeftOutPages::leave_out_with_bus`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SearchedScope<'a> {
+    All,
+    Regions(&'a [usize]),
+    /// Sorted ascending 64 KiB sub-region indices (`page >> 4`).
+    SubRegions(&'a [usize]),
+}
+
+impl SearchedScope<'_> {
+    #[inline]
+    pub(super) const fn is_empty_partial(self) -> bool {
+        matches!(self, Self::Regions(&[]) | Self::SubRegions(&[]))
+    }
+
+    #[inline]
+    fn contains_page(self, page: PageIndex) -> bool {
+        match self {
+            Self::All => true,
+            Self::Regions(regs) => usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT)
+                .is_ok_and(|region| regs.contains(&region)),
+            Self::SubRegions(subs) => {
+                usize::try_from(page.get() >> SUBREGION_ARMED_EPOCH_PAGE_SHIFT)
+                    .is_ok_and(|sub| subs.binary_search(&sub).is_ok())
+            }
+        }
+    }
+}
 
 use crate::resident_surfaces::DirtySurfaceIndex;
 
@@ -102,7 +133,11 @@ impl LeftOutPages {
         surfaces: Option<&DirtySurfaceIndex>,
         runs: &PhysRuns,
     ) {
-        let _ = self.leave_out_with_bus(changed, searched, asked, surfaces, runs, None);
+        let scope = match searched {
+            Some(regs) => SearchedScope::Regions(regs),
+            None => SearchedScope::All,
+        };
+        let _ = self.leave_out_with_bus(changed, scope, asked, surfaces, runs, None);
     }
 
     /// Like [`Self::leave_out`], also leaving out unasked pages overlapped by in-flight
@@ -113,28 +148,24 @@ impl LeftOutPages {
     pub(super) fn leave_out_with_bus(
         &mut self,
         changed: &mut Vec<PageIndex>,
-        searched: Option<&[usize]>,
+        searched: SearchedScope<'_>,
         asked: &Range<usize>,
         surfaces: Option<&DirtySurfaceIndex>,
         runs: &PhysRuns,
         in_flight_bus: Option<&dyn GpuMemoryBus>,
     ) -> bool {
         if changed.is_empty() {
-            if self.pages.is_empty() {
+            if self.pages.is_empty() || searched.is_empty_partial() {
                 return false;
             }
-            let was_searched = |page: PageIndex| {
-                let region = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT);
-                searched.is_none_or(|searched| region.is_ok_and(|region| searched.contains(&region)))
-            };
-            if !self.pages.iter().any(|&page| was_searched(page)) {
+            if !self.pages.iter().any(|&page| searched.contains_page(page)) {
                 return false;
             }
             let pages: Vec<_> = self
                 .pages
                 .iter()
                 .copied()
-                .filter(|&page| !was_searched(page))
+                .filter(|&page| !searched.contains_page(page))
                 .collect();
             self.set_pages(pages, runs);
             return false;
@@ -174,11 +205,8 @@ impl LeftOutPages {
         if self.pages.is_empty() && drawn.is_empty() {
             return any_asked_surface_or_inflight;
         }
-        let was_searched = |page: PageIndex| {
-            let region = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT);
-            searched.is_none_or(|searched| region.is_ok_and(|region| searched.contains(&region)))
-        };
-        let is_old = |page: &PageIndex| !was_searched(*page) || changed.binary_search(page).is_ok();
+        let is_old =
+            |page: &PageIndex| !searched.contains_page(*page) || changed.binary_search(page).is_ok();
         let mut pages: Vec<_> = self.pages.iter().copied().filter(is_old).collect();
         pages.extend_from_slice(&drawn);
         pages.sort_unstable();

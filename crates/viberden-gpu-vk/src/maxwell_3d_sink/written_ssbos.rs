@@ -389,18 +389,22 @@ impl DataStage {
         restamped_beside.clear();
         let mut reg_transitions = std::mem::take(&mut self.scratch_reg_transitions);
         reg_transitions.clear();
+        let mut subreg_transitions = std::mem::take(&mut self.scratch_subreg_transitions);
+        subreg_transitions.clear();
         let armed_res = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
             ssbo_producer_id(content_id),
             &added.new_phys,
             write_seq,
             &mut restamped_beside,
             &mut reg_transitions,
+            &mut subreg_transitions,
         );
         let armed_triple = match armed_res {
             Ok(v) => v,
             Err(err) => {
                 self.scratch_restamped_beside = restamped_beside;
                 self.scratch_reg_transitions = reg_transitions;
+                self.scratch_subreg_transitions = subreg_transitions;
                 return Err(err);
             }
         };
@@ -415,6 +419,7 @@ impl DataStage {
                 partial_preserved,
                 &restamped_beside,
                 &reg_transitions,
+                &subreg_transitions,
                 bus,
             )
             && let Some(updated_meta) = self
@@ -427,6 +432,7 @@ impl DataStage {
         }
         self.scratch_restamped_beside = restamped_beside;
         self.scratch_reg_transitions = reg_transitions;
+        self.scratch_subreg_transitions = subreg_transitions;
         if let Some(all) = &added.landing {
             // What was there before may be on its way to memory from before this write.
             bus.advance_gpu_image_producer_work_seq(
@@ -532,18 +538,22 @@ impl DataStage {
             restamped_beside.clear();
             let mut reg_transitions = std::mem::take(&mut self.scratch_reg_transitions);
             reg_transitions.clear();
+            let mut subreg_transitions = std::mem::take(&mut self.scratch_subreg_transitions);
+            subreg_transitions.clear();
             let armed_res = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
                 producer,
                 new,
                 write_seq,
                 &mut restamped_beside,
                 &mut reg_transitions,
+                &mut subreg_transitions,
             );
             let armed_triple = match armed_res {
                 Ok(v) => v,
                 Err(err) => {
                     self.scratch_restamped_beside = restamped_beside;
                     self.scratch_reg_transitions = reg_transitions;
+                    self.scratch_subreg_transitions = subreg_transitions;
                     return Err(err);
                 }
             };
@@ -557,6 +567,7 @@ impl DataStage {
                     partial_preserved,
                     &restamped_beside,
                     &reg_transitions,
+                    &subreg_transitions,
                     bus,
                 )
                 && let Some(updated_meta) = self
@@ -571,6 +582,7 @@ impl DataStage {
             }
             self.scratch_restamped_beside = restamped_beside;
             self.scratch_reg_transitions = reg_transitions;
+            self.scratch_subreg_transitions = subreg_transitions;
         }
         if let EarlyLandWriteSeqStatus::EarlyLandingActive(all) = status {
             bus.advance_gpu_image_producer_work_seq(producer, &others(&all, new), write_seq)?;

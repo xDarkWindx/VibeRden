@@ -556,6 +556,16 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         Some(true)
     }
 
+    /// Batched check over 64 KiB `(subregion_idx, expected_epoch)` armed-invalidation pairs.
+    fn all_physical_subregion_armed_epochs_match(&self, pairs: &[(usize, u32)]) -> Option<bool> {
+        for &(sub_idx, expected) in pairs {
+            if self.physical_subregion_armed_invalidation_epoch(sub_idx)? != expected {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// The same for [`Self::physical_region_armed_invalidation_epoch`] and
     /// [`Self::armed_invalidation_epoch`].
     fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
@@ -684,6 +694,12 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     /// Returns the per-2 MiB physical region (`phys_page >> 9`) armed-invalidation counter,
     /// bumped only when an RO-armed page in that exact region is invalidated.
     fn physical_region_armed_invalidation_epoch(&self, _region_idx: usize) -> Option<u64> {
+        None
+    }
+
+    /// Returns the monotonic armed-invalidation epoch for 64 KiB physical sub-region
+    /// `subregion_idx` (`page >> 4`), or `None` when unsupported.
+    fn physical_subregion_armed_invalidation_epoch(&self, _subregion_idx: usize) -> Option<u32> {
         None
     }
 
@@ -891,6 +907,28 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         })
     }
 
+    /// Scans all `(page, expected_epoch)` sub-slices of `stamps` within 64 KiB `subregions`.
+    fn find_dirty_gpu_pages_in_subregions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        subregions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        subregions.iter().all(|&sub| {
+            let first_page = (sub as u64) << viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT;
+            let end_page = (sub as u64).saturating_add(1)
+                << viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT;
+            let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
+            let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
+            match stamps.get(lo..hi) {
+                Some(tracked) if !tracked.is_empty() => {
+                    self.find_dirty_gpu_pages(tracked, out_dirty_pages)
+                }
+                _ => true,
+            }
+        })
+    }
+
     /// Updates changed `(PageIndex, ContentEpoch)` entries in `stamps` in place and appends their
     /// indices to `out_dirty_indices`. Returns `false` when unsupported.
     fn refresh_dirty_gpu_page_epochs(
@@ -945,9 +983,11 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         work_seq: WorkSeq,
         out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
         out_reg_transitions: &mut Vec<(usize, u64, u64)>,
+        out_subreg_transitions: &mut Vec<(usize, u32, u32)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         out_restamped.clear();
         out_reg_transitions.clear();
+        out_subreg_transitions.clear();
         let all_aligned = phys_ranges
             .iter()
             .all(|&(pa, len)| len > 0 && pa.is_multiple_of(0x1000) && len.is_multiple_of(0x1000));

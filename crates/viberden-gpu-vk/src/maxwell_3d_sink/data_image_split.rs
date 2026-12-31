@@ -1998,14 +1998,16 @@ impl SplitDataStage {
                 let op_seq = self.allocate_op_seq();
                 return Ok(ImageOp(ImageOpInner::WorkerPassThrough {
                     op_seq,
-                    msg: WorkerMsg::SnapshotListWordsAsync {
-                        target: self.data.compute_dummy_target,
-                        slot,
-                        src: ListSnapshotSrc::ResidentSsbo { content_id, offset },
-                        count,
-                        draw_words,
-                        ssbo_updates,
-                    },
+                    msg: WorkerMsg::SnapshotListWordsAsync(Box::new(
+                        super::worker::SnapshotListWordsAsyncMsg {
+                            target: self.data.compute_dummy_target,
+                            slot,
+                            src: ListSnapshotSrc::ResidentSsbo { content_id, offset },
+                            count,
+                            draw_words,
+                            ssbo_updates,
+                        },
+                    )),
                 }));
             }
         }
@@ -2026,14 +2028,16 @@ impl SplitDataStage {
         let op_seq = self.allocate_op_seq();
         Ok(ImageOp(ImageOpInner::WorkerPassThrough {
             op_seq,
-            msg: WorkerMsg::SnapshotListWordsAsync {
-                target: self.data.compute_dummy_target,
-                slot,
-                src: ListSnapshotSrc::InlineWords(words),
-                count,
-                draw_words,
-                ssbo_updates: Vec::new(),
-            },
+            msg: WorkerMsg::SnapshotListWordsAsync(Box::new(
+                super::worker::SnapshotListWordsAsyncMsg {
+                    target: self.data.compute_dummy_target,
+                    slot,
+                    src: ListSnapshotSrc::InlineWords(words),
+                    count,
+                    draw_words,
+                    ssbo_updates: Vec::new(),
+                },
+            )),
         }))
     }
 
@@ -2108,16 +2112,18 @@ impl SplitDataStage {
                     .fetch_add(u64::from(count), Ordering::Relaxed);
                 return Ok(Some(ImageOp(ImageOpInner::WorkerPassThrough {
                     op_seq,
-                    msg: WorkerMsg::LandListWordsAsync {
-                        target: self.data.compute_dummy_target,
-                        slot,
-                        first_word,
-                        count,
-                        dst_content_id: bytes.content_id,
-                        dst_offset,
-                        ssbo_updates,
-                        early_copies,
-                    },
+                    msg: WorkerMsg::LandListWordsAsync(Box::new(
+                        super::worker::LandListWordsAsyncMsg {
+                            target: self.data.compute_dummy_target,
+                            slot,
+                            first_word,
+                            count,
+                            dst_content_id: bytes.content_id,
+                            dst_offset,
+                            ssbo_updates,
+                            early_copies,
+                        },
+                    )),
                 })));
             }
         }
@@ -2294,7 +2300,9 @@ impl SplitImageStage {
                     let send_res = self
                         .image
                         .ensure_worker_flushed()?
-                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, rtx)));
+                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(Box::new((
+                            cond_seq, rtx,
+                        )))));
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2373,13 +2381,12 @@ impl SplitImageStage {
             ImageOpInner::ReadListSlots { slots, reply, .. } => {
                 let res = (|| {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let send_res =
-                        self.image
-                            .ensure_worker_flushed()?
-                            .send(WorkerMsg::ReadListSlots {
-                                slots,
-                                reply: reply_tx,
-                            });
+                    let send_res = self.image.ensure_worker_flushed()?.send(
+                        WorkerMsg::ReadListSlots(Box::new(super::worker::ReadListSlotsMsg {
+                            slots,
+                            reply: reply_tx,
+                        })),
+                    );
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2432,16 +2439,18 @@ impl SplitImageStage {
         }
         self.image.check_async_error()?;
         self.image
-            .send_async_worker_msg(WorkerMsg::FillResidentSsbo {
-                target,
-                content_id,
-                offset,
-                len,
-                data,
-                ssbo_updates,
-                early_copies,
-                discard_surfaces,
-            })?;
+            .send_async_worker_msg(WorkerMsg::FillResidentSsbo(Box::new(
+                super::worker::FillResidentSsboMsg {
+                    target,
+                    content_id,
+                    offset,
+                    len,
+                    data,
+                    ssbo_updates,
+                    early_copies,
+                    discard_surfaces,
+                },
+            )))?;
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
         if self.image.ssbo_filled_ranges.len() >= 64 {
             self.image.ssbo_filled_ranges.clear();
@@ -2516,7 +2525,7 @@ impl SplitImageStage {
             ImageOpInner::ExactDraw { cond_seq, op, .. } => {
                 if cond_seq != 0 {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let msg = WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, reply_tx));
+                    let msg = WorkerMsg::ZPass(ZPassMsg::ResolveCond(Box::new((cond_seq, reply_tx))));
                     if self.image.ensure_worker_flushed()?.send(msg).is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2623,7 +2632,9 @@ impl SplitImageStage {
                     let send_res = self
                         .image
                         .ensure_worker_flushed()?
-                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, rtx)));
+                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(Box::new((
+                            cond_seq, rtx,
+                        )))));
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2702,13 +2713,12 @@ impl SplitImageStage {
             ImageOpInner::ReadListSlots { slots, reply, .. } => {
                 let res = (|| {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let send_res =
-                        self.image
-                            .ensure_worker_flushed()?
-                            .send(WorkerMsg::ReadListSlots {
-                                slots,
-                                reply: reply_tx,
-                            });
+                    let send_res = self.image.ensure_worker_flushed()?.send(
+                        WorkerMsg::ReadListSlots(Box::new(super::worker::ReadListSlotsMsg {
+                            slots,
+                            reply: reply_tx,
+                        })),
+                    );
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

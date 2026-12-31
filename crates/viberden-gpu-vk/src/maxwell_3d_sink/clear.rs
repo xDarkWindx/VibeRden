@@ -570,16 +570,18 @@ impl VkMaxwell3dSink {
         }
         self.image.check_async_error()?;
         self.image
-            .send_async_worker_msg(WorkerMsg::FillResidentSsbo {
-                target: *target,
-                content_id,
-                offset: rel_off,
-                len: footprint,
-                data: fill_word,
-                ssbo_updates,
-                early_copies,
-                discard_surfaces: discard_ids,
-            })?;
+            .send_async_worker_msg(WorkerMsg::FillResidentSsbo(Box::new(
+                super::worker::FillResidentSsboMsg {
+                    target: *target,
+                    content_id,
+                    offset: rel_off,
+                    len: footprint,
+                    data: fill_word,
+                    ssbo_updates,
+                    early_copies,
+                    discard_surfaces: discard_ids,
+                },
+            )))?;
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
         if self.image.ssbo_filled_ranges.len() >= 64 {
             self.image.ssbo_filled_ranges.clear();
@@ -1095,12 +1097,14 @@ impl ImageStage {
         {
             CLEAR_DIAG_ALREADY_DIRTY.fetch_add(1, Ordering::Relaxed);
             self.check_async_error()?;
-            self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
-                target,
-                color: color_req,
-                zeta: zeta_req,
-                optimistic_sync: None,
-            })?;
+            self.send_async_worker_msg(WorkerMsg::ResidentClearAsync(Box::new(
+                super::worker::ResidentClearAsyncMsg {
+                    target,
+                    color: color_req,
+                    zeta: zeta_req,
+                    optimistic_sync: None,
+                },
+            )))?;
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             if let Some(ref mut heap) = self.cached_bindless_heap {
                 if let Some(ref phys) = color_phys {
@@ -1292,16 +1296,18 @@ impl ImageStage {
             CLEAR_DIAG_OPT_ASYNC.fetch_add(1, Ordering::Relaxed);
             let (expected_surface_count, expected_dirty_count) = self
                 .apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
-            if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
-                target,
-                color: color_req,
-                zeta: zeta_req,
-                optimistic_sync: Some(OptimisticSurfaceSync {
-                    pre_mark_seq: pre_seq,
-                    expected_surface_count,
-                    expected_dirty_count,
-                }),
-            }) {
+            if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync(Box::new(
+                super::worker::ResidentClearAsyncMsg {
+                    target,
+                    color: color_req,
+                    zeta: zeta_req,
+                    optimistic_sync: Some(OptimisticSurfaceSync {
+                        pre_mark_seq: pre_seq,
+                        expected_surface_count,
+                        expected_dirty_count,
+                    }),
+                },
+            ))) {
                 self.dirty_surfaces.cancel_pre_mark(pre_seq);
                 self.cached_mirror_epoch = 0;
                 return Err(err);
@@ -1324,13 +1330,15 @@ impl ImageStage {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self
             .ensure_worker_flushed()?
-            .send(WorkerMsg::ResidentClear {
-                target,
-                color: color_req,
-                zeta: zeta_req,
-                force_flush,
-                reply: reply_tx,
-            });
+            .send(WorkerMsg::ResidentClear(Box::new(
+                super::worker::ResidentClearMsg {
+                    target,
+                    color: color_req,
+                    zeta: zeta_req,
+                    force_flush,
+                    reply: reply_tx,
+                },
+            )));
         if send_res.is_err() {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

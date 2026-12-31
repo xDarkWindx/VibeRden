@@ -893,10 +893,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             .clone()
                         {
                             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                            tx.send(WorkerMsg::QueryDeviceCaps {
-                                target: *target,
-                                reply: reply_tx,
-                            })
+                            tx.send(WorkerMsg::QueryDeviceCaps(Box::new(
+                                super::worker::QueryDeviceCapsMsg {
+                                    target: *target,
+                                    reply: reply_tx,
+                                },
+                            )))
                             .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
                             let caps = reply_rx
                                 .recv()
@@ -931,10 +933,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     };
                     pending_async_for_read.flush_with_tx(tx)?;
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    tx.send(WorkerMsg::ReadListSlots {
-                        slots: slots.to_vec(),
-                        reply: reply_tx,
-                    })
+                    tx.send(WorkerMsg::ReadListSlots(Box::new(
+                        super::worker::ReadListSlotsMsg {
+                            slots: slots.to_vec(),
+                            reply: reply_tx,
+                        },
+                    )))
                     .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
                     let words = reply_rx
                         .recv()
@@ -2863,12 +2867,12 @@ impl super::image_stage::ImageStage {
                     let slot =
                         viberden_gpu_core::maxwell::list_indirect::placeholder_slot(*parameter);
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let send_res = self
-                        .ensure_worker_flushed()?
-                        .send(WorkerMsg::ReadListSlots {
+                    let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ReadListSlots(
+                        Box::new(super::worker::ReadListSlotsMsg {
                             slots: vec![slot],
                             reply: reply_tx,
-                        });
+                        }),
+                    ));
                     if send_res.is_err() {
                         self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2903,12 +2907,12 @@ impl super::image_stage::ImageStage {
             let mut words =
                 [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            let send_res = self
-                .ensure_worker_flushed()?
-                .send(WorkerMsg::ReadListSlots {
+            let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ReadListSlots(
+                Box::new(super::worker::ReadListSlotsMsg {
                     slots: vec![slot],
                     reply: reply_tx,
-                });
+                }),
+            ));
             if send_res.is_err() {
                 self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

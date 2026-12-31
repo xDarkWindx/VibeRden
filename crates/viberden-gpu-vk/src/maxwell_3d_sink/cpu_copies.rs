@@ -373,14 +373,34 @@ impl ImageStage {
         if self.drawn_for_cpu.copied.is_empty() {
             return Ok(());
         }
-        let surfaces = self.mirror.surfaces(surfaces);
-        let again: Vec<_> = keys
-            .into_iter()
-            .filter_map(|key| surfaces.get(key))
-            .filter(|s| s.dirty_on_gpu && self.drawn_for_cpu.copied.contains(&s.image_id))
-            .map(|s| (s.image_id, s.key.rows()))
-            .collect();
-        for (image_id, phys_ranges) in again {
+        let mut stack: [Option<(u64, std::sync::Arc<[(u64, u64)]>)>; 10] =
+            std::array::from_fn(|_| None);
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<(u64, std::sync::Arc<[(u64, u64)]>)> = Vec::new();
+        {
+            let surfaces = self.mirror.surfaces(surfaces);
+            for key in keys {
+                if let Some(s) = surfaces.get(key)
+                    && s.dirty_on_gpu
+                    && self.drawn_for_cpu.copied.contains(&s.image_id)
+                {
+                    let entry = (s.image_id, s.key.rows());
+                    if let Some(slot) = stack.get_mut(stack_len) {
+                        *slot = Some(entry);
+                        stack_len = stack_len.saturating_add(1);
+                    } else {
+                        overflow.push(entry);
+                    }
+                }
+            }
+        }
+        for slot in stack.iter_mut().take(stack_len) {
+            if let Some((image_id, phys_ranges)) = slot.take() {
+                let work_seq = work_seqs.next()?;
+                self.mark_written(image_id, &phys_ranges, work_seq, bus)?;
+            }
+        }
+        for (image_id, phys_ranges) in overflow {
             let work_seq = work_seqs.next()?;
             self.mark_written(image_id, &phys_ranges, work_seq, bus)?;
         }

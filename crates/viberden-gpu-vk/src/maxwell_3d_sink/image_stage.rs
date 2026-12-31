@@ -33,7 +33,7 @@ use super::tic::DecodedTexture2d;
 use super::worker::{
     ActiveSessionKey, COMPUTE_REQ_BATCH_XFER, CbufArcPool, CbufData, ComputeReqPool,
     DRAW_REQ_BATCH_XFER, DrawReqPool, PendingAsyncMsgs, PreambleArcPool, WorkerHandle, WorkerMsg,
-    WorkerResidentDrawReq, WorkerSsboSlice, WorkerState, ZPassMsg,
+    WorkerResidentDrawReq, WorkerState, ZPassMsg,
 };
 use super::zpass_reports::ZPassReports;
 use super::{
@@ -230,7 +230,6 @@ pub(super) struct ImageStage {
     pub(super) scratch_raw_memory: Vec<(GpuVAddr, ByteLen)>,
     pub(super) scratch_written_ranges: Vec<written_ssbos::WrittenRange>,
     pub(super) scratch_uploaded_draw_textures: Vec<(u64, bool)>,
-    pub(super) scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     pub(super) scratch_rt_keys: Vec<Option<DrawnTarget>>,
     pub(super) scratch_active_write_ranges: Vec<(u64, u64)>,
     pub(super) scratch_res_tex_normalized: Vec<bool>,
@@ -261,7 +260,7 @@ impl ImageStage {
     /// Flushes queued asynchronous GPU messages to the Vulkan worker without triggering
     /// submit-boundary cache invalidation or eager SSBO landing (used mid-submit before sync RPCs).
     pub(super) fn flush_pending_async_msgs_only(&mut self) -> Result<(), GpuExecError> {
-        if self.pending_async.count.load(Ordering::Acquire) == 0 {
+        if !self.pending_async.has_pending.load(Ordering::Acquire) {
             return Ok(());
         }
         if self.worker.is_none() {
@@ -353,11 +352,13 @@ impl ImageStage {
         if ssbo_updates.is_empty() && early_copies.is_empty() {
             return Ok(());
         }
-        self.send_async_worker_msg(WorkerMsg::ApplyBufferUpdates {
-            target,
-            ssbo_updates,
-            early_copies,
-        })
+        self.send_async_worker_msg(WorkerMsg::ApplyBufferUpdates(Box::new(
+            super::worker::ApplyBufferUpdatesMsg {
+                target,
+                ssbo_updates,
+                early_copies,
+            },
+        )))
     }
 
     /// The format that the device keeps depth in.
@@ -484,10 +485,12 @@ impl ImageStage {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let send_res = self
                 .ensure_worker_flushed()?
-                .send(WorkerMsg::QueryDeviceCaps {
-                    target: *target,
-                    reply: reply_tx,
-                });
+                .send(WorkerMsg::QueryDeviceCaps(Box::new(
+                    super::worker::QueryDeviceCapsMsg {
+                        target: *target,
+                        reply: reply_tx,
+                    },
+                )));
             if send_res.is_err() {
                 self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -680,13 +683,15 @@ impl ImageStage {
         clear_rect: Option<Maxwell3dScissor>,
     ) -> Result<Vec<u8>, GpuExecError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::Clear {
-            target,
-            clear_color,
-            initial_rt_pixels,
-            clear_rect,
-            reply: reply_tx,
-        });
+        let send_res = self
+            .ensure_worker_flushed()?
+            .send(WorkerMsg::Clear(Box::new(super::worker::ClearMsg {
+                target,
+                clear_color,
+                initial_rt_pixels,
+                clear_rect,
+                reply: reply_tx,
+            })));
         if send_res.is_err() {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

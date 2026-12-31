@@ -228,12 +228,14 @@ impl ImageStage {
                     Ordering::Relaxed,
                 );
                 let (evict_tx, evict_rx) = mpsc::sync_channel(1);
-                let send_res =
-                    self.ensure_worker_flushed()?
-                        .send(WorkerMsg::EvictResidentSurfaces {
+                let send_res = self.ensure_worker_flushed()?.send(
+                    WorkerMsg::EvictResidentSurfaces(Box::new(
+                        super::worker::EvictResidentSurfacesMsg {
                             image_ids: victim_ids,
                             reply: evict_tx,
-                        });
+                        },
+                    )),
+                );
                 if send_res.is_err() {
                     self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                     return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -405,12 +407,14 @@ impl ImageStage {
         key: &ResidentSurfaceKey,
     ) -> Result<Option<ResidentSurfaceReadbackBytes>, GpuExecError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self
-            .ensure_worker_flushed()?
-            .send(WorkerMsg::ReadbackResidentSurface {
-                key: key.clone(),
-                reply: reply_tx,
-            });
+        let send_res = self.ensure_worker_flushed()?.send(
+            WorkerMsg::ReadbackResidentSurface(Box::new(
+                super::worker::ReadbackResidentSurfaceMsg {
+                    key: key.clone(),
+                    reply: reply_tx,
+                },
+            )),
+        );
         if send_res.is_err() {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

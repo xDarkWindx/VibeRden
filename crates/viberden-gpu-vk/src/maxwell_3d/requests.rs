@@ -362,11 +362,17 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) fallback_render_extent: (u32, u32),
     pub(crate) resident_textures: &'a [ResidentTexBinding],
     pub(crate) resident_tex_banks: [&'a [ResidentTexBinding]; 2],
-    pub(crate) normal_textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
+    /// Immutable decoded normal-texture banks (`VS`/`FS`) passed directly to avoid per-draw
+    /// `Maxwell3dTextureUpload` stack copies and enable O(1) `Arc::ptr_eq` bank skips.
+    pub(crate) decoded_tex_banks: &'a [Option<Arc<[crate::maxwell_3d_sink::DecodedTexture2d]>>; 2],
+    pub(crate) decoded_textures: &'a [crate::maxwell_3d_sink::DecodedTexture2d],
     pub(crate) evict_texture_content_ids: &'a [u64],
     /// Bindless heap content when a stage reads the heap.
     pub(crate) heap: Option<HeapDrawInput<'a>>,
     pub(crate) desc: &'a Maxwell3dDrawDesc<'a>,
+    /// Owned constant buffers passed directly from the worker message (bypassing stack-array
+    /// ref gathering and avoiding `Arc<FoundConstants>` derefs on `UniformKeepCache` hits).
+    pub(crate) owned_cbufs: Option<&'a [(ShaderStage, u32, crate::maxwell_3d_sink::CbufData)]>,
     pub(crate) cbuf_ids: &'a [u64],
     /// Optional `(stage, cb_slot, byte_offset)` UBO ranges patched on GPU from the SL-5 indirect
     /// indexed draw slot (`[baseVertex, baseInstance]`, 8 bytes at `slot_base + 12`).
@@ -395,6 +401,8 @@ pub(crate) struct ResidentDrawRequest<'a> {
     /// GPU-resident index buffer binding `(content_id, offset_at_first_index, slice_bytes)` stored
     /// in `self.resident_ssbos`.
     pub(crate) resident_ib: Option<(u64, u64, u64)>,
+    /// Precomputed max attribute byte end per vertex stream binding (`0..32`) from cached preamble.
+    pub(crate) stream_attr_ends: Option<&'a [u64; 32]>,
     /// Precomputed maximum non-restart index for indexed draws so the worker skips rescanning.
     pub(crate) cached_max_index: MaxIndexScan,
     pub(crate) xfb_config: Option<&'a Arc<XfbConfig>>,

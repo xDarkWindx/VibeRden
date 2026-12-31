@@ -765,12 +765,14 @@ pub(super) fn fetch_bindless_heap(
                         let clear_heap = *clear_heap_on_first_preload;
                         *clear_heap_on_first_preload = false;
                         if tx
-                            .send(WorkerMsg::PreloadTexturesAsync {
-                                target: *target_key,
-                                textures: std::mem::take(preload_batch),
-                                evict_content_ids,
-                                clear_heap_bindings: clear_heap,
-                            })
+                            .send(WorkerMsg::PreloadTexturesAsync(Box::new(
+                                super::worker::PreloadTexturesAsyncMsg {
+                                    target: *target_key,
+                                    textures: std::mem::take(preload_batch),
+                                    evict_content_ids,
+                                    clear_heap_bindings: clear_heap,
+                                },
+                            )))
                             .is_ok()
                             && let Some(c) = cache.as_deref_mut()
                         {
@@ -1068,12 +1070,14 @@ pub(super) fn fetch_bindless_heap(
                 .map_or_else(Vec::new, TextureDecodeCache::take_pending_evictions);
             let clear_heap = clear_heap_on_first_preload;
             if tx
-                .send(WorkerMsg::PreloadTexturesAsync {
-                    target: *target_key,
-                    textures: std::mem::take(&mut preload_batch),
-                    evict_content_ids,
-                    clear_heap_bindings: clear_heap,
-                })
+                .send(WorkerMsg::PreloadTexturesAsync(Box::new(
+                    super::worker::PreloadTexturesAsyncMsg {
+                        target: *target_key,
+                        textures: std::mem::take(&mut preload_batch),
+                        evict_content_ids,
+                        clear_heap_bindings: clear_heap,
+                    },
+                )))
                 .is_ok()
                 && let Some(c) = cache
             {

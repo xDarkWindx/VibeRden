@@ -4,20 +4,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_gpu_core::maxwell::{
-    ConstantWindow, ConstantsAhead, ConstantsShared, DEFAULT_MAX_SURFACE_BYTES, DrawConstantNeeds,
-    GpuExecError, GpuMemoryBus, Maxwell3dConstBufferBinding, Maxwell3dDrawSnapshot,
-    NativeRootTables,
+    ConstantWindow, ConstantsAhead, ConstantsAheadCheck, ConstantsShared,
+    DEFAULT_MAX_SURFACE_BYTES, DrawConstantNeeds, GpuExecError, GpuMemoryBus,
+    Maxwell3dConstBufferBinding, Maxwell3dDrawSnapshot, NativeRootTables,
 };
 use viberden_shader::{CbufBinding, ShaderStage};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
-use super::constants_ahead::{GivenConstants, add_needs, window_of};
+use super::constants_ahead::{GivenConstants, add_needs};
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ssbo_cache::SsboContentCache;
 use super::tic::check_surface_limit;
 use super::worker::{
     CbufArcPool, CbufData, INLINE_CBUF_CAP, MAX_LOCAL_CBUF_ARCS_PER_LEN, MAX_LOCAL_CBUF_ARCS_TOTAL,
-    MAX_RECYCLED_CBUF_LEN, OptionalDrawStages,
+    MAX_RECYCLED_CBUF_LEN, OptionalDrawStages, PrecomputedDrawCbuf,
 };
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
@@ -3497,7 +3497,7 @@ fn fetch_stage_cbufs_cached(
                     expected = Some(found);
                 } else {
                     let id = found.id;
-                    out.push((stage, cbuf.binding, CbufData::Found(found)));
+                    out.push((stage, cbuf.binding, CbufData::from_found(found)));
                     out_ids.push(id);
                     continue;
                 }
@@ -3763,6 +3763,126 @@ fn draw_stage_cpu_read_cbuf_mask(
 ) -> u32 {
     let (fixed, uses_bindless) = split_draw_stage_cpu_read_cbuf_mask(resources);
     resolve_cpu_read_cbuf_mask(fixed, uses_bindless, bindless_cb_slot)
+}
+
+/// Fast-path batch constant-buffer adoption for cached VS/FS draw preambles when `constants_ahead`
+/// is `On` and every window matches precomputed bindings and passes `verify_constants_ahead_batch`.
+/// Leaves `ahead.found` untouched and returns `false` on any miss/partial/verify/arm_ro case so
+/// the caller can fall back seamlessly to [`fetch_all_draw_cbufs_cached`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses caller scratch Vecs, preamble plan, and mapping epochs without extra wrappers"
+)]
+#[inline]
+pub(super) fn try_take_precomputed_draw_cbufs_ahead(
+    plan: &[PrecomputedDrawCbuf],
+    matched_needs: &mut Option<(Arc<DrawConstantNeeds>, bool)>,
+    cmd: &Maxwell3dDrawSnapshot,
+    cur_mapping: (Option<u64>, Option<u64>),
+    bus: &dyn GpuMemoryBus,
+    cbuf_cache: &mut CbufReadCache,
+    resident_ubos: &mut Vec<(ShaderStage, u32, u64, u64, usize)>,
+    cbufs: &mut Vec<(ShaderStage, u32, CbufData)>,
+    cbuf_ids: &mut Vec<u64>,
+    ahead: &mut ConstantsAhead,
+    shared: &ConstantsShared,
+) -> bool {
+    let n = plan.len();
+    if n == 0
+        || ahead.found.len() != n
+        || shared.mode() != viberden_policy::ConstantsAheadMode::On
+        || cur_mapping != (Some(ahead.mapping.0), Some(ahead.mapping.1))
+    {
+        return false;
+    }
+    let zero_past_range = cbuf_cache.zero_past_range;
+    let Some(needs_arc) = ahead.needs.as_ref() else {
+        return false;
+    };
+    let needs_ok = if let Some((cached_arc, cached_z)) = matched_needs.as_ref()
+        && *cached_z == zero_past_range
+        && Arc::ptr_eq(cached_arc, needs_arc)
+    {
+        true
+    } else if needs_arc.is_zero_past_range == zero_past_range
+        && needs_arc.windows.len() == n
+        && plan.iter().zip(needs_arc.windows.iter()).all(|(p, w)| {
+            w.group == p.group
+                && w.slot == p.slot
+                && w.whole == p.whole
+                && w.declared == p.declared
+        })
+    {
+        *matched_needs = Some((Arc::clone(needs_arc), zero_past_range));
+        true
+    } else {
+        false
+    };
+    if !needs_ok {
+        return false;
+    }
+    let mut prechecked = [ConstantsAheadCheck::Unchecked; 32];
+    if !bus.verify_constants_ahead_batch(&ahead.found, &mut prechecked) {
+        return false;
+    }
+    let mut compared = 0_u64;
+    let mut ids = [0_u64; 32];
+    for (i, (p, opt_f)) in plan.iter().zip(ahead.found.iter()).enumerate() {
+        let status = prechecked[i];
+        if status == ConstantsAheadCheck::EqualBytes {
+            compared = compared.saturating_add(1);
+        } else if status != ConstantsAheadCheck::Clean {
+            return false;
+        }
+        let Some(found) = opt_f.as_deref() else {
+            return false;
+        };
+        if found.request_arm_ro {
+            return false;
+        }
+        let Some(bound) = cmd
+            .const_buffers
+            .get(usize::from(p.group))
+            .and_then(|s| s.get(usize::from(p.slot)))
+            .copied()
+            .flatten()
+        else {
+            return false;
+        };
+        if bound.address.get() == 0 || bound.address.get() != found.va || bound.size == 0 {
+            return false;
+        }
+        let (exp_read, exp_len) = if !p.whole {
+            (p.declared.min(bound.size), p.declared)
+        } else {
+            ConstantWindow {
+                group: p.group,
+                slot: p.slot,
+                whole: true,
+                declared: p.declared,
+            }
+            .lens(bound.size, zero_past_range)
+        };
+        if found.read != exp_read || found.bytes.len() != exp_len as usize {
+            return false;
+        }
+        ids[i] = found.id;
+    }
+    cbufs.clear();
+    cbuf_ids.clear();
+    resident_ubos.clear();
+    cbuf_ids.extend_from_slice(&ids[..n]);
+    cbufs.extend(plan.iter().zip(ahead.found.drain(..)).map(|(p, opt_f)| {
+        let data = match opt_f {
+            Some(found) => CbufData::from_found(found),
+            None => CbufData::from_slice(&[]),
+        };
+        (p.stage, u32::from(p.slot), data)
+    }));
+    cbuf_cache
+        .ahead_counters
+        .record_fast_batch(shared, n as u64, compared);
+    true
 }
 
 #[expect(
@@ -4805,8 +4925,8 @@ mod inline_coherence_tests {
 
         let (z64_a, z64_id_a) = cache.zero_cbuf_data(64);
         let (z64_b, z64_id_b) = cache.zero_cbuf_data(64);
-        assert!(matches!(z64_a, CbufData::Inline { len: 64, .. }));
-        assert!(matches!(z64_b, CbufData::Inline { len: 64, .. }));
+        assert!(matches!(z64_a, CbufData::Shared(ref arc) if arc.len() == 64));
+        assert!(matches!(z64_b, CbufData::Shared(ref arc) if arc.len() == 64));
         assert_ne!(z64_id_a, 0);
         assert_eq!(z64_id_a, z64_id_b);
         assert_ne!(z64_id_a, z16_id_a);

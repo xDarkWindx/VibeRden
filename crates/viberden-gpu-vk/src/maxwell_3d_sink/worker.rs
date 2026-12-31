@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
-    GpuExecError, Maxwell3dReportValue, RENDER_REPORT_BYTES, RenderTest,
+    DrawConstantNeeds, FoundConstants, GpuExecError, Maxwell3dReportValue, RENDER_REPORT_BYTES,
+    RenderTest,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
@@ -373,15 +374,6 @@ pub(super) struct WorkerResidentBlit2dReq {
     pub(super) pre_assigned_dst_image_id: Option<u64>,
 }
 
-pub(super) enum WorkerSsboSlice {
-    Resident {
-        content_id: u64,
-        offset: u64,
-        len: usize,
-    },
-    Inline(SsboBytes),
-}
-
 pub(super) fn empty_page_stamps() -> Arc<[(PageIndex, ContentEpoch)]> {
     static EMPTY: std::sync::OnceLock<Arc<[(PageIndex, ContentEpoch)]>> =
         std::sync::OnceLock::new();
@@ -413,7 +405,84 @@ pub(super) fn empty_guest_ranges() -> Arc<[viberden_gpu_core::GpuVAddrRange]> {
 
 pub(super) const INLINE_CBUF_CAP: usize = CbufData::INLINE;
 
-pub(crate) use viberden_gpu_core::maxwell::ConstBytes as CbufData;
+/// Compact 24-byte constant-buffer payload carried in draw/compute `cbufs` vectors across
+/// `gpu-back` -> `gpu-image` -> `viberden-vk-maxwell3d`. Keeping `INLINE = 16` (fitting inside the
+/// 24-byte size already required by `Shared(Arc<[u8]>)`) shrinks `(ShaderStage, u32, CbufData)`
+/// from 80 bytes to 32 bytes (exact half cache line), cutting `Vec::push` and cross-thread L3
+/// bandwidth by 60% while `FoundConstants::bytes` retains 64-byte inline storage on `gpu-front`.
+#[derive(Debug, Clone)]
+pub(crate) enum CbufData {
+    /// Carries cached `bytes.len()` in the 8-byte enum padding so `vk-maxwell3d` checks lengths on
+    /// `UniformKeepCache` hits without dereferencing `Arc<FoundConstants>` across CPU cores.
+    Found(Arc<FoundConstants>, u32),
+    Shared(Arc<[u8]>),
+    Inline {
+        len: u16,
+        data: [u8; Self::INLINE],
+    },
+}
+
+impl CbufData {
+    pub(crate) const INLINE: usize = 16;
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_found(found: Arc<FoundConstants>) -> Self {
+        let len = u32::try_from(found.bytes.len()).unwrap_or(u32::MAX);
+        Self::Found(found, len)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_slice(slice: &[u8]) -> Self {
+        if slice.len() <= Self::INLINE
+            && let Ok(len) = u16::try_from(slice.len())
+        {
+            let mut data = [0u8; Self::INLINE];
+            if let Some(dst) = data.get_mut(..slice.len()) {
+                dst.copy_from_slice(slice);
+            }
+            return Self::Inline { len, data };
+        }
+        Self::Shared(Arc::from(slice))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Found(_, len) => *len as usize,
+            Self::Shared(arc) => arc.len(),
+            Self::Inline { len, .. } => usize::from(*len),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Found(arc, _) => arc.bytes.as_slice(),
+            Self::Shared(arc) => arc.as_ref(),
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+        }
+    }
+}
+
+impl AsRef<[u8]> for CbufData {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for CbufData {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 
 static NEXT_DRAW_PREAMBLE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -423,6 +492,79 @@ pub(super) fn alloc_draw_preamble_id() -> u64 {
 
 /// Immutable shaders + vertex layout + blend states shared across consecutive draws hitting
 /// [`LastDrawPreambleCache`], collapsing per-draw shader/layout/blend clones & swaps into one `Arc`.
+/// Precomputed constant-buffer window metadata for one VS/FS binding on a cached draw preamble
+/// (eliminating per-binding `ConstantWindow` construction, `NativeRootTables::is_bank`, and
+/// `dynamic_cbuf_mask` shifts on the 99% `constants_ahead` fast path).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PrecomputedDrawCbuf {
+    pub(super) stage: ShaderStage,
+    pub(super) group: u8,
+    pub(super) slot: u8,
+    pub(super) whole: bool,
+    pub(super) declared: u32,
+}
+
+pub(super) fn build_precomputed_draw_cbuf_plan(
+    vs_tr: &TranslateResult,
+    fs_tr: &TranslateResult,
+    out: &mut Vec<PrecomputedDrawCbuf>,
+) {
+    out.clear();
+    let total = vs_tr
+        .resources
+        .cbufs
+        .len()
+        .saturating_add(fs_tr.resources.cbufs.len());
+    if total == 0 || total > 32 {
+        return;
+    }
+    if out.capacity() < total {
+        out.reserve(total.saturating_sub(out.len()));
+    }
+    for (stage, group, res) in [
+        (
+            vs_tr.stage,
+            super::BIND_GROUP_STAGE_VERTEX,
+            &vs_tr.resources,
+        ),
+        (
+            ShaderStage::Fragment,
+            super::BIND_GROUP_STAGE_FRAGMENT,
+            &fs_tr.resources,
+        ),
+    ] {
+        let Ok(group_u8) = u8::try_from(group) else {
+            out.clear();
+            return;
+        };
+        for cbuf in &res.cbufs {
+            if viberden_gpu_core::maxwell::NativeRootTables::is_bank(cbuf.binding)
+                || cbuf.binding as usize >= viberden_gpu_core::maxwell::MAX_CONST_BUFFER_SLOTS
+            {
+                out.clear();
+                return;
+            }
+            let Ok(slot_u8) = u8::try_from(cbuf.binding) else {
+                out.clear();
+                return;
+            };
+            let whole = 1_u32
+                .checked_shl(cbuf.binding)
+                .is_some_and(|bit| (res.dynamic_cbuf_mask & bit) != 0);
+            let declared = (cbuf.max_byte_offset / 16)
+                .saturating_add(1)
+                .saturating_mul(16);
+            out.push(PrecomputedDrawCbuf {
+                stage,
+                group: group_u8,
+                slot: slot_u8,
+                whole,
+                declared,
+            });
+        }
+    }
+}
+
 pub(super) struct CachedDrawPreamblePayload {
     pub(super) preamble_id: u64,
     pub(super) vs_key: Option<ShaderCacheKey>,
@@ -439,7 +581,9 @@ pub(super) struct CachedDrawPreamblePayload {
     pub(super) vs_cpu_read_uses_bindless: bool,
     pub(super) fs_cpu_read_cbuf_fixed: u32,
     pub(super) fs_cpu_read_uses_bindless: bool,
+    pub(super) has_writable_si: bool,
     pub(super) blend_states: Vec<BlendState>,
+    pub(super) cbuf_plan: Vec<PrecomputedDrawCbuf>,
 }
 
 pub(super) fn compute_stream_attr_ends(
@@ -620,6 +764,9 @@ pub(super) struct LastDrawPreambleCache {
     pub(super) base_rasterizer_state: RasterizerState,
     pub(super) depth_bias: DepthBiasParams,
     pub(super) payload: Option<Arc<CachedDrawPreamblePayload>>,
+    /// Last `Arc<DrawConstantNeeds>` + `is_zero_past_range` proven identical to `payload.cbuf_plan`
+    /// so consecutive draws validate front needs in a single `Arc::ptr_eq`.
+    pub(super) matched_const_needs: Option<(Arc<DrawConstantNeeds>, bool)>,
 }
 
 /// Immutable resident RT + ZETA attachment requirements shared across consecutive draws hitting
@@ -671,7 +818,7 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) cbuf_ids: Vec<u64>,
     pub(super) indirect_ubo_patches: Vec<(ShaderStage, u32, u64)>,
     pub(super) resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
-    pub(super) ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
+    pub(super) ssbos: Vec<(ShaderStage, u32, SsboBytes)>,
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
     /// Bytes `(content_id, start, end)` that the draw may write in buffers that stay on the GPU.
     pub(super) written_ssbos: Vec<(u64, u64, u64)>,
@@ -708,25 +855,27 @@ type WorkerDrawReply = Result<
     VkBackendError,
 >;
 
+pub(super) struct SetRenderConditionMsg {
+    pub(super) cond_seq: u64,
+    pub(super) page: Option<(u64, u64)>,
+    pub(super) offset: u16,
+    pub(super) test: RenderTest,
+    pub(super) ram_fallback: [u8; RENDER_REPORT_BYTES],
+}
+
 /// What the stream does to the counters of samples that pass the depth test.
 pub(super) enum ZPassMsg {
     Select(Option<ChannelHandle>),
     Clear(ChannelHandle),
-    Report(Maxwell3dReportValue, ZPassReportTarget),
+    Report(Box<(Maxwell3dReportValue, ZPassReportTarget)>),
     /// Value after every draw sent before.
-    Read(ChannelHandle, SyncSender<Result<u64, VkBackendError>>),
+    Read(Box<(ChannelHandle, SyncSender<Result<u64, VkBackendError>>)>),
     /// Evaluate deferred render condition on GPU in stream order.
-    SetRenderCondition {
-        cond_seq: u64,
-        page: Option<(u64, u64)>,
-        offset: u16,
-        test: RenderTest,
-        ram_fallback: [u8; RENDER_REPORT_BYTES],
-    },
+    SetRenderCondition(Box<SetRenderConditionMsg>),
     /// Store a render condition already resolved to a constant boolean on `ImageStage`.
     SetRenderConditionImmediate(u64, bool),
     /// Synchronously resolve a deferred render condition for rare `ExactDraw` fallback.
-    ResolveCond(u64, SyncSender<Result<bool, VkBackendError>>),
+    ResolveCond(Box<(u64, SyncSender<Result<bool, VkBackendError>>)>),
 }
 
 /// Reply to [`WorkerMsg::ReadbackDirtySsbos`], pairing readback spans with the highest global
@@ -737,18 +886,204 @@ pub(super) struct DirtySsbosReadback {
     pub(super) applied_overlay_patch_seq: u64,
 }
 
+pub(super) struct QueryDeviceCapsMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) reply: SyncSender<Result<ShaderDeviceCaps, VkBackendError>>,
+}
+
+pub(super) struct ClearMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) clear_color: Maxwell3dClearColor,
+    pub(super) initial_rt_pixels: Option<Vec<u8>>,
+    pub(super) clear_rect: Option<Maxwell3dScissor>,
+    pub(super) reply: SyncSender<Result<Vec<u8>, VkBackendError>>,
+}
+
+pub(super) struct ResidentDrawMsg {
+    pub(super) req: Box<WorkerResidentDrawReq>,
+    pub(super) force_flush: bool,
+    pub(super) reply: SyncSender<Result<ResidentDrawOutput, VkBackendError>>,
+}
+
+pub(super) struct ResidentClearMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) color: Option<Box<WorkerResidentClearColorReq>>,
+    pub(super) zeta: Option<Box<WorkerResidentClearZetaReq>>,
+    pub(super) force_flush: bool,
+    pub(super) reply: SyncSender<Result<ResidentClearResult, VkBackendError>>,
+}
+
+pub(super) struct ResidentClearAsyncMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) color: Option<Box<WorkerResidentClearColorReq>>,
+    pub(super) zeta: Option<Box<WorkerResidentClearZetaReq>>,
+    pub(super) optimistic_sync: Option<OptimisticSurfaceSync>,
+}
+
+pub(super) struct HandOverAsyncMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) req: Box<HandOverReq>,
+    pub(super) optimistic_sync: OptimisticSurfaceSync,
+}
+
+pub(super) struct TrimAndCreateSurfaceAsyncMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) req: Box<crate::maxwell_3d::TrimAndCreateSurfaceReq>,
+    pub(super) optimistic_sync: OptimisticSurfaceSync,
+}
+
+pub(super) struct ResidentComputeMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) req: Box<ResidentComputeReq>,
+    pub(super) reply: SyncSender<Result<ResidentComputeOutput, VkBackendError>>,
+}
+
+pub(super) struct ResidentComputeAsyncMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) req: Box<ResidentComputeReq>,
+    pub(super) optimistic_sync: Option<OptimisticSurfaceSync>,
+}
+
+pub(super) struct PreloadTexturesAsyncMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) textures: Vec<DecodedTexture2d>,
+    pub(super) evict_content_ids: Vec<u64>,
+    pub(super) clear_heap_bindings: bool,
+}
+
+pub(super) struct SnapshotListWordsAsyncMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) slot: u32,
+    pub(super) src: ListSnapshotSrc,
+    pub(super) count: u8,
+    pub(super) draw_words: Option<ListDrawWords>,
+    pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
+}
+
+pub(super) struct LandListWordsAsyncMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) slot: u32,
+    pub(super) first_word: u8,
+    pub(super) count: u8,
+    pub(super) dst_content_id: u64,
+    pub(super) dst_offset: u64,
+    pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
+    pub(super) early_copies: Vec<EarlyCopy>,
+}
+
+pub(super) struct FillResidentSsboMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) content_id: u64,
+    pub(super) offset: u64,
+    pub(super) len: u64,
+    pub(super) data: u32,
+    pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
+    pub(super) early_copies: Vec<EarlyCopy>,
+    pub(super) discard_surfaces: Vec<u64>,
+}
+
+pub(super) struct CopyResidentSsboMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) src_content_id: u64,
+    pub(super) src_offset: u64,
+    pub(super) dst_content_id: u64,
+    pub(super) dst_offset: u64,
+    pub(super) len: u64,
+    pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
+    pub(super) early_copies: Vec<EarlyCopy>,
+    pub(super) discard_surfaces: Vec<u64>,
+}
+
+pub(super) struct ReadListSlotsMsg {
+    pub(super) slots: Vec<u32>,
+    pub(super) reply: SyncSender<Result<Vec<u32>, VkBackendError>>,
+}
+
+pub(super) struct ReadbackDirtySurfacesMsg {
+    pub(super) phys_ranges: Option<Vec<(u64, u64)>>,
+    pub(super) reply: SyncSender<Result<Vec<DirtySurfaceReadback>, VkBackendError>>,
+}
+
+pub(super) struct ApplyBufferUpdatesMsg {
+    pub(super) target: ActiveSessionKey,
+    pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
+    pub(super) early_copies: Vec<EarlyCopy>,
+}
+
+pub(super) struct ReadbackDirtySsbosMsg {
+    pub(super) parts: Option<Vec<SsboPart>>,
+    pub(super) reply: SyncSender<Result<DirtySsbosReadback, VkBackendError>>,
+}
+
+pub(super) struct LandSsbosEarlyMsg {
+    pub(super) parts: Vec<SsboPart>,
+    pub(super) reply: SyncSender<()>,
+}
+
+pub(super) struct MarkSurfaceCleanMsg {
+    pub(super) image_id: u64,
+    pub(super) expected_producer_gen: u64,
+    pub(super) fresh_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    pub(super) fresh_region_write_epoch: Option<u64>,
+    pub(super) reply: SyncSender<u64>,
+}
+
+pub(super) struct ReadbackResidentSurfaceMsg {
+    pub(super) key: ResidentSurfaceKey,
+    pub(super) reply: SyncSender<Result<Option<ResidentSurfaceReadbackBytes>, VkBackendError>>,
+}
+
+pub(super) struct ReadbackResidentRgba8Msg {
+    pub(super) phys_ranges: Vec<(u64, u64)>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) crop: Option<[u32; 4]>,
+    pub(super) flip_v: bool,
+    pub(super) force_opaque_alpha: bool,
+    pub(super) reply: SyncSender<Result<Option<PresentPixels>, VkBackendError>>,
+}
+
+pub(super) struct EvictResidentSurfacesMsg {
+    pub(super) image_ids: Vec<u64>,
+    pub(super) reply: SyncSender<u64>,
+}
+
+pub(super) struct ForgetLeftoversMsg {
+    pub(super) phys_ranges: Vec<(u64, u64)>,
+    pub(super) reply: SyncSender<crate::maxwell_3d::ForgottenLeftovers>,
+}
+
+pub(super) struct ForgetLeftoversAsyncMsg {
+    pub(super) forget_seq: u64,
+    pub(super) target_ids: Vec<u64>,
+    pub(super) phys_ranges: Vec<(u64, u64)>,
+}
+
+pub(super) struct TryPresentResidentMsg {
+    pub(super) phys_ranges: Vec<(u64, u64)>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) crop: Option<[u32; 4]>,
+    pub(super) flip_v: bool,
+    pub(super) reply: SyncSender<Result<bool, VkBackendError>>,
+}
+
+pub(super) struct PresentRgba8FallbackMsg {
+    pub(super) src_rgba: Vec<u8>,
+    pub(super) src_w: u32,
+    pub(super) src_h: u32,
+    pub(super) flip_v: bool,
+    pub(super) reply: SyncSender<Result<(), VkBackendError>>,
+}
+
+pub(super) struct SetWindowDisplayMsg {
+    pub(super) display: DisplayConfig,
+    pub(super) reply: SyncSender<Result<(), VkBackendError>>,
+}
+
 pub(super) enum WorkerMsg {
-    QueryDeviceCaps {
-        target: ActiveSessionKey,
-        reply: SyncSender<Result<ShaderDeviceCaps, VkBackendError>>,
-    },
-    Clear {
-        target: ActiveSessionKey,
-        clear_color: Maxwell3dClearColor,
-        initial_rt_pixels: Option<Vec<u8>>,
-        clear_rect: Option<Maxwell3dScissor>,
-        reply: SyncSender<Result<Vec<u8>, VkBackendError>>,
-    },
+    QueryDeviceCaps(Box<QueryDeviceCapsMsg>),
+    Clear(Box<ClearMsg>),
     Draw {
         req: Box<WorkerDrawReq>,
         reply: SyncSender<WorkerDrawReply>,
@@ -758,200 +1093,69 @@ pub(super) enum WorkerMsg {
     QueryResidentSurfaces {
         reply: SyncSender<Result<(SurfaceList, SurfaceEpochs), VkBackendError>>,
     },
-    ResidentClear {
-        target: ActiveSessionKey,
-        color: Option<Box<WorkerResidentClearColorReq>>,
-        zeta: Option<Box<WorkerResidentClearZetaReq>>,
-        force_flush: bool,
-        reply: SyncSender<Result<ResidentClearResult, VkBackendError>>,
-    },
-    ResidentDraw {
-        req: Box<WorkerResidentDrawReq>,
-        force_flush: bool,
-        reply: SyncSender<Result<ResidentDrawOutput, VkBackendError>>,
-    },
+    ResidentClear(Box<ResidentClearMsg>),
+    ResidentDraw(Box<ResidentDrawMsg>),
     ResidentBlit2d {
         req: Box<WorkerResidentBlit2dReq>,
         reply: SyncSender<Result<Option<ResidentBlit2dResult>, VkBackendError>>,
     },
-    ResidentClearAsync {
-        target: ActiveSessionKey,
-        color: Option<Box<WorkerResidentClearColorReq>>,
-        zeta: Option<Box<WorkerResidentClearZetaReq>>,
-        optimistic_sync: Option<OptimisticSurfaceSync>,
-    },
+    ResidentClearAsync(Box<ResidentClearAsyncMsg>),
     ResidentDrawAsync {
         req: Box<WorkerResidentDrawReq>,
-        optimistic_sync: Option<OptimisticSurfaceSync>,
+        optimistic_sync: Option<Box<OptimisticSurfaceSync>>,
     },
     ResidentBlit2dAsync {
         req: Box<WorkerResidentBlit2dReq>,
-        optimistic_sync: Option<OptimisticSurfaceSync>,
+        optimistic_sync: Option<Box<OptimisticSurfaceSync>>,
     },
     /// A new image takes the bytes that others hold of its guest memory.
-    HandOverAsync {
-        target: ActiveSessionKey,
-        req: Box<HandOverReq>,
-        optimistic_sync: OptimisticSurfaceSync,
-    },
+    HandOverAsync(Box<HandOverAsyncMsg>),
     /// Zero-copy trim of partially overwritten dirty surfaces on a `full_overwrite` target.
-    TrimAndCreateSurfaceAsync {
-        target: ActiveSessionKey,
-        req: Box<crate::maxwell_3d::TrimAndCreateSurfaceReq>,
-        optimistic_sync: OptimisticSurfaceSync,
-    },
-    ResidentCompute {
-        target: ActiveSessionKey,
-        req: Box<ResidentComputeReq>,
-        reply: SyncSender<Result<ResidentComputeOutput, VkBackendError>>,
-    },
-    ResidentComputeAsync {
-        target: ActiveSessionKey,
-        req: Box<ResidentComputeReq>,
-        optimistic_sync: Option<OptimisticSurfaceSync>,
-    },
-    PreloadTexturesAsync {
-        target: ActiveSessionKey,
-        textures: Vec<DecodedTexture2d>,
-        evict_content_ids: Vec<u64>,
-        clear_heap_bindings: bool,
-    },
+    TrimAndCreateSurfaceAsync(Box<TrimAndCreateSurfaceAsyncMsg>),
+    ResidentCompute(Box<ResidentComputeMsg>),
+    ResidentComputeAsync(Box<ResidentComputeAsyncMsg>),
+    PreloadTexturesAsync(Box<PreloadTexturesAsyncMsg>),
     /// Guest 3D engine synchronization barrier (`WAIT_FOR_IDLE` or `FRAGMENT_BARRIER`).
     GraphicsBarrier(GraphicsBarrierKind),
     /// SL-5: snapshot `count` indirect list words into device-local slot `slot`.
-    SnapshotListWordsAsync {
-        target: ActiveSessionKey,
-        slot: u32,
-        src: ListSnapshotSrc,
-        count: u8,
-        draw_words: Option<ListDrawWords>,
-        ssbo_updates: Vec<ResidentSsboUpdate>,
-    },
+    SnapshotListWordsAsync(Box<SnapshotListWordsAsyncMsg>),
     /// SL-5: copy `count` contiguous carried 32-bit words from `slot[first_word..first_word+count]`
     /// into a resident SSBO on GPU.
-    LandListWordsAsync {
-        target: ActiveSessionKey,
-        slot: u32,
-        first_word: u8,
-        count: u8,
-        dst_content_id: u64,
-        dst_offset: u64,
-        ssbo_updates: Vec<ResidentSsboUpdate>,
-        early_copies: Vec<EarlyCopy>,
-    },
+    LandListWordsAsync(Box<LandListWordsAsyncMsg>),
     /// Fills a 4-byte-aligned range inside a resident SSBO with `data` (`vkCmdFillBuffer`),
     /// avoiding `VkImage` creation for linear buffer clears.
-    FillResidentSsbo {
-        target: ActiveSessionKey,
-        content_id: u64,
-        offset: u64,
-        len: u64,
-        data: u32,
-        ssbo_updates: Vec<ResidentSsboUpdate>,
-        early_copies: Vec<EarlyCopy>,
-        discard_surfaces: Vec<u64>,
-    },
-    CopyResidentSsbo {
-        target: ActiveSessionKey,
-        src_content_id: u64,
-        src_offset: u64,
-        dst_content_id: u64,
-        dst_offset: u64,
-        len: u64,
-        ssbo_updates: Vec<ResidentSsboUpdate>,
-        early_copies: Vec<EarlyCopy>,
-        discard_surfaces: Vec<u64>,
-    },
+    FillResidentSsbo(Box<FillResidentSsboMsg>),
+    CopyResidentSsbo(Box<CopyResidentSsboMsg>),
     /// SL-5: download raw 3-word payloads for `slots` to host memory.
-    ReadListSlots {
-        slots: Vec<u32>,
-        reply: SyncSender<Result<Vec<u32>, VkBackendError>>,
-    },
+    ReadListSlots(Box<ReadListSlotsMsg>),
     ZPass(ZPassMsg),
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
     },
-    ReadbackDirtySurfaces {
-        phys_ranges: Option<Vec<(u64, u64)>>,
-        reply: SyncSender<Result<Vec<DirtySurfaceReadback>, VkBackendError>>,
-    },
+    ReadbackDirtySurfaces(Box<ReadbackDirtySurfacesMsg>),
     /// Delivers Data-phase SSBO/geometry buffer updates and early-copy plans in stream order when
     /// `ImageStage` rejects a draw or compute dispatch before submitting it (Rule 7).
-    ApplyBufferUpdates {
-        target: ActiveSessionKey,
-        ssbo_updates: Vec<ResidentSsboUpdate>,
-        early_copies: Vec<EarlyCopy>,
-    },
-    ReadbackDirtySsbos {
-        /// All that the GPU wrote if there are none.
-        parts: Option<Vec<SsboPart>>,
-        reply: SyncSender<Result<DirtySsbosReadback, VkBackendError>>,
-    },
+    ApplyBufferUpdates(Box<ApplyBufferUpdatesMsg>),
+    ReadbackDirtySsbos(Box<ReadbackDirtySsbosMsg>),
     /// Lands these parts as soon as the GPU wrote them, unless somebody writes to them again. Replies
     /// after that.
-    LandSsbosEarly {
-        parts: Vec<SsboPart>,
-        reply: SyncSender<()>,
-    },
+    LandSsbosEarly(Box<LandSsbosEarlyMsg>),
     CheckProducerGen {
         image_id: u64,
         reply: SyncSender<Option<u64>>,
     },
-    MarkSurfaceClean {
-        image_id: u64,
-        expected_producer_gen: u64,
-        fresh_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
-        fresh_region_write_epoch: Option<u64>,
-        reply: SyncSender<u64>,
-    },
-    ReadbackResidentSurface {
-        key: ResidentSurfaceKey,
-        reply: SyncSender<Result<Option<ResidentSurfaceReadbackBytes>, VkBackendError>>,
-    },
-    ReadbackResidentRgba8 {
-        phys_ranges: Vec<(u64, u64)>,
-        width: u32,
-        height: u32,
-        crop: Option<[u32; 4]>,
-        flip_v: bool,
-        force_opaque_alpha: bool,
-        reply: SyncSender<Result<Option<PresentPixels>, VkBackendError>>,
-    },
-    EvictResidentSurfaces {
-        image_ids: Vec<u64>,
-        reply: SyncSender<u64>,
-    },
+    MarkSurfaceClean(Box<MarkSurfaceCleanMsg>),
+    ReadbackResidentSurface(Box<ReadbackResidentSurfaceMsg>),
+    ReadbackResidentRgba8(Box<ReadbackResidentRgba8Msg>),
+    EvictResidentSurfaces(Box<EvictResidentSurfacesMsg>),
     /// Answers with the images that owe nothing (or fewer bytes) any more.
-    ForgetLeftovers {
-        phys_ranges: Vec<(u64, u64)>,
-        reply: SyncSender<crate::maxwell_3d::ForgottenLeftovers>,
-    },
+    ForgetLeftovers(Box<ForgetLeftoversMsg>),
     /// Fire-and-forget counterpart of [`Self::ForgetLeftovers`] for published leftovers already
     /// removed from [`DirtySurfaceIndex`] on `gpu-back`.
-    ForgetLeftoversAsync {
-        forget_seq: u64,
-        target_ids: Vec<u64>,
-        phys_ranges: Vec<(u64, u64)>,
-    },
-    TryPresentResident {
-        phys_ranges: Vec<(u64, u64)>,
-        width: u32,
-        height: u32,
-        crop: Option<[u32; 4]>,
-        flip_v: bool,
-        reply: SyncSender<Result<bool, VkBackendError>>,
-    },
-    PresentRgba8Fallback {
-        src_rgba: Vec<u8>,
-        src_w: u32,
-        src_h: u32,
-        flip_v: bool,
-        reply: SyncSender<Result<(), VkBackendError>>,
-    },
-    SetWindowDisplay {
-        display: DisplayConfig,
-        reply: SyncSender<Result<(), VkBackendError>>,
-    },
+    ForgetLeftoversAsync(Box<ForgetLeftoversAsyncMsg>),
+    TryPresentResident(Box<TryPresentResidentMsg>),
+    PresentRgba8Fallback(Box<PresentRgba8FallbackMsg>),
+    SetWindowDisplay(Box<SetWindowDisplayMsg>),
     CaptureWindowScreenshot {
         reply: SyncSender<Result<PresentedScreenshot, VkBackendError>>,
     },
@@ -973,6 +1177,8 @@ pub(super) enum WorkerMsg {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<WorkerMsg>() <= 32);
 
 impl WorkerMsg {
     /// The variant's name, for diagnostics that tell messages apart by kind.
@@ -1047,7 +1253,7 @@ pub(super) fn map_worker_storage_images(
         .collect()
 }
 
-pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 512;
+pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 1024;
 pub(super) const DRAW_REQ_BATCH_XFER: usize = 64;
 pub(super) const MAX_RECYCLED_COMPUTE_REQS: usize = 128;
 pub(super) const COMPUTE_REQ_BATCH_XFER: usize = 16;
@@ -1140,6 +1346,7 @@ fn reset_draw_req_for_pool(
             p.vertex_layout.streams.clear();
             p.vertex_layout.attributes.clear();
             p.blend_states.clear();
+            p.cbuf_plan.clear();
             local_preambles.push(arc);
         }
         true
@@ -1147,13 +1354,35 @@ fn reset_draw_req_for_pool(
         false
     };
     req.cached_rt_zeta = None;
-    req.rts.clear();
-    req.zeta = None;
-    req.resident_textures.clear();
-    req.resident_tex_banks = [None, None];
-    req.normal_tex_banks = [None, None];
-    req.normal_textures.clear();
-    req.evict_texture_content_ids.clear();
+    if !req.rts.is_empty() {
+        req.rts.clear();
+    }
+    if req.zeta.is_some() {
+        req.zeta = None;
+    }
+    if !req.resident_textures.is_empty() {
+        req.resident_textures.clear();
+    }
+    let [r_vs, r_fs] = &mut req.resident_tex_banks;
+    if r_vs.is_some() {
+        *r_vs = None;
+    }
+    if r_fs.is_some() {
+        *r_fs = None;
+    }
+    let [n_vs, n_fs] = &mut req.normal_tex_banks;
+    if n_vs.is_some() {
+        *n_vs = None;
+    }
+    if n_fs.is_some() {
+        *n_fs = None;
+    }
+    if !req.normal_textures.is_empty() {
+        req.normal_textures.clear();
+    }
+    if !req.evict_texture_content_ids.is_empty() {
+        req.evict_texture_content_ids.clear();
+    }
     // Cached-preamble draws (99.5% of draws) never populate optional stages, pretranslated
     // shaders, or `vertex_layout`, so skip touching those 10 fields on the hot path.
     if !had_cached_preamble {
@@ -1168,39 +1397,62 @@ fn reset_draw_req_for_pool(
         req.vertex_layout.streams.clear();
         req.vertex_layout.attributes.clear();
     }
-    req.vertex_buffers.clear();
+    if !req.vertex_buffers.is_empty() {
+        req.vertex_buffers.clear();
+    }
     req.resident_vbs.clear();
     req.resident_ib = None;
     req.cached_max_index = None;
     if local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS {
-        for (_, _, data) in &mut req.cbufs {
-            if let CbufData::Shared(arc) = data
+        for (_, _, data) in req.cbufs.drain(..) {
+            if let CbufData::Shared(mut arc) = data
+                && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
                 && arc.len() <= MAX_RECYCLED_CBUF_LEN
-                && Arc::get_mut(arc).is_some()
+                && Arc::get_mut(&mut arc).is_some()
             {
-                if let CbufData::Shared(owned) = std::mem::replace(data, CbufData::EMPTY) {
-                    local_cbuf_arcs.push(owned);
-                    if local_cbuf_arcs.len() >= MAX_RECYCLED_CBUF_ARCS {
-                        break;
-                    }
-                }
+                local_cbuf_arcs.push(arc);
             }
         }
+    } else {
+        req.cbufs.clear();
     }
-    req.cbufs.clear();
     req.cbuf_ids.clear();
-    req.indirect_ubo_patches.clear();
-    req.resident_ubos.clear();
-    req.ssbos.clear();
-    req.ssbo_updates.clear();
-    req.shared_ssbo_groups.clear();
-    req.storage_images.clear();
-    req.xfb_config = None;
-    req.written_ssbos.clear();
-    req.early_copies.clear();
-    req.xfb_buffers.clear();
-    req.resident_storage_images.clear();
-    req.blend_states.clear();
+    if !req.indirect_ubo_patches.is_empty() {
+        req.indirect_ubo_patches.clear();
+    }
+    if !req.resident_ubos.is_empty() {
+        req.resident_ubos.clear();
+    }
+    if !req.ssbos.is_empty() {
+        req.ssbos.clear();
+    }
+    if !req.ssbo_updates.is_empty() {
+        req.ssbo_updates.clear();
+    }
+    if !req.shared_ssbo_groups.is_empty() {
+        req.shared_ssbo_groups.clear();
+    }
+    if !req.storage_images.is_empty() {
+        req.storage_images.clear();
+    }
+    if req.xfb_config.is_some() {
+        req.xfb_config = None;
+    }
+    if !req.written_ssbos.is_empty() {
+        req.written_ssbos.clear();
+    }
+    if !req.early_copies.is_empty() {
+        req.early_copies.clear();
+    }
+    if !req.xfb_buffers.is_empty() {
+        req.xfb_buffers.clear();
+    }
+    if !req.resident_storage_images.is_empty() {
+        req.resident_storage_images.clear();
+    }
+    if !req.blend_states.is_empty() {
+        req.blend_states.clear();
+    }
 }
 
 #[expect(clippy::vec_box, reason = "the boxes themselves are recycled")]
@@ -1321,33 +1573,6 @@ pub(super) fn should_publish_resident_snapshot(
     after_rev: Option<u64>,
 ) -> bool {
     is_err || session_recreated || after_rev != before_rev
-}
-
-fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64) {
-    (
-        tex.stage,
-        tex.slot,
-        Maxwell3dTextureUpload {
-            vk_format: tex.vk_format,
-            is_bc: tex.is_bc,
-            aspect: tex.aspect,
-            target: tex.target,
-            width: tex.width,
-            height: tex.height,
-            depth: tex.depth,
-            array_layers: tex.array_layers,
-            view_layers: tex.view_layers,
-            mip_levels: tex.mip_levels,
-            swizzle: tex.swizzle,
-            mip_regions: &tex.mip_regions,
-            data: &tex.pixels,
-            astc_gpu_block_dims: tex.astc_gpu_block_dims,
-            sampler: tex.sampler,
-            is_texel_buffer: tex.is_texel_buffer,
-            texel_window: tex.texel_window,
-        },
-        tex.content_id,
-    )
 }
 
 const EAGER_END_SUBMIT_MIN_OPS: u32 = 256;
@@ -1939,6 +2164,20 @@ impl WorkerState {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn collect_inline_ssbos<'a>(
+        ssbos: &'a [(ShaderStage, u32, SsboBytes)],
+    ) -> Vec<(ShaderStage, u32, &'a [u8])> {
+        let mut out = Vec::new();
+        for (stage, binding, bytes) in ssbos {
+            if bytes.content_id == 0 {
+                out.push((*stage, *binding, &bytes[..]));
+            }
+        }
+        out
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "builds the session request from one draw message"
@@ -1946,215 +2185,6 @@ impl WorkerState {
     fn handle_resident_draw(
         &mut self,
         req: &mut WorkerResidentDrawReq,
-        force_flush: bool,
-    ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let total_norm_tex = req
-            .normal_tex_banks
-            .iter()
-            .flatten()
-            .map(|b| b.len())
-            .sum::<usize>()
-            .saturating_add(req.normal_textures.len());
-        if total_norm_tex == 0 {
-            return self.handle_resident_draw_inner(req, &[], force_flush);
-        }
-        self.handle_resident_draw_with_norm_textures(req, total_norm_tex, force_flush)
-    }
-
-    #[inline(never)]
-    fn handle_resident_draw_with_norm_textures(
-        &mut self,
-        req: &mut WorkerResidentDrawReq,
-        total_norm_tex: usize,
-        force_flush: bool,
-    ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let banks = std::mem::take(&mut req.normal_tex_banks);
-        let norm = std::mem::take(&mut req.normal_textures);
-        let mut tex_iter = banks
-            .iter()
-            .flatten()
-            .flat_map(|b| b.iter())
-            .chain(norm.iter());
-        let tex_1: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 1];
-        let tex_2: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 2];
-        let tex_3: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 3];
-        let tex_4: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 4];
-        let mut tex_8: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 8];
-        let tex_heap: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>;
-        let textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)] = match total_norm_tex
-        {
-            0 => &[],
-            1 => {
-                if let Some(t0) = tex_iter.next() {
-                    tex_1 = [make_tex(t0)];
-                    &tex_1
-                } else {
-                    &[]
-                }
-            }
-            2 => {
-                if let (Some(t0), Some(t1)) = (tex_iter.next(), tex_iter.next()) {
-                    tex_2 = [make_tex(t0), make_tex(t1)];
-                    &tex_2
-                } else {
-                    &[]
-                }
-            }
-            3 => {
-                if let (Some(t0), Some(t1), Some(t2)) =
-                    (tex_iter.next(), tex_iter.next(), tex_iter.next())
-                {
-                    tex_3 = [make_tex(t0), make_tex(t1), make_tex(t2)];
-                    &tex_3
-                } else {
-                    &[]
-                }
-            }
-            4 => {
-                if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_4 = [make_tex(t0), make_tex(t1), make_tex(t2), make_tex(t3)];
-                    &tex_4
-                } else {
-                    &[]
-                }
-            }
-            5..=8 => {
-                if let Some(first) = tex_iter.next() {
-                    tex_8 = [make_tex(first); 8];
-                    let mut n = 1usize;
-                    for t in tex_iter {
-                        if let Some(slot) = tex_8.get_mut(n) {
-                            *slot = make_tex(t);
-                            n = n.saturating_add(1);
-                        }
-                    }
-                    tex_8.get(..n).unwrap_or(&tex_8)
-                } else {
-                    &[]
-                }
-            }
-            _ => {
-                let mut v = Vec::with_capacity(total_norm_tex);
-                for bank in banks.iter().flatten() {
-                    for t in bank.iter() {
-                        v.push(make_tex(t));
-                    }
-                }
-                for t in &norm {
-                    v.push(make_tex(t));
-                }
-                tex_heap = v;
-                &tex_heap
-            }
-        };
-        let res = self.handle_resident_draw_inner(req, textures, force_flush);
-        req.normal_tex_banks = banks;
-        req.normal_textures = norm;
-        res
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn collect_inline_ssbos<'a>(
-        ssbos: &'a [(ShaderStage, u32, WorkerSsboSlice)],
-    ) -> Vec<(ShaderStage, u32, &'a [u8])> {
-        let mut out = Vec::new();
-        for (stage, binding, slice) in ssbos {
-            if let WorkerSsboSlice::Inline(bytes) = slice {
-                out.push((*stage, *binding, &bytes[..]));
-            }
-        }
-        out
-    }
-
-    #[inline(never)]
-    fn handle_resident_draw_cbuf36(
-        &mut self,
-        req: &mut WorkerResidentDrawReq,
-        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
-        force_flush: bool,
-    ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let cbufs = std::mem::take(&mut req.cbufs);
-        let mut cbuf_36 = [(ShaderStage::Vertex, 0, &[][..]); 36];
-        let mut n = 0usize;
-        for (st, slot, bytes) in &cbufs {
-            if let Some(dst) = cbuf_36.get_mut(n) {
-                *dst = (*st, *slot, bytes.as_slice());
-                n = n.saturating_add(1);
-            }
-        }
-        let res = self.handle_resident_draw_with_cbufs(
-            req,
-            textures,
-            cbuf_36.get(..n).unwrap_or(&[]),
-            force_flush,
-        );
-        req.cbufs = cbufs;
-        res
-    }
-
-    fn handle_resident_draw_inner(
-        &mut self,
-        req: &mut WorkerResidentDrawReq,
-        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
-        force_flush: bool,
-    ) -> Result<ResidentDrawOutput, VkBackendError> {
-        if req.cbufs.is_empty() {
-            return self.handle_resident_draw_with_cbufs(req, textures, &[], force_flush);
-        }
-        if req.cbufs.len() > 16 && req.cbufs.len() <= 36 {
-            return self.handle_resident_draw_cbuf36(req, textures, force_flush);
-        }
-        let cbufs = std::mem::take(&mut req.cbufs);
-        let mut cbuf_4: [(ShaderStage, u32, &[u8]); 4];
-        let mut cbuf_16: [(ShaderStage, u32, &[u8]); 16];
-        let cbuf_heap: Vec<(ShaderStage, u32, &[u8])>;
-        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if cbufs.len() <= 4 {
-            cbuf_4 = [(ShaderStage::Vertex, 0, &[]); 4];
-            let mut n = 0usize;
-            for (st, slot, bytes) in &cbufs {
-                if let Some(dst) = cbuf_4.get_mut(n) {
-                    *dst = (*st, *slot, bytes.as_slice());
-                    n = n.saturating_add(1);
-                }
-            }
-            cbuf_4.get(..n).unwrap_or(&[])
-        } else if cbufs.len() <= 16 {
-            cbuf_16 = [(ShaderStage::Vertex, 0, &[]); 16];
-            let mut n = 0usize;
-            for (st, slot, bytes) in &cbufs {
-                if let Some(dst) = cbuf_16.get_mut(n) {
-                    *dst = (*st, *slot, bytes.as_slice());
-                    n = n.saturating_add(1);
-                }
-            }
-            cbuf_16.get(..n).unwrap_or(&[])
-        } else {
-            cbuf_heap = cbufs
-                .iter()
-                .map(|(st, slot, bytes)| (*st, *slot, bytes.as_slice()))
-                .collect();
-            &cbuf_heap
-        };
-        let res = self.handle_resident_draw_with_cbufs(req, textures, cbuf_refs, force_flush);
-        req.cbufs = cbufs;
-        res
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "builds the session request from one draw message"
-    )]
-    fn handle_resident_draw_with_cbufs(
-        &mut self,
-        req: &mut WorkerResidentDrawReq,
-        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
-        cbuf_refs: &[(ShaderStage, u32, &[u8])],
         force_flush: bool,
     ) -> Result<ResidentDrawOutput, VkBackendError> {
         let diag_tick = self.draw_diag_tick;
@@ -2222,7 +2252,7 @@ impl WorkerState {
             topology: req.topology,
             vertex_layout: vertex_layout_ref,
             vertex_buffers: vb_refs,
-            cbufs: cbuf_refs,
+            cbufs: &[],
             viewport: req.viewport,
             scissor: req.scissor,
             depth_state: req.depth_state,
@@ -2243,24 +2273,17 @@ impl WorkerState {
         } else {
             session.resident_ssbos.begin_resident_bindings();
             let mut has_inline = false;
-            for (stage, binding, slice) in &req.ssbos {
-                match slice {
-                    WorkerSsboSlice::Resident {
-                        content_id,
-                        offset,
-                        len,
-                    } => {
-                        session.resident_ssbos.push_resident_binding(
-                            *stage,
-                            *binding,
-                            *content_id,
-                            *offset,
-                            *len,
-                        );
-                    }
-                    WorkerSsboSlice::Inline(_) => {
-                        has_inline = true;
-                    }
+            for (stage, binding, sb) in &req.ssbos {
+                if sb.content_id != 0 {
+                    session.resident_ssbos.push_resident_binding(
+                        *stage,
+                        *binding,
+                        sb.content_id,
+                        sb.offset as u64,
+                        sb.len(),
+                    );
+                } else {
+                    has_inline = true;
                 }
             }
             if !has_inline {
@@ -2326,6 +2349,10 @@ impl WorkerState {
             Some(p) if req.blend_states.is_empty() => p.preamble_id,
             _ => 0,
         };
+        let stream_attr_ends = req
+            .cached_preamble
+            .as_deref()
+            .map(|p| &p.stream_attr_ends);
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
         let out = session.execute_resident_draw(
             &ResidentDrawRequest {
@@ -2341,10 +2368,12 @@ impl WorkerState {
                         .as_deref()
                         .map_or(&[][..], Vec::as_slice),
                 ],
-                normal_textures: textures,
+                decoded_tex_banks: &req.normal_tex_banks,
+                decoded_textures: &req.normal_textures,
                 evict_texture_content_ids: &req.evict_texture_content_ids,
                 heap,
                 desc: &desc,
+                owned_cbufs: Some(req.cbufs.as_slice()),
                 cbuf_ids: &req.cbuf_ids,
                 indirect_ubo_patches: &req.indirect_ubo_patches,
                 vs_digest: vs_digest_val,
@@ -2365,6 +2394,7 @@ impl WorkerState {
                 resident_storage_images: &req.resident_storage_images,
                 resident_vbs: &req.resident_vbs,
                 resident_ib: req.resident_ib,
+                stream_attr_ends,
                 cached_max_index: req.cached_max_index,
                 xfb_config: req.xfb_config.as_ref(),
                 xfb_buffers: &req.xfb_buffers,
@@ -2782,22 +2812,28 @@ impl WorkerState {
             match msg {
                 ZPassMsg::Select(counter) => ledger.select(counter),
                 ZPassMsg::Clear(counter) => ledger.clear(counter),
-                ZPassMsg::Report(value, target) => ledger.report(value, target),
-                ZPassMsg::Read(counter, reply) => {
+                ZPassMsg::Report(b) => {
+                    let (value, target) = *b;
+                    ledger.report(value, target);
+                }
+                ZPassMsg::Read(b) => {
+                    let (counter, reply) = *b;
                     let _ = reply.send(Ok(ledger.total(counter)));
                 }
-                ZPassMsg::SetRenderCondition {
-                    cond_seq,
-                    test,
-                    ram_fallback,
-                    ..
-                } => {
+                ZPassMsg::SetRenderCondition(b) => {
+                    let SetRenderConditionMsg {
+                        cond_seq,
+                        test,
+                        ram_fallback,
+                        ..
+                    } = *b;
                     ledger.set_cond_constant_without_session(cond_seq, test.paints(&ram_fallback));
                 }
                 ZPassMsg::SetRenderConditionImmediate(cond_seq, paints) => {
                     ledger.set_cond_constant_without_session(cond_seq, paints);
                 }
-                ZPassMsg::ResolveCond(_cond_seq, reply) => {
+                ZPassMsg::ResolveCond(b) => {
+                    let (_cond_seq, reply) = *b;
                     let _ = reply.send(Ok(true));
                 }
             }
@@ -2810,23 +2846,31 @@ impl WorkerState {
                 Ok(())
             }
             ZPassMsg::Clear(counter) => session.clear_zpass_counter(counter),
-            ZPassMsg::Report(value, target) => session.write_report(value, target),
-            ZPassMsg::Read(counter, reply) => {
+            ZPassMsg::Report(b) => {
+                let (value, target) = *b;
+                session.write_report(value, target)
+            }
+            ZPassMsg::Read(b) => {
+                let (counter, reply) = *b;
                 let _ = reply.send(session.read_zpass_counter(counter));
                 Ok(())
             }
-            ZPassMsg::SetRenderCondition {
-                cond_seq,
-                page,
-                offset,
-                test,
-                ram_fallback,
-            } => session.set_gpu_render_condition(cond_seq, page, offset, test, ram_fallback),
+            ZPassMsg::SetRenderCondition(b) => {
+                let SetRenderConditionMsg {
+                    cond_seq,
+                    page,
+                    offset,
+                    test,
+                    ram_fallback,
+                } = *b;
+                session.set_gpu_render_condition(cond_seq, page, offset, test, ram_fallback)
+            }
             ZPassMsg::SetRenderConditionImmediate(cond_seq, paints) => {
                 session.set_gpu_render_condition_immediate(cond_seq, paints);
                 Ok(())
             }
-            ZPassMsg::ResolveCond(cond_seq, reply) => {
+            ZPassMsg::ResolveCond(b) => {
+                let (cond_seq, reply) = *b;
                 let _ = reply.send(session.resolve_gpu_cond_sync(cond_seq));
                 Ok(())
             }
@@ -3497,7 +3541,8 @@ impl WorkerState {
         let _traced =
             viberden_frame_trace::labelled(viberden_frame_trace::Kind::Op, msg.kind_name());
         match msg {
-            WorkerMsg::QueryDeviceCaps { target, reply } => {
+            WorkerMsg::QueryDeviceCaps(b) => {
+                let QueryDeviceCapsMsg { target, reply } = *b;
                 let res = if self.config.residency_mode == GpuResidencyMode::Exact {
                     self.ensure_session(&target)
                 } else {
@@ -3506,13 +3551,14 @@ impl WorkerState {
                 .map(|s| s.device_limits().to_shader_device_caps());
                 let _ = reply.send(res);
             }
-            WorkerMsg::Clear {
-                target,
-                clear_color,
-                initial_rt_pixels,
-                clear_rect,
-                reply,
-            } => {
+            WorkerMsg::Clear(b) => {
+                let ClearMsg {
+                    target,
+                    clear_color,
+                    initial_rt_pixels,
+                    clear_rect,
+                    reply,
+                } = *b;
                 let res = self.handle_clear(
                     &target,
                     clear_color,
@@ -3538,13 +3584,14 @@ impl WorkerState {
                 };
                 let _ = reply.send(Ok((surfaces, epochs)));
             }
-            WorkerMsg::ResidentClear {
-                target,
-                color,
-                zeta,
-                force_flush,
-                reply,
-            } => {
+            WorkerMsg::ResidentClear(b) => {
+                let ResidentClearMsg {
+                    target,
+                    color,
+                    zeta,
+                    force_flush,
+                    reply,
+                } = *b;
                 let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
@@ -3565,11 +3612,12 @@ impl WorkerState {
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_clear_ns, t0);
                 let _ = reply.send(res);
             }
-            WorkerMsg::ResidentDraw {
-                mut req,
-                force_flush,
-                reply,
-            } => {
+            WorkerMsg::ResidentDraw(b) => {
+                let ResidentDrawMsg {
+                    mut req,
+                    force_flush,
+                    reply,
+                } = *b;
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -3599,12 +3647,13 @@ impl WorkerState {
                 );
                 let _ = reply.send(res);
             }
-            WorkerMsg::ResidentClearAsync {
-                target,
-                color,
-                zeta,
-                optimistic_sync,
-            } => {
+            WorkerMsg::ResidentClearAsync(b) => {
+                let ResidentClearAsyncMsg {
+                    target,
+                    color,
+                    zeta,
+                    optimistic_sync,
+                } = *b;
                 let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
@@ -3661,7 +3710,7 @@ impl WorkerState {
                     before_topo_rev,
                     before_epoch,
                     is_err,
-                    optimistic_sync,
+                    optimistic_sync.map(|b| *b),
                 );
                 self.recycle_draw_req_local(req, false);
             }
@@ -3688,14 +3737,15 @@ impl WorkerState {
                     before_topo_rev,
                     before_epoch,
                     force_bump,
-                    optimistic_sync,
+                    optimistic_sync.map(|b| *b),
                 );
             }
-            WorkerMsg::HandOverAsync {
-                target,
-                req,
-                optimistic_sync,
-            } => {
+            WorkerMsg::HandOverAsync(b) => {
+                let HandOverAsyncMsg {
+                    target,
+                    req,
+                    optimistic_sync,
+                } = *b;
                 let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
@@ -3720,11 +3770,12 @@ impl WorkerState {
                 );
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ho_ns, t0);
             }
-            WorkerMsg::TrimAndCreateSurfaceAsync {
-                target,
-                req,
-                optimistic_sync,
-            } => {
+            WorkerMsg::TrimAndCreateSurfaceAsync(b) => {
+                let TrimAndCreateSurfaceAsyncMsg {
+                    target,
+                    req,
+                    optimistic_sync,
+                } = *b;
                 let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
@@ -3749,7 +3800,8 @@ impl WorkerState {
                 );
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ho_ns, t0);
             }
-            WorkerMsg::ResidentCompute { target, req, reply } => {
+            WorkerMsg::ResidentCompute(b) => {
+                let ResidentComputeMsg { target, req, reply } = *b;
                 let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
@@ -3769,11 +3821,12 @@ impl WorkerState {
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_cp_ns, t0);
                 let _ = reply.send(res);
             }
-            WorkerMsg::ResidentComputeAsync {
-                target,
-                req,
-                optimistic_sync,
-            } => {
+            WorkerMsg::ResidentComputeAsync(b) => {
+                let ResidentComputeAsyncMsg {
+                    target,
+                    req,
+                    optimistic_sync,
+                } = *b;
                 let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
@@ -3809,12 +3862,13 @@ impl WorkerState {
                 self.recycle_compute_req_local(req, false);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_cp_ns, t0);
             }
-            WorkerMsg::PreloadTexturesAsync {
-                target,
-                textures,
-                evict_content_ids,
-                clear_heap_bindings,
-            } => {
+            WorkerMsg::PreloadTexturesAsync(b) => {
+                let PreloadTexturesAsyncMsg {
+                    target,
+                    textures,
+                    evict_content_ids,
+                    clear_heap_bindings,
+                } = *b;
                 let uploads: Vec<(Maxwell3dTextureUpload<'_>, u64)> = textures
                     .iter()
                     .map(|tex| {
@@ -3864,14 +3918,15 @@ impl WorkerState {
                 self.handle_zpass(msg);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_zpass_ns, t0);
             }
-            WorkerMsg::SnapshotListWordsAsync {
-                target,
-                slot,
-                src,
-                count,
-                draw_words,
-                ssbo_updates,
-            } => {
+            WorkerMsg::SnapshotListWordsAsync(b) => {
+                let SnapshotListWordsAsyncMsg {
+                    target,
+                    slot,
+                    src,
+                    count,
+                    draw_words,
+                    ssbo_updates,
+                } = *b;
                 let t0 = self.perf.start_timer();
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     session.snapshot_list_words(slot, &src, count, draw_words, &ssbo_updates)
@@ -3880,16 +3935,17 @@ impl WorkerState {
                 self.note_async_error(res);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_list_ns, t0);
             }
-            WorkerMsg::LandListWordsAsync {
-                target,
-                slot,
-                first_word,
-                count,
-                dst_content_id,
-                dst_offset,
-                ssbo_updates,
-                early_copies,
-            } => {
+            WorkerMsg::LandListWordsAsync(b) => {
+                let LandListWordsAsyncMsg {
+                    target,
+                    slot,
+                    first_word,
+                    count,
+                    dst_content_id,
+                    dst_offset,
+                    ssbo_updates,
+                    early_copies,
+                } = *b;
                 let t0 = self.perf.start_timer();
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     session.copy_list_words_to_ssbo(
@@ -3906,16 +3962,17 @@ impl WorkerState {
                 self.note_async_error(res);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_list_ns, t0);
             }
-            WorkerMsg::FillResidentSsbo {
-                target,
-                content_id,
-                offset,
-                len,
-                data,
-                ssbo_updates,
-                early_copies,
-                discard_surfaces,
-            } => {
+            WorkerMsg::FillResidentSsbo(b) => {
+                let FillResidentSsboMsg {
+                    target,
+                    content_id,
+                    offset,
+                    len,
+                    data,
+                    ssbo_updates,
+                    early_copies,
+                    discard_surfaces,
+                } = *b;
                 let had_discard = !discard_surfaces.is_empty();
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     if !discard_surfaces.is_empty() {
@@ -3939,17 +3996,18 @@ impl WorkerState {
                 }
                 self.note_async_error(res);
             }
-            WorkerMsg::CopyResidentSsbo {
-                target,
-                src_content_id,
-                src_offset,
-                dst_content_id,
-                dst_offset,
-                len,
-                ssbo_updates,
-                early_copies,
-                discard_surfaces,
-            } => {
+            WorkerMsg::CopyResidentSsbo(b) => {
+                let CopyResidentSsboMsg {
+                    target,
+                    src_content_id,
+                    src_offset,
+                    dst_content_id,
+                    dst_offset,
+                    len,
+                    ssbo_updates,
+                    early_copies,
+                    discard_surfaces,
+                } = *b;
                 let had_discard = !discard_surfaces.is_empty();
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     if !discard_surfaces.is_empty() {
@@ -3974,7 +4032,8 @@ impl WorkerState {
                 }
                 self.note_async_error(res);
             }
-            WorkerMsg::ReadListSlots { slots, reply } => {
+            WorkerMsg::ReadListSlots(b) => {
+                let ReadListSlotsMsg { slots, reply } = *b;
                 let res = match self.session.as_mut() {
                     Some(session) => {
                         let out = session.read_list_slots(&slots);
@@ -4001,14 +4060,16 @@ impl WorkerState {
             WorkerMsg::FlushPendingBatch { reply } => {
                 let _ = reply.send(self.handle_flush_pending_batch());
             }
-            WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
+            WorkerMsg::ReadbackDirtySurfaces(b) => {
+                let ReadbackDirtySurfacesMsg { phys_ranges, reply } = *b;
                 let _ = reply.send(self.handle_readback_dirty_surfaces(phys_ranges.as_deref()));
             }
-            WorkerMsg::ApplyBufferUpdates {
-                target,
-                ssbo_updates,
-                early_copies,
-            } => {
+            WorkerMsg::ApplyBufferUpdates(b) => {
+                let ApplyBufferUpdatesMsg {
+                    target,
+                    ssbo_updates,
+                    early_copies,
+                } = *b;
                 if !ssbo_updates.is_empty() || !early_copies.is_empty() {
                     let res = self.ensure_session_resident(&target).and_then(|session| {
                         session.apply_buffer_updates(&ssbo_updates, &early_copies)
@@ -4017,10 +4078,12 @@ impl WorkerState {
                     self.note_async_error(res);
                 }
             }
-            WorkerMsg::ReadbackDirtySsbos { parts, reply } => {
+            WorkerMsg::ReadbackDirtySsbos(b) => {
+                let ReadbackDirtySsbosMsg { parts, reply } = *b;
                 let _ = reply.send(self.handle_readback_dirty_ssbos(parts));
             }
-            WorkerMsg::LandSsbosEarly { parts, reply } => {
+            WorkerMsg::LandSsbosEarly(b) => {
+                let LandSsbosEarlyMsg { parts, reply } = *b;
                 let done = self.land_ssbos_early(parts);
                 self.note_async_error(done);
                 let _ = reply.send(());
@@ -4032,13 +4095,14 @@ impl WorkerState {
                         .and_then(|s| s.resident_producer_gen(image_id)),
                 );
             }
-            WorkerMsg::MarkSurfaceClean {
-                image_id,
-                expected_producer_gen,
-                fresh_page_stamps,
-                fresh_region_write_epoch,
-                reply,
-            } => {
+            WorkerMsg::MarkSurfaceClean(b) => {
+                let MarkSurfaceCleanMsg {
+                    image_id,
+                    expected_producer_gen,
+                    fresh_page_stamps,
+                    fresh_region_write_epoch,
+                    reply,
+                } = *b;
                 let _ = reply.send(self.handle_mark_surface_clean(
                     image_id,
                     expected_producer_gen,
@@ -4046,7 +4110,8 @@ impl WorkerState {
                     fresh_region_write_epoch,
                 ));
             }
-            WorkerMsg::ReadbackResidentSurface { key, reply } => {
+            WorkerMsg::ReadbackResidentSurface(b) => {
+                let ReadbackResidentSurfaceMsg { key, reply } = *b;
                 let res = match self.session.as_mut() {
                     Some(s) => s
                         .flush_pending_batch()
@@ -4055,15 +4120,16 @@ impl WorkerState {
                 };
                 let _ = reply.send(res);
             }
-            WorkerMsg::ReadbackResidentRgba8 {
-                phys_ranges,
-                width,
-                height,
-                crop,
-                flip_v,
-                force_opaque_alpha,
-                reply,
-            } => {
+            WorkerMsg::ReadbackResidentRgba8(b) => {
+                let ReadbackResidentRgba8Msg {
+                    phys_ranges,
+                    width,
+                    height,
+                    crop,
+                    flip_v,
+                    force_opaque_alpha,
+                    reply,
+                } = *b;
                 let res = match self.session.as_mut() {
                     Some(s) => {
                         let out = s.try_readback_resident_rgba8(
@@ -4084,44 +4150,50 @@ impl WorkerState {
                 };
                 let _ = reply.send(res);
             }
-            WorkerMsg::EvictResidentSurfaces { image_ids, reply } => {
+            WorkerMsg::EvictResidentSurfaces(b) => {
+                let EvictResidentSurfacesMsg { image_ids, reply } = *b;
                 let _ = reply.send(self.handle_evict_resident_surfaces(&image_ids));
             }
-            WorkerMsg::ForgetLeftovers { phys_ranges, reply } => {
+            WorkerMsg::ForgetLeftovers(b) => {
+                let ForgetLeftoversMsg { phys_ranges, reply } = *b;
                 let _ = reply.send(self.handle_forget_leftovers(&phys_ranges));
             }
-            WorkerMsg::ForgetLeftoversAsync {
-                forget_seq,
-                target_ids,
-                phys_ranges,
-            } => {
+            WorkerMsg::ForgetLeftoversAsync(b) => {
+                let ForgetLeftoversAsyncMsg {
+                    forget_seq,
+                    target_ids,
+                    phys_ranges,
+                } = *b;
                 self.handle_forget_leftovers_async(forget_seq, &target_ids, &phys_ranges);
             }
-            WorkerMsg::TryPresentResident {
-                phys_ranges,
-                width,
-                height,
-                crop,
-                flip_v,
-                reply,
-            } => {
+            WorkerMsg::TryPresentResident(b) => {
+                let TryPresentResidentMsg {
+                    phys_ranges,
+                    width,
+                    height,
+                    crop,
+                    flip_v,
+                    reply,
+                } = *b;
                 let res =
                     self.handle_try_present_resident(&phys_ranges, width, height, crop, flip_v);
                 self.sample_vram_if_due();
                 let _ = reply.send(res);
             }
-            WorkerMsg::PresentRgba8Fallback {
-                src_rgba,
-                src_w,
-                src_h,
-                flip_v,
-                reply,
-            } => {
+            WorkerMsg::PresentRgba8Fallback(b) => {
+                let PresentRgba8FallbackMsg {
+                    src_rgba,
+                    src_w,
+                    src_h,
+                    flip_v,
+                    reply,
+                } = *b;
                 let res = self.handle_present_rgba8_fallback(&src_rgba, src_w, src_h, flip_v);
                 self.sample_vram_if_due();
                 let _ = reply.send(res);
             }
-            WorkerMsg::SetWindowDisplay { display, reply } => {
+            WorkerMsg::SetWindowDisplay(b) => {
+                let SetWindowDisplayMsg { display, reply } = *b;
                 let _ = reply.send(self.handle_set_window_display(display));
             }
             WorkerMsg::CaptureWindowScreenshot { reply } => {
@@ -4342,7 +4414,9 @@ struct PendingAsyncInner {
 
 #[derive(Default)]
 pub(super) struct PendingAsyncMsgs {
-    pub(super) count: std::sync::atomic::AtomicUsize,
+    /// Non-zero whenever `inner.msgs` is non-empty. Updated only on `0 -> 1` and `N -> 0`
+    /// transitions inside `inner` so hot draws 2..63 skip a `Release` atomic store.
+    pub(super) has_pending: AtomicBool,
     inner: Mutex<PendingAsyncInner>,
 }
 
@@ -4380,12 +4454,15 @@ impl PendingAsyncMsgs {
                     .unwrap_or_else(|| Vec::with_capacity(ASYNC_MSG_BATCH_CAP));
             }
             guard.msgs.push(msg);
-            if guard.msgs.len() >= ASYNC_MSG_BATCH_CAP {
+            let len = guard.msgs.len();
+            if len >= ASYNC_MSG_BATCH_CAP {
                 let batch = Self::take_batch_locked(&mut guard);
-                self.count.store(0, Ordering::Release);
+                self.has_pending.store(false, Ordering::Release);
                 Some(batch)
             } else {
-                self.count.store(guard.msgs.len(), Ordering::Release);
+                if len == 1 {
+                    self.has_pending.store(true, Ordering::Release);
+                }
                 None
             }
         };
@@ -4407,17 +4484,17 @@ impl PendingAsyncMsgs {
     }
 
     pub(super) fn flush_with_tx(&self, tx: &SyncSender<WorkerMsg>) -> Result<(), GpuExecError> {
-        if self.count.load(Ordering::Acquire) == 0 {
+        if !self.has_pending.load(Ordering::Acquire) {
             return Ok(());
         }
         let batch = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.msgs.is_empty() {
-                self.count.store(0, Ordering::Release);
+                self.has_pending.store(false, Ordering::Release);
                 return Ok(());
             }
             let batch = Self::take_batch_locked(&mut guard);
-            self.count.store(0, Ordering::Release);
+            self.has_pending.store(false, Ordering::Release);
             batch
         };
         let res = if batch.len() == 1 {
@@ -4439,7 +4516,7 @@ impl PendingAsyncMsgs {
         &self,
         worker_tx: &Mutex<Option<SyncSender<WorkerMsg>>>,
     ) -> Result<(), GpuExecError> {
-        if self.count.load(Ordering::Acquire) == 0 {
+        if !self.has_pending.load(Ordering::Acquire) {
             return Ok(());
         }
         let tx = {

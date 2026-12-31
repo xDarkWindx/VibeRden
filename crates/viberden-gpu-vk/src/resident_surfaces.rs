@@ -806,6 +806,10 @@ struct DirtySurfaceState {
     merged: Vec<(u64, u64)>,
     /// Reusable scratch buffer for diffing rebuilt intervals against `merged`.
     scratch_merged: Vec<(u64, u64)>,
+    /// Reusable scratch buffer for normalizing small pending pre-mark tails before O(N+K) merge.
+    scratch_pending: Vec<(u64, u64)>,
+    /// Secondary scratch buffer for two-stage O(N+M) sorted merges without allocation.
+    scratch_merge_tmp: Vec<(u64, u64)>,
     /// Latest sorted disjoint intervals of NON-forgettable dirty surfaces published by `VulkanWorker`.
     worker_non_leftover_ranges: Vec<(u64, u64)>,
     /// Non-forgettable dirty surface count from the latest `VulkanWorker` publication.
@@ -971,20 +975,83 @@ pub(crate) struct DirtySurfaceIndex {
     state: RwLock<DirtySurfaceState>,
 }
 
+/// Merges two already-normalized (strictly ascending, disjoint, non-empty) physical range slices
+/// into `out` in O(a.len() + b.len()), coalescing overlapping or adjacent intervals without sorting.
+fn merge_normalized_phys_ranges_into(
+    a: &[(u64, u64)],
+    b: &[(u64, u64)],
+    out: &mut Vec<(u64, u64)>,
+) {
+    out.clear();
+    out.reserve(a.len().saturating_add(b.len()));
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let push_coalesced = |out: &mut Vec<(u64, u64)>, (start, len): (u64, u64)| {
+        if len == 0 {
+            return;
+        }
+        if let Some((prev_start, prev_len)) = out.last_mut() {
+            let prev_end = prev_start.saturating_add(*prev_len);
+            if start <= prev_end {
+                let end = start.saturating_add(len);
+                if end > prev_end {
+                    *prev_len = end.saturating_sub(*prev_start);
+                }
+                return;
+            }
+        }
+        out.push((start, len));
+    };
+    while let (Some(&va), Some(&vb)) = (a.get(i), b.get(j)) {
+        if va <= vb {
+            push_coalesced(out, va);
+            i = i.saturating_add(1);
+        } else {
+            push_coalesced(out, vb);
+            j = j.saturating_add(1);
+        }
+    }
+    if let Some(rest) = a.get(i..) {
+        for &v in rest {
+            push_coalesced(out, v);
+        }
+    }
+    if let Some(rest) = b.get(j..) {
+        for &v in rest {
+            push_coalesced(out, v);
+        }
+    }
+}
+
 impl DirtySurfaceIndex {
     fn rebuild_and_publish_leftovers_locked(&self, st: &mut DirtySurfaceState) {
-        st.scratch_leftovers.clear();
-        st.scratch_leftovers
-            .extend_from_slice(&st.worker_leftover_ranges);
         let mut pending_leftover_count = 0_u64;
-        if !st.pending_leftover_pre_marks.is_empty() {
+        if st.pending_leftover_pre_marks.is_empty() {
+            st.scratch_leftovers.clear();
+            st.scratch_leftovers
+                .extend_from_slice(&st.worker_leftover_ranges);
+        } else {
+            st.scratch_pending.clear();
             for pm in &st.pending_leftover_pre_marks {
                 for (_, _, rows) in &pm.entries {
-                    st.scratch_leftovers.extend_from_slice(rows);
+                    st.scratch_pending.extend_from_slice(rows);
                     pending_leftover_count = pending_leftover_count.saturating_add(1);
                 }
             }
-            normalize_phys_ranges(&mut st.scratch_leftovers);
+            normalize_phys_ranges(&mut st.scratch_pending);
+            if st.worker_leftover_ranges.is_empty() {
+                std::mem::swap(&mut st.scratch_leftovers, &mut st.scratch_pending);
+            } else if st.scratch_pending.is_empty() {
+                st.scratch_leftovers.clear();
+                st.scratch_leftovers
+                    .extend_from_slice(&st.worker_leftover_ranges);
+            } else {
+                merge_normalized_phys_ranges_into(
+                    &st.worker_leftover_ranges,
+                    &st.scratch_pending,
+                    &mut st.scratch_leftovers,
+                );
+            }
         }
         let total_leftovers = st
             .worker_leftover_count
@@ -1018,8 +1085,18 @@ impl DirtySurfaceIndex {
         st.scratch_merged.clear();
         if st.pending_worker_non_leftover_cuts.is_empty() || st.worker_non_leftover_ranges.is_empty()
         {
-            st.scratch_merged
-                .extend_from_slice(&st.worker_non_leftover_ranges);
+            if st.merged_leftovers.is_empty() {
+                st.scratch_merged
+                    .extend_from_slice(&st.worker_non_leftover_ranges);
+            } else if st.worker_non_leftover_ranges.is_empty() {
+                st.scratch_merged.extend_from_slice(&st.merged_leftovers);
+            } else {
+                merge_normalized_phys_ranges_into(
+                    &st.worker_non_leftover_ranges,
+                    &st.merged_leftovers,
+                    &mut st.scratch_merged,
+                );
+            }
         } else {
             let mut cur = st.worker_non_leftover_ranges.clone();
             for (_, cut) in &st.pending_worker_non_leftover_cuts {
@@ -1028,21 +1105,34 @@ impl DirtySurfaceIndex {
                     break;
                 }
             }
-            st.scratch_merged.extend_from_slice(&cur);
-        }
-        let mut need_norm = false;
-        if !st.merged_leftovers.is_empty() {
-            need_norm |= !st.scratch_merged.is_empty();
-            st.scratch_merged.extend_from_slice(&st.merged_leftovers);
-        }
-        if !st.pending_pre_marks.is_empty() {
-            need_norm = true;
-            for (_, ranges) in &st.pending_pre_marks {
-                st.scratch_merged.extend_from_slice(ranges);
+            if st.merged_leftovers.is_empty() {
+                st.scratch_merged.extend_from_slice(&cur);
+            } else if cur.is_empty() {
+                st.scratch_merged.extend_from_slice(&st.merged_leftovers);
+            } else {
+                merge_normalized_phys_ranges_into(
+                    &cur,
+                    &st.merged_leftovers,
+                    &mut st.scratch_merged,
+                );
             }
         }
-        if need_norm {
-            normalize_phys_ranges(&mut st.scratch_merged);
+        if !st.pending_pre_marks.is_empty() {
+            st.scratch_pending.clear();
+            for (_, ranges) in &st.pending_pre_marks {
+                st.scratch_pending.extend_from_slice(ranges);
+            }
+            normalize_phys_ranges(&mut st.scratch_pending);
+            if st.scratch_merged.is_empty() {
+                std::mem::swap(&mut st.scratch_merged, &mut st.scratch_pending);
+            } else if !st.scratch_pending.is_empty() {
+                merge_normalized_phys_ranges_into(
+                    &st.scratch_merged,
+                    &st.scratch_pending,
+                    &mut st.scratch_merge_tmp,
+                );
+                std::mem::swap(&mut st.scratch_merged, &mut st.scratch_merge_tmp);
+            }
         }
         let pending_leftover_count: u64 = st
             .pending_leftover_pre_marks
@@ -1119,8 +1209,16 @@ impl DirtySurfaceIndex {
             if already_covered {
                 self.count.store(total_count, Ordering::Release);
             } else {
-                st.merged.extend_from_slice(&ranges);
-                normalize_phys_ranges(&mut st.merged);
+                let st_ref = &mut *st;
+                st_ref.scratch_pending.clear();
+                st_ref.scratch_pending.extend_from_slice(&ranges);
+                normalize_phys_ranges(&mut st_ref.scratch_pending);
+                merge_normalized_phys_ranges_into(
+                    &st_ref.merged,
+                    &st_ref.scratch_pending,
+                    &mut st_ref.scratch_merged,
+                );
+                std::mem::swap(&mut st_ref.merged, &mut st_ref.scratch_merged);
                 for &(s, l) in ranges.iter() {
                     self.pa_bloom.insert_range(s, l);
                 }

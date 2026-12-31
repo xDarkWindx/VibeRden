@@ -562,10 +562,12 @@ impl VkMaxwell3dSink {
         let send_res = self
             .image
             .ensure_worker_flushed()?
-            .send(WorkerMsg::QueryDeviceCaps {
-                target: *target,
-                reply: reply_tx,
-            });
+            .send(WorkerMsg::QueryDeviceCaps(Box::new(
+                super::worker::QueryDeviceCapsMsg {
+                    target: *target,
+                    reply: reply_tx,
+                },
+            )));
         if send_res.is_err() {
             self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

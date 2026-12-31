@@ -1152,11 +1152,13 @@ impl ImageStage {
             // Send the prepared message (carrying drained SSBO updates and texture evictions)
             // before surfacing any prior async worker error so Puller/Worker caches stay in sync.
             self.load_dispatch_updates(&mut req, pending_buffer_updates, recycled);
-            let sent = self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync {
-                target,
-                req,
-                optimistic_sync: owned.as_ref().map(|&(sync, _)| sync),
-            });
+            let sent = self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync(Box::new(
+                super::worker::ResidentComputeAsyncMsg {
+                    target,
+                    req,
+                    optimistic_sync: owned.as_ref().map(|&(sync, _)| sync),
+                },
+            )));
             if let Err(err) = sent {
                 if let Some((sync, owners)) = owned {
                     self.disown_images(&owners, sync.pre_mark_seq, &target, bus);
@@ -1172,11 +1174,13 @@ impl ImageStage {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             self.ensure_worker_flushed()?;
             self.load_dispatch_updates(&mut req, pending_buffer_updates, recycled);
-            let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentCompute {
-                target,
-                req,
-                reply: reply_tx,
-            });
+            let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentCompute(Box::new(
+                super::worker::ResidentComputeMsg {
+                    target,
+                    req,
+                    reply: reply_tx,
+                },
+            )));
             if send_res.is_err() {
                 self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

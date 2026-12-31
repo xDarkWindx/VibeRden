@@ -23,7 +23,7 @@ impl<T> Default for ByDrawState<T> {
 }
 
 impl<T> ByDrawState<T> {
-    const MAX_RECENT: usize = 1024;
+    const MAX_RECENT: usize = 2048;
 
     pub(super) fn take(&mut self, state: u64) -> Option<T> {
         if let Some((_, value)) = self.last.take_if(|(last, _)| *last == state) {

@@ -45,6 +45,21 @@ impl LocalBackAheadCounters {
         add(&c.refused_gpu, &mut self.refused_gpu);
         self.draws_since_flush = 0;
     }
+
+    #[inline]
+    pub(super) fn record_fast_batch(
+        &mut self,
+        shared: &ConstantsShared,
+        taken: u64,
+        compared: u64,
+    ) {
+        self.taken = self.taken.saturating_add(taken);
+        self.compared = self.compared.saturating_add(compared);
+        self.draws_since_flush = self.draws_since_flush.saturating_add(1);
+        if self.draws_since_flush >= 64 {
+            self.flush(shared);
+        }
+    }
 }
 
 /// Constants from the front, on the way into one draw.

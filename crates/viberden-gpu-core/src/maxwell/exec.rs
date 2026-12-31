@@ -5545,8 +5545,7 @@ impl MaxwellBackExecutor {
                 snap.draw_instance_offset = delta.draw_instance_offset;
                 snap.instance_count = delta.instance_count;
                 if delta.vertex_streams_changed {
-                    snap.vertex_streams.clear();
-                    snap.vertex_streams.extend_from_slice(&delta.vertex_streams);
+                    std::mem::swap(&mut snap.vertex_streams, &mut delta.vertex_streams);
                     cached.gens.vertex_stream_range_gen = delta.gens.vertex_stream_range_gen;
                 }
                 if delta.blend_changed {

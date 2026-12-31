@@ -198,14 +198,16 @@ impl ImageStage {
         {
             // The worker may bring it to memory at once, which must know by then whose bytes these
             // are. Whoever finds the page and asks for it waits until these commands are over.
-            return self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(value, target)));
+            return self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(Box::new((
+                value, target,
+            )))));
         }
         let counter = match report.value {
             Maxwell3dReportValue::Known(value) => return report.write(u64::from(value), bus),
             Maxwell3dReportValue::ZPass(counter) => counter,
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let msg = WorkerMsg::ZPass(ZPassMsg::Read(counter, reply_tx));
+        let msg = WorkerMsg::ZPass(ZPassMsg::Read(Box::new((counter, reply_tx))));
         if self.ensure_worker_flushed()?.send(msg).is_err() {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -237,13 +239,15 @@ impl ImageStage {
                     .map(|wseq| (pid, wseq))
             });
         if let Some((page_id, write_seq)) = active_page {
-            return self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::SetRenderCondition {
-                cond_seq,
-                page: Some((page_id, write_seq)),
-                offset,
-                test,
-                ram_fallback,
-            }));
+            return self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::SetRenderCondition(
+                Box::new(super::worker::SetRenderConditionMsg {
+                    cond_seq,
+                    page: Some((page_id, write_seq)),
+                    offset,
+                    test,
+                    ram_fallback,
+                }),
+            )));
         }
         // Report page already landed to guest RAM before ImageStage reached this op: read exact
         // bytes through `bus` (which applies UndoJournal for any later DataStage writes).

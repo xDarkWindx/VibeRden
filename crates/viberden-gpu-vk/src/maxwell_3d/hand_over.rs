@@ -756,6 +756,7 @@ impl Maxwell3dVkSession {
         }
         if !kept_slices.is_empty() {
             self.deferred_rests.insert(rest_image_id, kept_slices);
+            self.deferred_rests_gen = self.deferred_rests_gen.wrapping_add(1);
         } else if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(rest_image_id) {
             entry.deferred_leftover = false;
         }
@@ -1468,6 +1469,7 @@ impl Maxwell3dVkSession {
                 }
             }
             self.deferred_rests.insert(*rest_id, rest_slices);
+            self.deferred_rests_gen = self.deferred_rests_gen.wrapping_add(1);
             if self.hand_over_created_batch.len() >= 512 {
                 self.hand_over_created_batch.clear();
             }

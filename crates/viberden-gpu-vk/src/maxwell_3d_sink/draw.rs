@@ -247,7 +247,7 @@ use super::tic::{
 use super::worker::{
     ActiveSessionKey, CachedRtZetaReqs, CachedStageTranslation, CbufData, DRAW_REQ_BATCH_XFER,
     OptimisticSurfaceSync, OptionalDrawStages, ResidentDrawInputs, WorkerDrawKind, WorkerDrawReq,
-    WorkerMsg, WorkerResidentDrawReq, WorkerSsboSlice, empty_bytes_arc, empty_page_stamps,
+    WorkerMsg, WorkerResidentDrawReq, empty_bytes_arc, empty_page_stamps,
 };
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::maxwell_3d::{
@@ -316,6 +316,7 @@ fn hash_rt_zeta_key(
 }
 
 pub(super) struct RtZetaMemo {
+    ctx: Arc<ValidatedDrawContext>,
     rts: [Option<Maxwell3dRenderTarget>; MAX_COLOR_ATTACHMENTS],
     rt_len: usize,
     formats: [MaxwellRtFormat; MAX_COLOR_ATTACHMENTS],
@@ -783,6 +784,9 @@ impl ImageStage {
         recycled: &mut RecycledDrawScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let Some(ctx_arc) = draw.ctx.as_ref() else {
+            return Ok(());
+        };
         let Some(inputs) = draw.inputs.take() else {
             return Ok(());
         };
@@ -793,34 +797,11 @@ impl ImageStage {
             std::mem::take(&mut draw.geom.ssbo_updates),
             std::mem::take(&mut draw.geom.early_copies),
         ));
-        let geom = super::data_stage::PreparedDrawGeometry {
-            kind: std::mem::replace(
-                &mut draw.geom.kind,
-                super::worker::WorkerDrawKind::Arrays {
-                    first_vertex: 0,
-                    vertex_count: 0,
-                    indirect_slot: None,
-                },
-            ),
-            resident_ib: draw.geom.resident_ib,
-            cached_max_index: draw.geom.cached_max_index,
-            vertex_buffers: std::mem::take(&mut draw.geom.vertex_buffers),
-            resident_vbs: std::mem::take(&mut draw.geom.resident_vbs),
-            tex_handles: std::mem::take(&mut draw.geom.tex_handles),
-            op_seq,
-            work_seqs: draw.geom.work_seqs,
-            zero_draw: draw.geom.zero_draw,
-            ssbo_updates: Vec::new(),
-            early_copies: Vec::new(),
-            cbuf_ids: std::mem::take(&mut draw.geom.cbuf_ids),
-            indirect_ubo_patches: std::mem::take(&mut draw.geom.indirect_ubo_patches),
-            resident_ubos: std::mem::take(&mut draw.geom.resident_ubos),
-        };
         let res = {
             let _op_guard = super::dirty_ssbo::ImageOpSeqGuard::enter(op_seq);
             self.resident_draw_inner(
                 &draw.cmd,
-                &draw.ctx,
+                ctx_arc,
                 draw.topology,
                 draw.viewport,
                 draw.scissor,
@@ -833,7 +814,7 @@ impl ImageStage {
                 draw.alpha_test,
                 std::mem::take(&mut draw.cbufs),
                 std::mem::take(&mut draw.fetched_ssbos),
-                geom,
+                &mut draw.geom,
                 draw.ext_si_formats,
                 draw.xfb_config.take(),
                 &draw.xfb_targets,
@@ -868,7 +849,7 @@ impl ImageStage {
     fn resident_draw_inner(
         &mut self,
         cmd: &super::data_stage::PreparedDrawImageCmd,
-        ctx: &ValidatedDrawContext,
+        ctx_arc: &Arc<ValidatedDrawContext>,
         topology: Maxwell3dTopology,
         viewport: Maxwell3dViewport,
         scissor: Maxwell3dScissor,
@@ -881,7 +862,7 @@ impl ImageStage {
         _alpha_test: Option<viberden_shader::AlphaTestConfig>,
         mut cbufs: Vec<(ShaderStage, u32, CbufData)>,
         mut fetched_ssbos: FetchedDrawSsbos,
-        geom: super::data_stage::PreparedDrawGeometry,
+        geom: &mut super::data_stage::PreparedDrawGeometry,
         ext_si_formats: bool,
         xfb_config: Option<Arc<XfbConfig>>,
         xfb_targets: &[CaptureTarget],
@@ -894,21 +875,26 @@ impl ImageStage {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rdraw = self.perf.start_timer();
-        let super::data_stage::PreparedDrawGeometry {
-            kind,
-            resident_ib,
-            cached_max_index,
-            mut vertex_buffers,
-            mut resident_vbs,
-            tex_handles,
-            op_seq,
-            mut work_seqs,
-            zero_draw,
-            mut cbuf_ids,
-            indirect_ubo_patches,
-            mut resident_ubos,
-            ..
-        } = geom;
+        let ctx = ctx_arc.as_ref();
+        let kind = std::mem::replace(
+            &mut geom.kind,
+            super::worker::WorkerDrawKind::Arrays {
+                first_vertex: 0,
+                vertex_count: 0,
+                indirect_slot: None,
+            },
+        );
+        let resident_ib = geom.resident_ib;
+        let cached_max_index = geom.cached_max_index;
+        let mut vertex_buffers = std::mem::take(&mut geom.vertex_buffers);
+        let mut resident_vbs = std::mem::take(&mut geom.resident_vbs);
+        let tex_handles = std::mem::take(&mut geom.tex_handles);
+        let op_seq = geom.op_seq;
+        let mut work_seqs = geom.work_seqs;
+        let zero_draw = geom.zero_draw;
+        let mut cbuf_ids = std::mem::take(&mut geom.cbuf_ids);
+        let indirect_ubo_patches = std::mem::take(&mut geom.indirect_ubo_patches);
+        let mut resident_ubos = std::mem::take(&mut geom.resident_ubos);
         let (
             vs_key_ref,
             vs_tr_ref,
@@ -1000,47 +986,31 @@ impl ImageStage {
                 self.verify_clear_exact_surface(zeta.address.get(), zeta.width, zeta.height);
             }
         }
-        let rt_zeta_memo_key = if !is_verify_mode
+        let can_use_rt_zeta_memo = !is_verify_mode
             && cur_gmmu_for_memo.is_some()
             && cur_mirror_for_memo != 0
             && ctx.rts.len() <= MAX_COLOR_ATTACHMENTS
-            && ctx.formats.len() <= MAX_COLOR_ATTACHMENTS
-        {
-            Some(hash_rt_zeta_key(
-                &ctx.rts,
-                &ctx.formats,
-                zeta_opt,
-                depth_fmt_opt,
-                zeta_writes,
-                drawn_layers,
-            ))
-        } else {
-            None
-        };
-        let rt_zeta_matches = |m: &RtZetaMemo, gmmu_gen: u64| -> bool {
-            let mirror_epochs_match =
-                m.topology_epoch == cur_topology_for_memo && m.land_epoch == cur_land_for_memo;
-            m.gmmu_gen == gmmu_gen
-                && m.host_epoch == cur_host_for_memo
-                && m.rt_len == ctx.rts.len()
-                && m.fmt_len == ctx.formats.len()
-                && m.zeta == zeta_opt
-                && m.depth_format == depth_fmt_opt
-                && m.zeta_writes == zeta_writes
-                && m.drawn_layers == drawn_layers
-                && m.formats.get(..m.fmt_len) == Some(&ctx.formats[..])
-                && m.rts.get(..m.rt_len) == Some(&ctx.rts[..])
-                && (mirror_epochs_match
-                    || m.seen_changes.is_some_and(|seen| {
-                        !self.mirror.changes().any_since(seen, m.target_bounds)
-                    }))
-        };
-        if let (Some(gmmu_gen), Some(key_hash)) = (cur_gmmu_for_memo, rt_zeta_memo_key) {
-            let hit_last = self
-                .last_rt_zeta
-                .as_ref()
-                .is_some_and(|(h, m)| *h == key_hash && rt_zeta_matches(m, gmmu_gen));
-            if hit_last {
+            && ctx.formats.len() <= MAX_COLOR_ATTACHMENTS;
+        let mut rt_zeta_memo_key: Option<u64> = None;
+        if can_use_rt_zeta_memo && let Some(gmmu_gen) = cur_gmmu_for_memo {
+            // L0 `Arc::ptr_eq` fast path: consecutive draws sharing the same `ValidatedDrawContext`
+            // skip `hash_rt_zeta_key` and 640-byte `rts` slice comparison completely.
+            let ptr_hit_last = self.last_rt_zeta.as_ref().is_some_and(|(_, m)| {
+                let mirror_epochs_match =
+                    m.topology_epoch == cur_topology_for_memo && m.land_epoch == cur_land_for_memo;
+                Arc::ptr_eq(&m.ctx, ctx_arc)
+                    && m.gmmu_gen == gmmu_gen
+                    && m.host_epoch == cur_host_for_memo
+                    && m.zeta == zeta_opt
+                    && m.depth_format == depth_fmt_opt
+                    && m.zeta_writes == zeta_writes
+                    && m.drawn_layers == drawn_layers
+                    && (mirror_epochs_match
+                        || m.seen_changes.is_some_and(|seen| {
+                            !self.mirror.changes().any_since(seen, m.target_bounds)
+                        }))
+            });
+            if ptr_hit_last {
                 if let Some((_, ref mut m)) = self.last_rt_zeta {
                     if m.topology_epoch != cur_topology_for_memo
                         || m.land_epoch != cur_land_for_memo
@@ -1052,21 +1022,68 @@ impl ImageStage {
                     active_write_ranges.extend_from_slice(&m.active_write_ranges);
                     cached_rt_zeta_hit = Some((Arc::clone(&m.cached_reqs), m.hit_count, m.zeta));
                 }
-            } else if self
-                .rt_zeta_memo
-                .get(&key_hash)
-                .is_some_and(|m| rt_zeta_matches(m, gmmu_gen))
-                && let Some(mut m) = self.rt_zeta_memo.remove(&key_hash)
-            {
-                if m.topology_epoch != cur_topology_for_memo || m.land_epoch != cur_land_for_memo {
-                    m.topology_epoch = cur_topology_for_memo;
-                    m.land_epoch = cur_land_for_memo;
-                    m.seen_changes = Some(self.mirror.changes().now());
-                }
-                active_write_ranges.extend_from_slice(&m.active_write_ranges);
-                cached_rt_zeta_hit = Some((Arc::clone(&m.cached_reqs), m.hit_count, m.zeta));
-                if let Some((prev_h, prev_m)) = self.last_rt_zeta.replace((key_hash, m)) {
-                    self.rt_zeta_memo.insert(prev_h, prev_m);
+            } else {
+                let key_hash = hash_rt_zeta_key(
+                    &ctx.rts,
+                    &ctx.formats,
+                    zeta_opt,
+                    depth_fmt_opt,
+                    zeta_writes,
+                    drawn_layers,
+                );
+                rt_zeta_memo_key = Some(key_hash);
+                let rt_zeta_matches = |m: &RtZetaMemo| -> bool {
+                    let mirror_epochs_match = m.topology_epoch == cur_topology_for_memo
+                        && m.land_epoch == cur_land_for_memo;
+                    m.gmmu_gen == gmmu_gen
+                        && m.host_epoch == cur_host_for_memo
+                        && m.rt_len == ctx.rts.len()
+                        && m.fmt_len == ctx.formats.len()
+                        && m.zeta == zeta_opt
+                        && m.depth_format == depth_fmt_opt
+                        && m.zeta_writes == zeta_writes
+                        && m.drawn_layers == drawn_layers
+                        && m.formats.get(..m.fmt_len) == Some(&ctx.formats[..])
+                        && m.rts.get(..m.rt_len) == Some(&ctx.rts[..])
+                        && (mirror_epochs_match
+                            || m.seen_changes.is_some_and(|seen| {
+                                !self.mirror.changes().any_since(seen, m.target_bounds)
+                            }))
+                };
+                let hit_last = self
+                    .last_rt_zeta
+                    .as_ref()
+                    .is_some_and(|(h, m)| *h == key_hash && rt_zeta_matches(m));
+                if hit_last {
+                    if let Some((_, ref mut m)) = self.last_rt_zeta {
+                        if m.topology_epoch != cur_topology_for_memo
+                            || m.land_epoch != cur_land_for_memo
+                        {
+                            m.topology_epoch = cur_topology_for_memo;
+                            m.land_epoch = cur_land_for_memo;
+                            m.seen_changes = Some(self.mirror.changes().now());
+                        }
+                        m.ctx = Arc::clone(ctx_arc);
+                        active_write_ranges.extend_from_slice(&m.active_write_ranges);
+                        cached_rt_zeta_hit =
+                            Some((Arc::clone(&m.cached_reqs), m.hit_count, m.zeta));
+                    }
+                } else if self.rt_zeta_memo.get(&key_hash).is_some_and(rt_zeta_matches)
+                    && let Some(mut m) = self.rt_zeta_memo.remove(&key_hash)
+                {
+                    if m.topology_epoch != cur_topology_for_memo
+                        || m.land_epoch != cur_land_for_memo
+                    {
+                        m.topology_epoch = cur_topology_for_memo;
+                        m.land_epoch = cur_land_for_memo;
+                        m.seen_changes = Some(self.mirror.changes().now());
+                    }
+                    m.ctx = Arc::clone(ctx_arc);
+                    active_write_ranges.extend_from_slice(&m.active_write_ranges);
+                    cached_rt_zeta_hit = Some((Arc::clone(&m.cached_reqs), m.hit_count, m.zeta));
+                    if let Some((prev_h, prev_m)) = self.last_rt_zeta.replace((key_hash, m)) {
+                        self.rt_zeta_memo.insert(prev_h, prev_m);
+                    }
                 }
             }
         }
@@ -1304,12 +1321,6 @@ impl ImageStage {
         let [vs_bank_memo, fs_bank_memo] = &mut self.stage_tex_bank_memo;
         let [vs_bank_seen, fs_bank_seen] = &mut self.stage_tex_bank_seen;
         let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
-        let mut raw_watched = std::mem::take(&mut self.scratch_raw_watched);
-        let mut raw_watched_regs = std::mem::take(&mut self.scratch_raw_watched_regions);
-        let mut raw_watched_pages = std::mem::take(&mut self.scratch_raw_watched_pages);
-        let mut raw_watched_tex_pages = std::mem::take(&mut self.scratch_raw_watched_tex_pages);
-        let mut raw_watched_desc_words = std::mem::take(&mut self.scratch_raw_watched_desc_words);
-        let mut raw_memory = std::mem::take(&mut self.scratch_raw_memory);
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
         let (cur_dirty_ssbo_gen, cur_dirty_pages_gen) = if has_dirty_ssbos {
             (
@@ -2101,25 +2112,25 @@ impl ImageStage {
             let pre_skipped = res_tex_ctx.skipped_stale_resident;
             res_tex_ctx.skipped_stale_resident = false;
             res_tex_ctx.any_clean_resident_hit = false;
-            raw_watched.clear();
-            raw_watched_regs.clear();
-            raw_watched_pages.clear();
-            raw_watched_tex_pages.clear();
-            raw_watched_desc_words.clear();
-            raw_memory.clear();
+            self.scratch_raw_watched.clear();
+            self.scratch_raw_watched_regions.clear();
+            self.scratch_raw_watched_pages.clear();
+            self.scratch_raw_watched_tex_pages.clear();
+            self.scratch_raw_watched_desc_words.clear();
+            self.scratch_raw_memory.clear();
             let mut watched_epochs = StageWatchedEpochs {
-                regions: &mut raw_watched_regs,
+                regions: &mut self.scratch_raw_watched_regions,
                 all_regions_ok: true,
-                pages: &mut raw_watched_pages,
+                pages: &mut self.scratch_raw_watched_pages,
                 pages_bloom: [0; 4],
                 all_pages_ok: true,
-                tex_pages: &mut raw_watched_tex_pages,
+                tex_pages: &mut self.scratch_raw_watched_tex_pages,
                 tex_pages_bloom: [0; 4],
                 all_tex_pages_ok: true,
                 all_pages_armed: true,
-                desc_words: &mut raw_watched_desc_words,
+                desc_words: &mut self.scratch_raw_watched_desc_words,
                 all_desc_words_ok: true,
-                memory: &mut raw_memory,
+                memory: &mut self.scratch_raw_memory,
                 all_memory_ok: true,
             };
             // 2-strike admission filter: only capture & allocate a `StageTexBankMemo` entry once a
@@ -2166,7 +2177,7 @@ impl ImageStage {
                 Some(&mut self.scratch_buffers),
                 Some(&mut res_tex_ctx),
                 Some(&mut self.last_vk_error),
-                capture_memo.then_some(&mut raw_watched),
+                capture_memo.then_some(&mut self.scratch_raw_watched),
                 capture_memo.then_some(&mut watched_epochs),
                 Some(stage_handles),
                 (!is_verify_mode).then_some(&mut self.descriptor_pool_cache),
@@ -2219,9 +2230,12 @@ impl ImageStage {
                 let mut all_tex_regions_ok = true;
                 let mut has_any_static_tex = false;
                 let mut all_static_tex_armed = true;
-                let mut watched_ranges: Vec<(GpuVAddr, ByteLen)> =
-                    Vec::with_capacity(raw_watched.len().saturating_add(fetched_stage.len()));
-                for &(va, len) in &raw_watched {
+                let mut watched_ranges: Vec<(GpuVAddr, ByteLen)> = Vec::with_capacity(
+                    self.scratch_raw_watched
+                        .len()
+                        .saturating_add(fetched_stage.len()),
+                );
+                for &(va, len) in &self.scratch_raw_watched {
                     if !watched_ranges.iter().any(|&(v, l)| v == va && l == len) {
                         watched_ranges.push((va, len));
                     }
@@ -2679,12 +2693,6 @@ impl ImageStage {
         }
         recycled.tex_handles_vs = Some(tex_handles.vs);
         recycled.tex_handles_fs = Some(tex_handles.fs);
-        self.scratch_raw_watched = raw_watched;
-        self.scratch_raw_watched_regions = raw_watched_regs;
-        self.scratch_raw_watched_pages = raw_watched_pages;
-        self.scratch_raw_watched_tex_pages = raw_watched_tex_pages;
-        self.scratch_raw_watched_desc_words = raw_watched_desc_words;
-        self.scratch_raw_memory = raw_memory;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.tex_fetch_ns, t_tex);
         // `snapshots` is that list. What lands from here on is for the next draw to notice.
         let listed = self.listed;
@@ -4223,6 +4231,7 @@ impl ImageStage {
                         (0, 0)
                     };
                     let new_memo = RtZetaMemo {
+                        ctx: Arc::clone(ctx_arc),
                         rts: rts_arr,
                         rt_len: ctx.rts.len(),
                         formats: fmts_arr,
@@ -4382,20 +4391,6 @@ impl ImageStage {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        let mut worker_ssbos = std::mem::take(&mut self.scratch_worker_ssbos);
-        worker_ssbos.clear();
-        worker_ssbos.extend(fetched_ssbos.slices.drain(..).map(|(stage, binding, sb)| {
-            let slice = if sb.content_id != 0 {
-                WorkerSsboSlice::Resident {
-                    content_id: sb.content_id,
-                    offset: sb.offset as u64,
-                    len: sb.len(),
-                }
-            } else {
-                WorkerSsboSlice::Inline(sb)
-            };
-            (stage, binding, slice)
-        }));
         let writable_rsi_phys: Vec<Arc<[(u64, u64)]>> = if resident_storage_images.is_empty() {
             Vec::new()
         } else {
@@ -4452,15 +4447,33 @@ impl ImageStage {
             || !writable_rsi_phys.is_empty();
         let mut req = if let Some(mut req) = recycled_req {
             req.target = target;
-            req.heap = heap_fetch;
-            req.cached_rt_zeta = cached_rt_zeta;
+            if heap_fetch.is_some() {
+                req.heap = heap_fetch;
+            }
+            if cached_rt_zeta.is_some() {
+                req.cached_rt_zeta = cached_rt_zeta;
+            }
             std::mem::swap(&mut req.rts, &mut resident_rts);
             self.scratch_resident_rts = resident_rts;
-            req.zeta = resident_zeta;
+            if resident_zeta.is_some() {
+                req.zeta = resident_zeta;
+            }
             std::mem::swap(&mut req.resident_textures, &mut resident_textures);
             self.scratch_resident_textures = resident_textures;
-            req.resident_tex_banks = [vs_bank.resident_textures, fs_bank.resident_textures];
-            req.normal_tex_banks = [vs_bank.textures, fs_bank.textures];
+            let [dst_res_vs, dst_res_fs] = &mut req.resident_tex_banks;
+            if vs_bank.resident_textures.is_some() {
+                *dst_res_vs = vs_bank.resident_textures;
+            }
+            if fs_bank.resident_textures.is_some() {
+                *dst_res_fs = fs_bank.resident_textures;
+            }
+            let [dst_norm_vs, dst_norm_fs] = &mut req.normal_tex_banks;
+            if vs_bank.textures.is_some() {
+                *dst_norm_vs = vs_bank.textures;
+            }
+            if fs_bank.textures.is_some() {
+                *dst_norm_fs = fs_bank.textures;
+            }
             std::mem::swap(&mut req.normal_textures, &mut normal_textures);
             self.scratch_normal_textures = normal_textures;
             match inputs {
@@ -4470,16 +4483,10 @@ impl ImageStage {
                     ..
                 } => {
                     req.cached_preamble = Some(payload);
-                    req.tcs_bytecode = None;
-                    req.tes_bytecode = None;
-                    req.gs_bytecode = None;
-                    req.tcs_digest = None;
-                    req.tes_digest = None;
-                    req.gs_digest = None;
                     if let Some(mut bo) = blend_override {
                         std::mem::swap(&mut req.blend_states, &mut bo);
                         recycled.blend_states = Some(bo);
-                    } else {
+                    } else if !req.blend_states.is_empty() {
                         req.blend_states.clear();
                     }
                 }
@@ -4531,8 +4538,7 @@ impl ImageStage {
             req.indirect_ubo_patches = indirect_ubo_patches;
             std::mem::swap(&mut req.resident_ubos, &mut resident_ubos);
             recycled.resident_ubos = Some(resident_ubos);
-            std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
-            self.scratch_worker_ssbos = worker_ssbos;
+            std::mem::swap(&mut req.ssbos, &mut fetched_ssbos.slices);
             req.written_ssbos.clear();
             if has_written_ssbos {
                 req.written_ssbos.extend(
@@ -4671,7 +4677,7 @@ impl ImageStage {
                 cbuf_ids,
                 indirect_ubo_patches,
                 resident_ubos,
-                ssbos: worker_ssbos,
+                ssbos: std::mem::take(&mut fetched_ssbos.slices),
                 ssbo_updates: Vec::new(),
                 written_ssbos: if has_written_ssbos {
                     self.scratch_written_ranges
@@ -4770,23 +4776,39 @@ impl ImageStage {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);
         if !self.drawn_for_cpu.copied.is_empty() {
             let remembered_targets = req.cached_rt_zeta.as_deref();
-            self.mark_written_again(
-                rt_keys
-                    .iter()
-                    .flatten()
-                    .map(|target| &target.surface.key)
-                    .chain(zeta_key_info.iter().map(|(zeta, _)| &zeta.key))
-                    .chain(
-                        req.resident_storage_images
-                            .iter()
-                            .filter(|image| image.writable)
-                            .map(|image| &image.key),
-                    )
-                    .chain(remembered_targets.iter().flat_map(|targets| targets.keys())),
-                &snapshots,
-                &mut work_seqs,
-                bus,
-            )?;
+            // Fast path on `CachedRtZetaReqs` hits (99%+ of draws): check the pre-cached target
+            // `image_id`s against `drawn_for_cpu.copied` before hashing keys in `Surfaces::get`.
+            let needs_mark_check = !rt_keys.is_empty()
+                || zeta_key_info.is_some()
+                || req.resident_storage_images.iter().any(|img| img.writable)
+                || remembered_targets.is_some_and(|targets| {
+                    targets.rts.iter().flatten().any(|t| {
+                        t.image_id
+                            .is_none_or(|id| self.drawn_for_cpu.copied.contains(&id))
+                    }) || targets.zeta.as_ref().is_some_and(|z| {
+                        z.image_id
+                            .is_none_or(|id| self.drawn_for_cpu.copied.contains(&id))
+                    })
+                });
+            if needs_mark_check {
+                self.mark_written_again(
+                    rt_keys
+                        .iter()
+                        .flatten()
+                        .map(|target| &target.surface.key)
+                        .chain(zeta_key_info.iter().map(|(zeta, _)| &zeta.key))
+                        .chain(
+                            req.resident_storage_images
+                                .iter()
+                                .filter(|image| image.writable)
+                                .map(|image| &image.key),
+                        )
+                        .chain(remembered_targets.iter().flat_map(|targets| targets.keys())),
+                    &snapshots,
+                    &mut work_seqs,
+                    bus,
+                )?;
+            }
         }
         self.perf.img_dep_draws.fetch_add(1, Ordering::Relaxed);
         if !req.resident_textures.is_empty()
@@ -4806,7 +4828,9 @@ impl ImageStage {
             && all_simgs_already_dirty
         {
             self.scratch_rt_keys = rt_keys;
-            recycled.fetched_ssbos = Some(fetched_ssbos);
+            if fetched_ssbos.slices.capacity() > 0 || recycled.fetched_ssbos.is_none() {
+                recycled.fetched_ssbos = Some(fetched_ssbos);
+            }
             let t_send = self.perf.start_timer();
             // Send `req` (carrying drained SSBO/geom updates and texture evictions) before
             // surfacing any prior async worker error so Puller/Worker resident caches never desync.
@@ -4957,7 +4981,9 @@ impl ImageStage {
                         self.dirty_surfaces.cancel_pre_mark(pre_seq);
                         self.cached_mirror_epoch = 0;
                         self.scratch_rt_keys = rt_keys;
-                        recycled.fetched_ssbos = Some(fetched_ssbos);
+                        if fetched_ssbos.slices.capacity() > 0 || recycled.fetched_ssbos.is_none() {
+                            recycled.fetched_ssbos = Some(fetched_ssbos);
+                        }
                         return Err(err);
                     }
                     let (expected_surface_count, expected_dirty_count) =
@@ -4969,12 +4995,14 @@ impl ImageStage {
                     })
                 };
                 self.scratch_rt_keys = rt_keys;
-                recycled.fetched_ssbos = Some(fetched_ssbos);
+                if fetched_ssbos.slices.capacity() > 0 || recycled.fetched_ssbos.is_none() {
+                    recycled.fetched_ssbos = Some(fetched_ssbos);
+                }
                 let t_send = self.perf.start_timer();
                 self.load_cache_updates(&mut req, pending_buffer_updates, recycled);
                 if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
                     req,
-                    optimistic_sync,
+                    optimistic_sync: optimistic_sync.map(Box::new),
                 }) {
                     if let Some(sync) = optimistic_sync {
                         if sync.pre_mark_seq != 0 {
@@ -5004,11 +5032,15 @@ impl ImageStage {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.ensure_worker_flushed()?;
         self.load_cache_updates(&mut req, pending_buffer_updates, recycled);
-        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentDraw {
-            req,
-            force_flush: is_verify,
-            reply: reply_tx,
-        });
+        let send_res = self
+            .ensure_worker()?
+            .send(WorkerMsg::ResidentDraw(Box::new(
+                super::worker::ResidentDrawMsg {
+                    req,
+                    force_flush: is_verify,
+                    reply: reply_tx,
+                },
+            )));
         if send_res.is_err() {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -5135,7 +5167,9 @@ impl ImageStage {
         }
 
         self.scratch_rt_keys = rt_keys;
-        recycled.fetched_ssbos = Some(fetched_ssbos);
+        if fetched_ssbos.slices.capacity() > 0 || recycled.fetched_ssbos.is_none() {
+            recycled.fetched_ssbos = Some(fetched_ssbos);
+        }
         Ok(())
     }
 

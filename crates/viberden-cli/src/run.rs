@@ -11515,16 +11515,21 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 return Ok(None);
             };
             if need_undo {
-                // Fuse equal-skip and undo pre-read into ONE guest DRAM read into `undo_scratch`.
+                // Compare directly against guest DRAM first and copy old bytes into `undo_scratch`
+                // only when they actually differ (eliminating `memmove` on equal inline writes).
                 let mut scratch = self.inner.scratch.borrow_mut();
                 scratch.undo_scratch.prebuilt_begin(total_bytes, n);
                 let mut undo_off = 0_usize;
                 for &(pa, src) in pw_slice {
-                    match scratch.undo_scratch.prebuilt_read_and_stage_if_diff(
+                    match scratch.undo_scratch.prebuilt_stage_if_changed(
                         pa.get(),
                         src,
                         &mut undo_off,
-                        |p, dst| primary.read_physical_bytes(GuestPAddr::new(p), dst).is_ok(),
+                        |p, expected, dst| {
+                            primary
+                                .read_physical_if_changed(GuestPAddr::new(p), expected, dst)
+                                .ok()
+                        },
                     ) {
                         Some(false) => continue,
                         Some(true) => {
@@ -12305,8 +12310,8 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let primary = self.inner.guards.first();
 
         // Batch GPU-owed overlap checks across all windows in the draw once (common case: none
-        // overlap, eliminating up to 16x per-window bbox/bloom/lock probes per draw).
-        let mut batch_ranges = [(0_u64, 0_u64); 16];
+        // overlap, eliminating up to 32x per-window bbox/bloom/lock probes per draw).
+        let mut batch_ranges = [(0_u64, 0_u64); 32];
         let mut n_ranges = 0_usize;
         for opt_f in found.iter().take(out.len()) {
             if let Some(f) = opt_f

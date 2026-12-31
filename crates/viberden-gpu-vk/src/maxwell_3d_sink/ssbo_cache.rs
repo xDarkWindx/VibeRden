@@ -918,6 +918,11 @@ pub(crate) struct SsboContentCache {
     /// 64-slot direct-mapped negative cache `(page_va_shifted, gmmu_raw, host_raw)` for
     /// unmapped SSBO array pointers (`mapped_or_null`), avoiding repeated GMMU misses.
     pub(super) unmapped_va_cache: Box<[(u64, u64, Option<u64>); 64]>,
+    /// 4-slot L0 memo caching verified `sole_overlapping_record` results for unbounded dirty-SSBO
+    /// index/vertex buffers (`(entry_base, entry_len, content_id, dirty_pages_gen,
+    /// sole_ok_from_off, fully_covered_from_off)`), avoiding repeated mutex locks & page walks.
+    pub(super) dirty_vb_unbounded_memo: [(u64, u64, u64, u64, u64, u64); 4],
+    pub(super) dirty_vb_unbounded_next: usize,
 }
 
 /// Window that replaces every cached window it overlaps.
@@ -1701,6 +1706,8 @@ impl Default for SsboContentCache {
             refresh_gen: 1,
             inval_sig_cache: Box::new([(0, 0); 64]),
             unmapped_va_cache: Box::new([(u64::MAX, 0, None); 64]),
+            dirty_vb_unbounded_memo: [(0, 0, 0, 0, u64::MAX, u64::MAX); 4],
+            dirty_vb_unbounded_next: 0,
         }
     }
 }
@@ -4706,21 +4713,54 @@ impl SsboContentCache {
         if gpu_va == 0 || min_len == 0 {
             return None;
         }
+        let cur_dirty_gen = self.dirty_ssbos.dirty_pages_gen.load(Ordering::Acquire);
+        for i in 0..self.dirty_vb_unbounded_memo.len() {
+            let (m_base, m_len, m_cid, m_gen, m_sole_from, m_full_from) =
+                self.dirty_vb_unbounded_memo[i];
+            if m_cid != 0
+                && m_gen == cur_dirty_gen
+                && let Some(rel_off) = gpu_va.checked_sub(m_base)
+                && rel_off >= m_sole_from
+                && let Some(avail) = m_len.checked_sub(rel_off)
+                && avail >= min_len
+                && self.entries.get(&m_base).is_some_and(|e| {
+                    e.content_id == m_cid
+                        && e.byte_len as u64 == m_len
+                        && e.sparse_parts.is_empty()
+                })
+            {
+                let fully_covered = rel_off >= m_full_from;
+                if let Some((cid, off)) = self.try_bind_dirty_ssbo_as_vb_resolved(
+                    gpu_va,
+                    avail,
+                    m_base,
+                    m_cid,
+                    fully_covered,
+                    dirty_surfaces,
+                    bus,
+                ) {
+                    return Some((cid, off, avail));
+                }
+            }
+        }
         let (entry_base, content_id, _) = self
             .dirty_ssbos
             .sole_overlapping_record(gpu_va, min_len)?;
         let rel_off = gpu_va.checked_sub(entry_base)?;
-        let avail = {
+        let (avail, entry_len, is_dense) = {
             let entry = self.entries.get(&entry_base)?;
             if entry.content_id != content_id {
                 return None;
             }
+            let e_len = u64::try_from(entry.byte_len).ok()?;
             if entry.sparse_parts.is_empty() {
-                u64::try_from(entry.byte_len)
-                    .ok()?
-                    .checked_sub(rel_off)?
+                (e_len.checked_sub(rel_off)?, e_len, true)
             } else {
-                u64::try_from(entry.sparse_part_avail(entry_base, gpu_va, min_len, 1)?).ok()?
+                (
+                    u64::try_from(entry.sparse_part_avail(entry_base, gpu_va, min_len, 1)?).ok()?,
+                    e_len,
+                    false,
+                )
             }
         };
         if avail < min_len {
@@ -4740,6 +4780,26 @@ impl SsboContentCache {
             dirty_surfaces,
             bus,
         )?;
+        if is_dense && self.dirty_ssbos.dirty_pages_gen.load(Ordering::Acquire) == cur_dirty_gen {
+            let full_from = if fully_covered { rel_off } else { u64::MAX };
+            if let Some(slot) = self.dirty_vb_unbounded_memo.iter_mut().find(|m| {
+                m.0 == entry_base && m.1 == entry_len && m.2 == content_id && m.3 == cur_dirty_gen
+            }) {
+                slot.4 = slot.4.min(rel_off);
+                slot.5 = slot.5.min(full_from);
+            } else {
+                let idx = self.dirty_vb_unbounded_next & 3;
+                self.dirty_vb_unbounded_next = self.dirty_vb_unbounded_next.wrapping_add(1);
+                self.dirty_vb_unbounded_memo[idx] = (
+                    entry_base,
+                    entry_len,
+                    content_id,
+                    cur_dirty_gen,
+                    rel_off,
+                    full_from,
+                );
+            }
+        }
         Some((cid, off, avail))
     }
 

@@ -446,7 +446,7 @@ impl VkMaxwell3dSink {
             perf: Arc::clone(&perf),
             preamble_arc_pool: Arc::clone(&preamble_arc_pool),
             local_preamble_arc_pool: Vec::with_capacity(MAX_RECYCLED_PREAMBLE_ARCS),
-            recycled_preamble_box: None,
+            recycled_preamble_boxes: Vec::with_capacity(16),
             compute_dummy_target,
             scratch_cbufs: Vec::new(),
             scratch_compute_cbufs: Vec::new(),
@@ -600,7 +600,6 @@ impl VkMaxwell3dSink {
             scratch_raw_memory: Vec::new(),
             scratch_written_ranges: Vec::new(),
             scratch_uploaded_draw_textures: Vec::new(),
-            scratch_worker_ssbos: Vec::new(),
             scratch_rt_keys: Vec::new(),
             scratch_active_write_ranges: Vec::new(),
             scratch_res_tex_normalized: Vec::new(),
@@ -818,14 +817,16 @@ impl VkMaxwell3dSink {
             {
                 let ssbo_updates = self.data.ssbo_content_cache.take_pending_updates();
                 self.image
-                    .send_async_worker_msg(WorkerMsg::SnapshotListWordsAsync {
-                        target: self.image.compute_dummy_target,
-                        slot,
-                        src: ListSnapshotSrc::ResidentSsbo { content_id, offset },
-                        count,
-                        draw_words,
-                        ssbo_updates,
-                    })?;
+                    .send_async_worker_msg(WorkerMsg::SnapshotListWordsAsync(Box::new(
+                        worker::SnapshotListWordsAsyncMsg {
+                            target: self.image.compute_dummy_target,
+                            slot,
+                            src: ListSnapshotSrc::ResidentSsbo { content_id, offset },
+                            count,
+                            draw_words,
+                            ssbo_updates,
+                        },
+                    )))?;
                 self.data
                     .list_slots
                     .snapshots_gpu
@@ -844,14 +845,16 @@ impl VkMaxwell3dSink {
             *word = u32::from_le_bytes(*bytes);
         }
         self.image
-            .send_async_worker_msg(WorkerMsg::SnapshotListWordsAsync {
-                target: self.image.compute_dummy_target,
-                slot,
-                src: ListSnapshotSrc::InlineWords(words),
-                count,
-                draw_words,
-                ssbo_updates: Vec::new(),
-            })?;
+            .send_async_worker_msg(WorkerMsg::SnapshotListWordsAsync(Box::new(
+                worker::SnapshotListWordsAsyncMsg {
+                    target: self.image.compute_dummy_target,
+                    slot,
+                    src: ListSnapshotSrc::InlineWords(words),
+                    count,
+                    draw_words,
+                    ssbo_updates: Vec::new(),
+                },
+            )))?;
         self.data
             .list_slots
             .snapshots_cpu
@@ -924,16 +927,18 @@ impl VkMaxwell3dSink {
                 }
                 let ssbo_updates = self.data.ssbo_content_cache.take_pending_updates();
                 self.image
-                    .send_async_worker_msg(WorkerMsg::LandListWordsAsync {
-                        target: self.image.compute_dummy_target,
-                        slot,
-                        first_word,
-                        count,
-                        dst_content_id: bytes.content_id,
-                        dst_offset,
-                        ssbo_updates,
-                        early_copies,
-                    })?;
+                    .send_async_worker_msg(WorkerMsg::LandListWordsAsync(Box::new(
+                        worker::LandListWordsAsyncMsg {
+                            target: self.image.compute_dummy_target,
+                            slot,
+                            first_word,
+                            count,
+                            dst_content_id: bytes.content_id,
+                            dst_offset,
+                            ssbo_updates,
+                            early_copies,
+                        },
+                    )))?;
                 self.data
                     .list_slots
                     .owed_words_landed
@@ -989,10 +994,12 @@ impl VkMaxwell3dSink {
         let send_res = self
             .image
             .ensure_worker_flushed()?
-            .send(WorkerMsg::ReadListSlots {
-                slots: slots.to_vec(),
-                reply: reply_tx,
-            });
+            .send(WorkerMsg::ReadListSlots(Box::new(
+                worker::ReadListSlotsMsg {
+                    slots: slots.to_vec(),
+                    reply: reply_tx,
+                },
+            )));
         if send_res.is_err() {
             self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -1040,10 +1047,12 @@ impl VkMaxwell3dSink {
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
-            .send(WorkerMsg::ReadbackDirtySsbos {
-                parts: None,
-                reply: reply_tx,
-            })
+            .send(WorkerMsg::ReadbackDirtySsbos(Box::new(
+                worker::ReadbackDirtySsbosMsg {
+                    parts: None,
+                    reply: reply_tx,
+                },
+            )))
             .is_err()
         {
             self.data.dirty_ssbos.restore_records(dirty);

@@ -111,7 +111,11 @@ pub(super) struct DataStage {
     pub(super) perf: Arc<Vk3dPerfAtomics>,
     pub(super) preamble_arc_pool: PreambleArcPool,
     pub(super) local_preamble_arc_pool: Vec<Arc<CachedDrawPreamblePayload>>,
-    pub(super) recycled_preamble_box: Option<Box<LastDrawPreambleCache>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "the boxes themselves are recycled into ByDrawState"
+    )]
+    pub(super) recycled_preamble_boxes: Vec<Box<LastDrawPreambleCache>>,
     pub(super) compute_dummy_target: ActiveSessionKey,
     pub(super) scratch_cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) scratch_compute_cbufs: Vec<(ShaderStage, u32, CbufData)>,
@@ -218,32 +222,67 @@ pub(super) struct PreparedDrawImageCmd {
     pub(super) tic_pool: viberden_gpu_core::maxwell::Maxwell3dDescriptorPool,
     pub(super) tsc_pool: viberden_gpu_core::maxwell::Maxwell3dDescriptorPool,
     pub(super) zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+    pub(super) has_extra_bindings: bool,
     pub(super) extra_bindings: Option<Box<DrawImageExtraBindings>>,
 }
 
+impl Default for PreparedDrawImageCmd {
+    #[inline]
+    fn default() -> Self {
+        let empty_pool = viberden_gpu_core::maxwell::Maxwell3dDescriptorPool {
+            address: viberden_types::GpuVAddr::new(0),
+            limit: 0,
+        };
+        Self {
+            first_stage: ShaderStage::Vertex,
+            base_instance: 0,
+            bindless_texture_cb_slot: 0,
+            blend_color_bits: [0; 4],
+            draw_instance_offset: 0,
+            instance_count: 0,
+            tic_pool: empty_pool,
+            tsc_pool: empty_pool,
+            zeta: None,
+            has_extra_bindings: false,
+            extra_bindings: None,
+        }
+    }
+}
+
 impl PreparedDrawImageCmd {
-    /// Captures the minimal Image-phase view of `cmd`.
+    /// Overwrites this slot in place from `cmd`, reusing any existing `extra_bindings` allocation
+    /// and avoiding return-by-value stack copies on `viberden-gpu-back`.
     /// `need_extra` must be `true` whenever `opt_stages.is_some()` or any stage binds storage
     /// images (the only Image-phase paths that inspect `const_buffers` or `native_root_tables`).
     #[inline]
-    pub(super) fn from_snapshot(cmd: &Maxwell3dDrawSnapshot, need_extra: bool) -> Self {
-        let extra_bindings = need_extra.then(|| {
-            Box::new(DrawImageExtraBindings {
-                const_buffers: *cmd.const_buffers,
-                native_root_tables: cmd.native_root_tables.clone(),
-            })
-        });
-        Self {
-            first_stage: first_stage(cmd),
-            base_instance: cmd.base_instance,
-            bindless_texture_cb_slot: cmd.bindless_texture_cb_slot,
-            blend_color_bits: cmd.blend_color_bits,
-            draw_instance_offset: cmd.draw_instance_offset,
-            instance_count: cmd.instance_count,
-            tic_pool: cmd.tic_pool,
-            tsc_pool: cmd.tsc_pool,
-            zeta: cmd.zeta,
-            extra_bindings,
+    pub(super) fn fill_from_snapshot(&mut self, cmd: &Maxwell3dDrawSnapshot, need_extra: bool) {
+        self.first_stage = first_stage(cmd);
+        self.base_instance = cmd.base_instance;
+        self.bindless_texture_cb_slot = cmd.bindless_texture_cb_slot;
+        self.blend_color_bits = cmd.blend_color_bits;
+        self.draw_instance_offset = cmd.draw_instance_offset;
+        self.instance_count = cmd.instance_count;
+        self.tic_pool = cmd.tic_pool;
+        self.tsc_pool = cmd.tsc_pool;
+        self.zeta = cmd.zeta;
+        self.has_extra_bindings = need_extra;
+        if need_extra {
+            if let Some(extra) = self.extra_bindings.as_deref_mut() {
+                extra.const_buffers = *cmd.const_buffers;
+                match (
+                    &mut extra.native_root_tables,
+                    cmd.native_root_tables.as_deref(),
+                ) {
+                    (Some(dst), Some(src)) => **dst = src.clone(),
+                    (dst, Some(src)) => *dst = Some(Box::new(src.clone())),
+                    (dst, None) => *dst = None,
+                }
+            } else {
+                self.extra_bindings = Some(Box::new(DrawImageExtraBindings {
+                    const_buffers: *cmd.const_buffers,
+                    native_root_tables: cmd.native_root_tables.clone(),
+                }));
+            }
         }
     }
 
@@ -252,6 +291,9 @@ impl PreparedDrawImageCmd {
         &self,
         stage: usize,
     ) -> &[Option<viberden_gpu_core::maxwell::Maxwell3dConstBufferBinding>] {
+        if !self.has_extra_bindings {
+            return &[];
+        }
         self.extra_bindings
             .as_deref()
             .and_then(|e| e.const_buffers.get(stage))
@@ -260,6 +302,9 @@ impl PreparedDrawImageCmd {
 
     #[inline]
     pub(super) fn native_root_tables(&self) -> Option<&NativeRootTables> {
+        if !self.has_extra_bindings {
+            return None;
+        }
         self.extra_bindings
             .as_deref()
             .and_then(|e| e.native_root_tables.as_deref())
@@ -291,6 +336,32 @@ pub(super) struct PreparedDrawGeometry {
     pub(super) cbuf_ids: Vec<u64>,
     pub(super) indirect_ubo_patches: Vec<(ShaderStage, u32, u64)>,
     pub(super) resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
+}
+
+impl Default for PreparedDrawGeometry {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            kind: WorkerDrawKind::Arrays {
+                first_vertex: 0,
+                vertex_count: 0,
+                indirect_slot: None,
+            },
+            resident_ib: None,
+            cached_max_index: None,
+            vertex_buffers: Vec::new(),
+            resident_vbs: Vec::new(),
+            tex_handles: PreparedDrawTexHandles::default(),
+            op_seq: 0,
+            work_seqs: ImageWorkSeqBudget::default(),
+            zero_draw: false,
+            ssbo_updates: Vec::new(),
+            early_copies: Vec::new(),
+            cbuf_ids: Vec::new(),
+            indirect_ubo_patches: Vec::new(),
+            resident_ubos: Vec::new(),
+        }
+    }
 }
 
 /// Pre-resolved shader, constant-buffer, and SSBO state handed from the Data phase to the Image
@@ -417,66 +488,55 @@ impl DataStage {
         clippy::inline_always,
         reason = "on the path of every draw or dispatch"
     )]
-    pub(super) fn prime_draw_scratch(&mut self) {
-        let Some(mut recycled) = self.draw_scratch_pool.pop() else {
-            return;
-        };
-        if let Some(v) = recycled.cbufs.take()
-            && v.capacity() > self.scratch_cbufs.capacity()
-        {
-            self.scratch_cbufs = v;
+    pub(super) fn prime_draw_scratch_from(&mut self, recycled: &mut RecycledDrawScratch) {
+        macro_rules! swap_if_larger {
+            ($dst:expr, $src:expr) => {
+                if let Some(ref mut v) = $src
+                    && v.capacity() > $dst.capacity()
+                {
+                    if $dst.capacity() == 0 {
+                        if let Some(taken) = $src.take() {
+                            $dst = taken;
+                        }
+                    } else {
+                        std::mem::swap(&mut $dst, v);
+                    }
+                }
+            };
         }
-        if let Some(v) = recycled.cbuf_ids.take()
-            && v.capacity() > self.scratch_cbuf_ids.capacity()
-        {
-            self.scratch_cbuf_ids = v;
-        }
-        if let Some(v) = recycled.resident_ubos.take()
-            && v.capacity() > self.scratch_resident_ubos.capacity()
-        {
-            self.scratch_resident_ubos = v;
-        }
-        if let Some(v) = recycled.vertex_buffers.take()
-            && v.capacity() > self.scratch_vertex_buffers.capacity()
-        {
-            self.scratch_vertex_buffers = v;
-        }
-        if let Some(v) = recycled.resident_vbs.take()
-            && v.capacity() > self.scratch_resident_vbs.capacity()
-        {
-            self.scratch_resident_vbs = v;
-        }
-        if let Some(v) = recycled.tex_handles_vs.take()
-            && v.capacity() > self.scratch_tex_handles_vs.capacity()
-        {
-            self.scratch_tex_handles_vs = v;
-        }
-        if let Some(v) = recycled.tex_handles_fs.take()
-            && v.capacity() > self.scratch_tex_handles_fs.capacity()
-        {
-            self.scratch_tex_handles_fs = v;
-        }
-        if let Some(v) = recycled.blend_states.take()
-            && v.capacity() > self.scratch_blend_states.capacity()
-        {
-            self.scratch_blend_states = v;
-        }
+        swap_if_larger!(self.scratch_cbufs, recycled.cbufs);
+        swap_if_larger!(self.scratch_cbuf_ids, recycled.cbuf_ids);
+        swap_if_larger!(self.scratch_resident_ubos, recycled.resident_ubos);
+        swap_if_larger!(self.scratch_vertex_buffers, recycled.vertex_buffers);
+        swap_if_larger!(self.scratch_resident_vbs, recycled.resident_vbs);
+        swap_if_larger!(self.scratch_tex_handles_vs, recycled.tex_handles_vs);
+        swap_if_larger!(self.scratch_tex_handles_fs, recycled.tex_handles_fs);
+        swap_if_larger!(self.scratch_blend_states, recycled.blend_states);
         if self.scratch_vertex_layout.streams.capacity() == 0
             && self.scratch_vertex_layout.attributes.capacity() == 0
             && let Some(v) = recycled.vertex_layout.take()
         {
             self.scratch_vertex_layout = v;
         }
-        if self.scratch_ssbo_acc.slices.capacity() == 0
-            && let Some(v) = recycled.fetched_ssbos.take()
+        if let Some(ref v) = recycled.fetched_ssbos
+            && v.slices.capacity() > self.scratch_ssbo_acc.slices.capacity()
+            && let Some(taken) = recycled.fetched_ssbos.take()
         {
-            self.recycle_fetched_ssbos(v);
+            self.recycle_fetched_ssbos(taken);
         }
-        if let Some(v) = recycled.early_copies.take()
-            && v.capacity() > self.scratch_early_copies.capacity()
-        {
-            self.scratch_early_copies = v;
-        }
+        swap_if_larger!(self.scratch_early_copies, recycled.early_copies);
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "on the path of every draw or dispatch"
+    )]
+    pub(super) fn prime_draw_scratch(&mut self) {
+        let Some(mut recycled) = self.draw_scratch_pool.pop() else {
+            return;
+        };
+        self.prime_draw_scratch_from(&mut recycled);
     }
 
     #[inline(always)]
@@ -608,16 +668,17 @@ impl DataStage {
         ImageWorkSeqBudget { next: start, end }
     }
 
-    /// Resolves draw kind, index buffer, and vertex buffers in the Data phase (`GeomBufferCache` +
-    /// `SsboContentCache`) before entering the Image phase of a resident draw.
-    pub(super) fn prepare_resident_draw_geometry(
+    /// Resolves draw kind, index buffer, and vertex buffers in place into `out` in the Data phase
+    /// (`GeomBufferCache` + `SsboContentCache`), avoiding a 384-byte return-by-value copy per draw.
+    pub(super) fn prepare_resident_draw_geometry_into(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
         vertex_layout_ref: &Maxwell3dVertexLayout,
         precomputed_attr_ends: Option<&[u64; 32]>,
         host_restart: ListRestart,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<PreparedDrawGeometry, GpuExecError> {
+        out: &mut PreparedDrawGeometry,
+    ) -> Result<(), GpuExecError> {
         let t_geom = self.perf.start_timer();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
         self.geom_buffer_cache.begin_draw();
@@ -688,22 +749,20 @@ impl DataStage {
             return Err(err);
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_geom_ns, t_geom);
-        Ok(PreparedDrawGeometry {
-            kind,
-            resident_ib,
-            cached_max_index,
-            vertex_buffers,
-            resident_vbs,
-            tex_handles: PreparedDrawTexHandles::default(),
-            op_seq: 0,
-            work_seqs: ImageWorkSeqBudget::default(),
-            zero_draw: false,
-            ssbo_updates: Vec::new(),
-            early_copies: Vec::new(),
-            cbuf_ids: Vec::new(),
-            indirect_ubo_patches: Vec::new(),
-            resident_ubos: Vec::new(),
-        })
+        out.kind = kind;
+        out.resident_ib = resident_ib;
+        out.cached_max_index = cached_max_index;
+        out.vertex_buffers = vertex_buffers;
+        out.resident_vbs = resident_vbs;
+        out.op_seq = 0;
+        out.work_seqs = ImageWorkSeqBudget::default();
+        out.zero_draw = false;
+        out.ssbo_updates.clear();
+        out.early_copies.clear();
+        out.cbuf_ids.clear();
+        out.indirect_ubo_patches.clear();
+        out.resident_ubos.clear();
+        Ok(())
     }
 
     /// Completes Data-phase SSBO registration and drains pending SSBO/geometry buffer updates for
@@ -866,12 +925,12 @@ impl DataStage {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let root_tables = cmd.native_root_tables.as_deref();
-        let mut vs = std::mem::take(&mut self.scratch_tex_handles_vs);
-        let mut fs = std::mem::take(&mut self.scratch_tex_handles_fs);
-        vs.clear();
-        fs.clear();
-        if !vs_textures.is_empty()
-            && let Err(err) = read_stage_tex_handles(
+        if vs_textures.is_empty() {
+            out.vs.clear();
+        } else {
+            let mut vs = std::mem::take(&mut self.scratch_tex_handles_vs);
+            vs.clear();
+            if let Err(err) = read_stage_tex_handles(
                 first_stage(cmd),
                 vs_textures,
                 &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
@@ -882,14 +941,18 @@ impl DataStage {
                 Some(&mut self.cbuf_read_cache),
                 bus,
                 &mut vs,
-            )
-        {
-            self.scratch_tex_handles_vs = vs;
-            self.scratch_tex_handles_fs = fs;
-            return Err(err);
+            ) {
+                self.scratch_tex_handles_vs = vs;
+                return Err(err);
+            }
+            out.vs = vs;
         }
-        if !fs_textures.is_empty()
-            && let Err(err) = read_stage_tex_handles(
+        if fs_textures.is_empty() {
+            out.fs.clear();
+        } else {
+            let mut fs = std::mem::take(&mut self.scratch_tex_handles_fs);
+            fs.clear();
+            if let Err(err) = read_stage_tex_handles(
                 ShaderStage::Fragment,
                 fs_textures,
                 &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
@@ -900,14 +963,12 @@ impl DataStage {
                 Some(&mut self.cbuf_read_cache),
                 bus,
                 &mut fs,
-            )
-        {
-            self.scratch_tex_handles_vs = vs;
-            self.scratch_tex_handles_fs = fs;
-            return Err(err);
+            ) {
+                self.scratch_tex_handles_fs = fs;
+                return Err(err);
+            }
+            out.fs = fs;
         }
-        out.vs = vs;
-        out.fs = fs;
         Ok(())
     }
 

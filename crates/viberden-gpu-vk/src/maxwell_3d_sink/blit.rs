@@ -453,17 +453,19 @@ impl VkMaxwell3dSink {
         }
         self.image.check_async_error()?;
         self.image
-            .send_async_worker_msg(WorkerMsg::CopyResidentSsbo {
-                target: *target,
-                src_content_id: src_cid,
-                src_offset: src_rel_off,
-                dst_content_id: dst_cid,
-                dst_offset: dst_rel_off,
-                len: copy_bytes,
-                ssbo_updates,
-                early_copies,
-                discard_surfaces: discard_surface_ids,
-            })?;
+            .send_async_worker_msg(WorkerMsg::CopyResidentSsbo(Box::new(
+                super::worker::CopyResidentSsboMsg {
+                    target: *target,
+                    src_content_id: src_cid,
+                    src_offset: src_rel_off,
+                    dst_content_id: dst_cid,
+                    dst_offset: dst_rel_off,
+                    len: copy_bytes,
+                    ssbo_updates,
+                    early_copies,
+                    discard_surfaces: discard_surface_ids,
+                },
+            )))?;
         self.image.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
         self.image
@@ -984,11 +986,11 @@ impl ImageStage {
                 .apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
             if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentBlit2dAsync {
                 req,
-                optimistic_sync: Some(OptimisticSurfaceSync {
+                optimistic_sync: Some(Box::new(OptimisticSurfaceSync {
                     pre_mark_seq: pre_seq,
                     expected_surface_count,
                     expected_dirty_count,
-                }),
+                })),
             }) {
                 self.dirty_surfaces.cancel_pre_mark(pre_seq);
                 self.cached_mirror_epoch = 0;

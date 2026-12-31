@@ -123,14 +123,16 @@ impl VkMaxwell3dPresentHandle {
             return Ok(false);
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerMsg::TryPresentResident {
-            phys_ranges,
-            width,
-            height,
-            crop,
-            flip_v,
-            reply: reply_tx,
-        })
+        tx.send(WorkerMsg::TryPresentResident(Box::new(
+            super::worker::TryPresentResidentMsg {
+                phys_ranges,
+                width,
+                height,
+                crop,
+                flip_v,
+                reply: reply_tx,
+            },
+        )))
         .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
         reply_rx
             .recv()
@@ -152,13 +154,15 @@ impl VkMaxwell3dPresentHandle {
                 "vk_worker_disconnected",
             ))?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerMsg::PresentRgba8Fallback {
-            src_rgba,
-            src_w,
-            src_h,
-            flip_v,
-            reply: reply_tx,
-        })
+        tx.send(WorkerMsg::PresentRgba8Fallback(Box::new(
+            super::worker::PresentRgba8FallbackMsg {
+                src_rgba,
+                src_w,
+                src_h,
+                flip_v,
+                reply: reply_tx,
+            },
+        )))
         .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
         reply_rx
             .recv()
@@ -174,10 +178,12 @@ impl VkMaxwell3dPresentHandle {
                 "vk_worker_disconnected",
             ))?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerMsg::SetWindowDisplay {
-            display,
-            reply: reply_tx,
-        })
+        tx.send(WorkerMsg::SetWindowDisplay(Box::new(
+            super::worker::SetWindowDisplayMsg {
+                display,
+                reply: reply_tx,
+            },
+        )))
         .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
         reply_rx
             .recv()
@@ -856,7 +862,9 @@ impl VkMaxwell3dLandHandle {
         let (reply, done) = mpsc::sync_channel(1);
         if let Some(worker) = worker
             && worker
-                .send(WorkerMsg::LandSsbosEarly { parts, reply })
+                .send(WorkerMsg::LandSsbosEarly(Box::new(
+                    super::worker::LandSsbosEarlyMsg { parts, reply },
+                )))
                 .is_ok()
         {
             // Without a worker the landing fails, and says so.
@@ -995,10 +1003,12 @@ impl VkMaxwell3dLandHandle {
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
-            .send(WorkerMsg::ReadbackDirtySsbos {
-                parts: Some(parts),
-                reply: reply_tx,
-            })
+            .send(WorkerMsg::ReadbackDirtySsbos(Box::new(
+                super::worker::ReadbackDirtySsbosMsg {
+                    parts: Some(parts),
+                    reply: reply_tx,
+                },
+            )))
             .is_err()
         {
             self.dirty_ssbos
@@ -1129,15 +1139,17 @@ impl VkMaxwell3dLandHandle {
             return Ok(None);
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerMsg::ReadbackResidentRgba8 {
-            phys_ranges,
-            width,
-            height,
-            crop,
-            flip_v,
-            force_opaque_alpha,
-            reply: reply_tx,
-        })
+        tx.send(WorkerMsg::ReadbackResidentRgba8(Box::new(
+            super::worker::ReadbackResidentRgba8Msg {
+                phys_ranges,
+                width,
+                height,
+                crop,
+                flip_v,
+                force_opaque_alpha,
+                reply: reply_tx,
+            },
+        )))
         .map_err(|_| VkBackendError::RecorderStateViolation("vk_worker_disconnected"))?;
         reply_rx
             .recv()
@@ -1241,11 +1253,13 @@ impl VkMaxwell3dLandHandle {
                     .clone();
                 if let Some(tx) = tx {
                     let _ = self.pending_async.flush_with_tx(&tx);
-                    let _ = tx.send(WorkerMsg::ForgetLeftoversAsync {
-                        forget_seq,
-                        target_ids,
-                        phys_ranges: phys_ranges.to_vec(),
-                    });
+                    let _ = tx.send(WorkerMsg::ForgetLeftoversAsync(Box::new(
+                        super::worker::ForgetLeftoversAsyncMsg {
+                            forget_seq,
+                            target_ids,
+                            phys_ranges: phys_ranges.to_vec(),
+                        },
+                    )));
                 }
                 self.perf
                     .forgotten_leftovers
@@ -1262,8 +1276,10 @@ impl VkMaxwell3dLandHandle {
         let (reply, forgotten) = mpsc::sync_channel(1);
         let phys_ranges = phys_ranges.to_vec();
         if tx.is_none_or(|tx| {
-            tx.send(WorkerMsg::ForgetLeftovers { phys_ranges, reply })
-                .is_err()
+            tx.send(WorkerMsg::ForgetLeftovers(Box::new(
+                super::worker::ForgetLeftoversMsg { phys_ranges, reply },
+            )))
+            .is_err()
         }) {
             return Ok(crate::maxwell_3d::ForgottenLeftovers::default());
         }
@@ -1411,10 +1427,12 @@ impl VkMaxwell3dLandHandle {
         let guest_access = phys_ranges.clone().filter(|_| rearm.is_some());
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
-            .send(WorkerMsg::ReadbackDirtySurfaces {
-                phys_ranges,
-                reply: reply_tx,
-            })
+            .send(WorkerMsg::ReadbackDirtySurfaces(Box::new(
+                super::worker::ReadbackDirtySurfacesMsg {
+                    phys_ranges,
+                    reply: reply_tx,
+                },
+            )))
             .is_err()
         {
             return Ok(0);
@@ -1478,13 +1496,15 @@ impl VkMaxwell3dLandHandle {
                 };
                 let (clean_tx, clean_rx) = mpsc::sync_channel(1);
                 if tx
-                    .send(WorkerMsg::MarkSurfaceClean {
-                        image_id: rb.image_id,
-                        expected_producer_gen: rb.producer_gen,
-                        fresh_page_stamps,
-                        fresh_region_write_epoch,
-                        reply: clean_tx,
-                    })
+                    .send(WorkerMsg::MarkSurfaceClean(Box::new(
+                        super::worker::MarkSurfaceCleanMsg {
+                            image_id: rb.image_id,
+                            expected_producer_gen: rb.producer_gen,
+                            fresh_page_stamps,
+                            fresh_region_write_epoch,
+                            reply: clean_tx,
+                        },
+                    )))
                     .is_ok()
                 {
                     let _ = clean_rx.recv();

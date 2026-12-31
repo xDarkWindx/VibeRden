@@ -423,6 +423,16 @@ const fn finished_err() -> E {
 const LOCAL_PIPE_FAST_SLOTS: usize = 1024;
 const LOCAL_PIPE_FAST_MASK: usize = LOCAL_PIPE_FAST_SLOTS - 1;
 const SAMPLER_L1_SLOTS: usize = 64;
+const MIP_CHAIN_L1_SLOTS: usize = 16;
+const VALIDATED_PREAMBLE_SLOTS: usize = 64;
+
+/// Cached immutable normal-texture bank (`VS` or `FS`) whose slots are still intact in
+/// `bound_textures` with no resident texture evictions since binding.
+pub(super) struct NormTexBankCacheEntry {
+    pub(super) bank: Arc<[crate::maxwell_3d_sink::DecodedTexture2d]>,
+    pub(super) slot_mask: u128,
+    pub(super) evict_gen: u64,
+}
 
 /// Kind of guest 3D engine synchronization barrier forwarded to the Vulkan session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,6 +449,7 @@ pub(super) struct MipChainL1Hit {
     pub(super) slices: Arc<[MipChainSlice]>,
     pub(super) bounds: (u64, u64),
     pub(super) seen: u64,
+    pub(super) deferred_gen: u64,
     pub(super) mip_levels: u32,
     pub(super) array_layers: u32,
     pub(super) cube_compatible: bool,
@@ -601,6 +612,7 @@ pub struct Maxwell3dVkSession {
     resident_texture_seq: u64,
     resident_texture_evict_gen: u64,
     resident_tex_l1: Box<[Option<ResidentTexL1Entry>]>,
+    last_norm_tex_banks: [Option<NormTexBankCacheEntry>; 2],
     texel_buffers: ResidentTexelBuffers,
     resident_surfaces: ResidentSurfaceTable,
     /// Direct lookup table indexed by `(rt_format as u32) - 0xC0`: `0=unknown, 1=false, 2=true`.
@@ -664,10 +676,11 @@ pub struct Maxwell3dVkSession {
     deferred_origin_order: std::collections::VecDeque<u64>,
     deferred_origin_bytes: usize,
     deferred_rests: FxHashMap<u64, Vec<(u64, Vec<(u64, u64)>)>>,
+    deferred_rests_gen: u64,
     heap_images: HeapImages,
     feedback_copy_cache: CopyCache<FeedbackCopyKey, CachedFeedbackImage>,
     mip_chain_cache: CopyCache<MipChainCacheKey, CachedMipChainImage>,
-    mip_chain_l1: [Option<MipChainL1Hit>; 4],
+    mip_chain_l1: [Option<MipChainL1Hit>; MIP_CHAIN_L1_SLOTS],
     mip_chain_l1_next: usize,
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
@@ -699,6 +712,7 @@ pub struct Maxwell3dVkSession {
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
     local_pipe_fast: Box<[LocalPipeFastSlot; LOCAL_PIPE_FAST_SLOTS]>,
+    validated_preamble_ids: [u64; VALIDATED_PREAMBLE_SLOTS],
     last_local_pipelines: [usize; 8],
     local_pipe_count: usize,
     local_pipe_hits: u64,
@@ -890,6 +904,7 @@ impl Maxwell3dVkSession {
             resident_texture_seq: 0,
             resident_texture_evict_gen: 0,
             resident_tex_l1: vec![None; RESIDENT_TEX_L1_SLOTS].into_boxed_slice(),
+            last_norm_tex_banks: [None, None],
             texel_buffers: ResidentTexelBuffers::default(),
             resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
             rt_format_blend_support,
@@ -950,10 +965,11 @@ impl Maxwell3dVkSession {
             deferred_origin_order: std::collections::VecDeque::new(),
             deferred_origin_bytes: 0,
             deferred_rests: FxHashMap::default(),
+            deferred_rests_gen: 0,
             heap_images: HeapImages::default(),
             feedback_copy_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
             mip_chain_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
-            mip_chain_l1: [None, None, None, None],
+            mip_chain_l1: std::array::from_fn(|_| None),
             mip_chain_l1_next: 0,
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
@@ -978,6 +994,7 @@ impl Maxwell3dVkSession {
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
             local_pipe_fast: Box::new([LocalPipeFastSlot::EMPTY; LOCAL_PIPE_FAST_SLOTS]),
+            validated_preamble_ids: [0; VALIDATED_PREAMBLE_SLOTS],
             last_local_pipelines: [usize::MAX; 8],
             local_pipe_count: 0,
             local_pipe_hits: 0,
@@ -1329,6 +1346,7 @@ impl Maxwell3dVkSession {
             unsafe { dev.destroy_pipeline_cache(cache, None) };
         }
         self.bound_textures.clear();
+        self.last_norm_tex_banks = [None, None];
         if let Some(mut heap) = self.bindless_heap.take() {
             heap.destroy(ctx);
         }
@@ -1368,7 +1386,9 @@ impl Maxwell3dVkSession {
         for cached in self.feedback_copy_cache.remove_all(|_| true) {
             cached.fb.destroy(dev);
         }
-        self.mip_chain_l1 = [None, None, None, None];
+        for slot in &mut self.mip_chain_l1 {
+            *slot = None;
+        }
         for cached in self.mip_chain_cache.remove_all(|_| true) {
             cached.fb.destroy(dev);
         }
@@ -1383,6 +1403,7 @@ impl Maxwell3dVkSession {
         self.resident_texture_bytes = 0;
         self.resident_keys_by_content_id.clear();
         self.deferred_rests.clear();
+        self.deferred_rests_gen = self.deferred_rests_gen.wrapping_add(1);
         self.deferred_origin_order.clear();
         self.deferred_origin_bytes = 0;
         for (_, slot) in std::mem::take(&mut self.deferred_origins) {

@@ -122,11 +122,16 @@ impl std::fmt::Debug for ImageOp {
     }
 }
 
-/// Reusable heap slot for [`PreparedResidentDraw`] so resident draws do not allocate/free a `Box` per draw.
+/// Reusable heap slot for [`PreparedResidentDraw`] and its returned [`RecycledDrawScratch`]
+/// vectors so draws mutate in place without per-draw ~1 KiB stack copies or `RecycledDrawScratch`
+/// moves across the return channel.
 #[derive(Default)]
-pub(super) struct ImageDrawSlot(Option<PreparedResidentDraw>);
+pub(super) struct ImageDrawSlot {
+    pub(super) draw: PreparedResidentDraw,
+    pub(super) scratch: RecycledDrawScratch,
+}
 
-const MAX_RECYCLED_DRAW_SLOTS: usize = 512;
+const MAX_RECYCLED_DRAW_SLOTS: usize = 1024;
 
 /// Small-buffer storage for inline constant-buffer page notifications so draws following
 /// `<= 8` touched cbuf pages emit `InlineCbufWritten` with zero heap allocation.
@@ -237,10 +242,7 @@ impl ImageOp {
     #[must_use]
     pub const fn op_seq(&self) -> u64 {
         match &self.0 {
-            ImageOpInner::ResidentDraw(slot) => match slot.0.as_ref() {
-                Some(op) => op.geom.op_seq,
-                None => 0,
-            },
+            ImageOpInner::ResidentDraw(slot) => slot.draw.geom.op_seq,
             ImageOpInner::ExactDraw { op_seq, .. }
             | ImageOpInner::ResidentClear { op_seq, .. }
             | ImageOpInner::LinearSsboClear { op_seq, .. }
@@ -310,10 +312,7 @@ impl ImageOp {
     reason = "a box would allocate on the path of every draw"
 )]
 pub(super) enum ImageReturnItem {
-    DrawScratch {
-        scratch: RecycledDrawScratch,
-        draw_slot: Option<Box<ImageDrawSlot>>,
-    },
+    DrawSlot(Box<ImageDrawSlot>),
     ComputeScratch {
         scratch: RecycledComputeScratch,
         compute_slot: Option<Box<ImageComputeSlot>>,
@@ -457,12 +456,22 @@ pub struct SplitDataStage {
     )]
     compute_slot_pool: Vec<Box<ImageComputeSlot>>,
     scratch_img_write_ranges: Vec<(u64, u64)>,
+    last_draw_ctx: Option<Arc<super::exact_draw::ValidatedDrawContext>>,
+    last_draw_zeta_va_len: Option<(u64, u64)>,
+    last_draw_map_epochs: (Option<u64>, Option<u64>),
     last_draw_target_key: Option<DrawTargetPhysKey>,
     last_draw_target_sig: u64,
     last_draw_target_phys: Vec<(u64, u64)>,
     last_draw_target_unknown: bool,
     last_inval_sig: u64,
     last_inval_cache_gen: (u64, u64, u64, u64),
+    /// Cached device caps mirroring `self.caps` once `device_local_bytes` is published so every
+    /// draw checks one `Relaxed` atomic load instead of 5 `Acquire` loads.
+    cached_device_local_bytes: u64,
+    cached_demote_supported: bool,
+    cached_dual_src_blend_supported: bool,
+    cached_ext_si_formats: bool,
+    cached_host_list_restart: ListRestart,
     /// The page of the last report, with what the mappings were then, and where it is.
     last_report_page: Option<(u64, (Option<u64>, Option<u64>), u64)>,
     /// The page whose bytes were dropped last for a report, and what was kept by then.
@@ -544,7 +553,7 @@ impl VkMaxwell3dSink {
         let residency_mode = image.config.residency_mode;
         let compute_ctx = compute_sink.create_image_context();
         let last_sent_op_seq = Arc::new(AtomicU64::new(0));
-        let (ret_tx, ret_rx) = mpsc::sync_channel(64);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(128);
         image.cached_land_handle.attach_data_image_sync(
             Arc::clone(&undo_journal),
             Arc::clone(&images_op_progress),
@@ -563,12 +572,20 @@ impl VkMaxwell3dSink {
             draw_slot_pool: Vec::new(),
             compute_slot_pool: Vec::new(),
             scratch_img_write_ranges: Vec::new(),
+            last_draw_ctx: None,
+            last_draw_zeta_va_len: None,
+            last_draw_map_epochs: (None, None),
             last_draw_target_key: None,
             last_draw_target_sig: 0,
             last_draw_target_phys: Vec::new(),
             last_draw_target_unknown: false,
             last_inval_sig: 0,
             last_inval_cache_gen: (0, 0, 0, 0),
+            cached_device_local_bytes: 0,
+            cached_demote_supported: false,
+            cached_dual_src_blend_supported: false,
+            cached_ext_si_formats: false,
+            cached_host_list_restart: ListRestart::from_bits(0),
             last_report_page: None,
             last_report_inval: (u64::MAX, (0, 0, 0, 0)),
             pending_inline_pages: Vec::new(),
@@ -709,14 +726,8 @@ impl SplitDataStage {
         while let Ok(batch) = rx.try_recv() {
             for item in batch {
                 match item {
-                    ImageReturnItem::DrawScratch {
-                        mut scratch,
-                        draw_slot,
-                    } => {
-                        self.data.recycle_draw_scratch(&mut scratch);
-                        if let Some(slot) = draw_slot
-                            && self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS
-                        {
+                    ImageReturnItem::DrawSlot(slot) => {
+                        if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                             self.draw_slot_pool.push(slot);
                         }
                     }
@@ -762,6 +773,9 @@ impl SplitDataStage {
         captures: &[CaptureTarget],
         bus: &dyn GpuMemoryBus,
     ) {
+        if buffers.is_empty() && captures.is_empty() {
+            return;
+        }
         let buffers = (buffers.iter())
             .map(|buffer| (buffer.guest_va, buffer.upload_logical.len() as u64))
             .filter(|&(_, len)| len > 0);
@@ -823,10 +837,13 @@ impl SplitDataStage {
         );
         if !newly.is_empty() {
             self.invalidate_caches_on(sig, &newly, bus);
-        }
-        if sig != 0 {
+            if sig != 0 {
+                self.last_inval_sig = sig;
+                self.last_inval_cache_gen = self.cache_insert_gens();
+            }
+        } else if sig != 0 {
             self.last_inval_sig = sig;
-            self.last_inval_cache_gen = self.cache_insert_gens();
+            self.last_inval_cache_gen = cur_gens;
         }
     }
 
@@ -1183,18 +1200,28 @@ impl SplitDataStage {
             bus,
         );
         let t_data_ph = self.data.perf.start_timer();
+        let cur_dev_local = self.caps.device_local_bytes.load(Ordering::Relaxed);
+        if cur_dev_local != self.cached_device_local_bytes {
+            let acquired_local = self.caps.device_local_bytes.load(Ordering::Acquire);
+            self.cached_device_local_bytes = acquired_local;
+            self.cached_demote_supported = self.caps.demote_supported.load(Ordering::Acquire);
+            self.cached_dual_src_blend_supported =
+                self.caps.dual_src_blend_supported.load(Ordering::Acquire);
+            self.cached_ext_si_formats = self
+                .caps
+                .storage_image_extended_formats_supported
+                .load(Ordering::Acquire);
+            self.cached_host_list_restart =
+                ListRestart::from_bits(self.caps.list_restart.load(Ordering::Acquire));
+        }
         let synced_caps_ref = &self.caps.synced_device_caps;
         let synced_cl_ref = &self.caps.synced_compute_limits;
         let cached_cl = &mut self.cached_compute_limits;
-        let device_local_bytes = self.caps.device_local_bytes.load(Ordering::Acquire);
-        let demote_supported = self.caps.demote_supported.load(Ordering::Acquire);
-        let dual_src_blend_supported = self.caps.dual_src_blend_supported.load(Ordering::Acquire);
-        let ext_si_formats = self
-            .caps
-            .storage_image_extended_formats_supported
-            .load(Ordering::Acquire);
-        let host_list_restart =
-            ListRestart::from_bits(self.caps.list_restart.load(Ordering::Acquire));
+        let device_local_bytes = self.cached_device_local_bytes;
+        let demote_supported = self.cached_demote_supported;
+        let dual_src_blend_supported = self.cached_dual_src_blend_supported;
+        let ext_si_formats = self.cached_ext_si_formats;
+        let host_list_restart = self.cached_host_list_restart;
 
         let emit_cell = std::cell::RefCell::new(emit_op);
         let gate_cell = std::cell::RefCell::new(drop_gate_around);
@@ -1262,16 +1289,17 @@ impl SplitDataStage {
             .draw_slot_pool
             .pop()
             .unwrap_or_else(|| Box::new(ImageDrawSlot::default()));
+        self.data.prime_draw_scratch_from(&mut slot.scratch);
         let outcome = match self.data.prepare_draw_with_state_epoch(
             cmd,
             state_epoch,
             &mut env,
-            &mut slot.0,
+            &mut slot.draw,
             bus,
         ) {
             Ok(o) => o,
             Err(err) => {
-                slot.0 = None;
+                slot.draw.reset_after_image_draw();
                 if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                     self.draw_slot_pool.push(slot);
                 }
@@ -1279,6 +1307,7 @@ impl SplitDataStage {
             }
         };
         if cached_cl.is_none()
+            && self.cached_device_local_bytes != 0
             && let Some(cl) = *synced_cl_ref.lock().unwrap_or_else(PoisonError::into_inner)
         {
             *cached_cl = Some(cl);
@@ -1286,24 +1315,19 @@ impl SplitDataStage {
 
         match outcome {
             PreparedDrawOutcome::Resident => {
-                if let Some(op_mut) = slot.0.as_mut() {
-                    op_mut.cond_seq = cond_seq;
-                }
-                let Some(op) = slot.0.as_ref() else {
+                slot.draw.cond_seq = cond_seq;
+                let op = &slot.draw;
+                let Some(ctx_arc) = op.ctx.as_ref() else {
+                    slot.draw.reset_after_image_draw();
                     if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                         self.draw_slot_pool.push(slot);
                     }
                     return Err(GpuExecError::InvalidSurface("missing_prepared_resident_draw"));
                 };
+                let ctx = ctx_arc.as_ref();
                 let op_seq = op.geom.op_seq;
-                // Rule 2: memoize resolved RT + writable ZETA physical ranges across draws
-                // targeting the same attachments under the same mapping epoch.
-                let mut rt_va_lens = [(0_u64, 0_u64); 8];
-                for (dst, rt_opt) in rt_va_lens.iter_mut().zip(op.ctx.rts.iter()) {
-                    if let Some(rt) = rt_opt {
-                        *dst = (rt.range.gpu_va().get(), rt.range.len().get());
-                    }
-                }
+                // Rule 2: O(1) `Arc::ptr_eq` fast path for consecutive draws targeting the same
+                // `ValidatedDrawContext` and writable ZETA under unchanged mapping epochs.
                 let need_ds_write = op.depth_state.write_enable || op.stencil_state.enable;
                 let zeta_va_len = if need_ds_write {
                     op.cmd
@@ -1312,46 +1336,71 @@ impl SplitDataStage {
                 } else {
                     None
                 };
-                let target_key: DrawTargetPhysKey = (
-                    bus.gmmu_mapping_generation(),
-                    bus.host_mapping_epoch(),
-                    rt_va_lens,
-                    zeta_va_len,
-                );
-                let (sig, unknown_target) = if self.last_draw_target_key == Some(target_key) {
+                let map_ep = bus.bus_epoch_snapshot(false);
+                let (sig, unknown_target) = if map_ep.gmmu_raw.is_some()
+                    && self.last_draw_map_epochs == (map_ep.gmmu_raw, map_ep.host_raw)
+                    && self.last_draw_zeta_va_len == zeta_va_len
+                    && self
+                        .last_draw_ctx
+                        .as_ref()
+                        .is_some_and(|prev| Arc::ptr_eq(prev, ctx_arc))
+                {
                     (self.last_draw_target_sig, self.last_draw_target_unknown)
                 } else {
-                    let mut resolved = std::mem::take(&mut self.last_draw_target_phys);
-                    resolved.clear();
-                    let mut unknown = false;
-                    for rt in op.ctx.rts.iter().flatten() {
-                        if let Ok(phys) = self.data.phys_range_cache.resolve_slice(
-                            rt.range.gpu_va(),
-                            rt.range.len(),
-                            bus,
-                        ) {
-                            resolved.extend_from_slice(phys);
-                        } else {
-                            unknown = true;
+                    let mut rt_va_lens = [(0_u64, 0_u64); 8];
+                    for (dst, rt_opt) in rt_va_lens.iter_mut().zip(ctx.rts.iter()) {
+                        if let Some(rt) = rt_opt {
+                            *dst = (rt.range.gpu_va().get(), rt.range.len().get());
                         }
                     }
-                    if let Some((z_va, z_len)) = zeta_va_len {
-                        if let Ok(phys) = self.data.phys_range_cache.resolve_slice(
-                            GpuVAddr::new(z_va),
-                            ByteLen::new(z_len),
-                            bus,
-                        ) {
-                            resolved.extend_from_slice(phys);
-                        } else {
-                            unknown = true;
+                    let target_key: DrawTargetPhysKey = (
+                        bus.gmmu_mapping_generation(),
+                        bus.host_mapping_epoch(),
+                        rt_va_lens,
+                        zeta_va_len,
+                    );
+                    if self.last_draw_target_key == Some(target_key) {
+                        self.last_draw_ctx = Some(Arc::clone(ctx_arc));
+                        self.last_draw_zeta_va_len = zeta_va_len;
+                        self.last_draw_map_epochs = (map_ep.gmmu_raw, map_ep.host_raw);
+                        (self.last_draw_target_sig, self.last_draw_target_unknown)
+                    } else {
+                        let mut resolved = std::mem::take(&mut self.last_draw_target_phys);
+                        resolved.clear();
+                        let mut unknown = false;
+                        for rt in ctx.rts.iter().flatten() {
+                            if let Ok(phys) = self.data.phys_range_cache.resolve_slice(
+                                rt.range.gpu_va(),
+                                rt.range.len(),
+                                bus,
+                            ) {
+                                resolved.extend_from_slice(phys);
+                            } else {
+                                unknown = true;
+                            }
                         }
+                        if let Some((z_va, z_len)) = zeta_va_len {
+                            if let Ok(phys) = self.data.phys_range_cache.resolve_slice(
+                                GpuVAddr::new(z_va),
+                                ByteLen::new(z_len),
+                                bus,
+                            ) {
+                                resolved.extend_from_slice(phys);
+                            } else {
+                                unknown = true;
+                            }
+                        }
+                        coalesce_pa_len_ranges(&mut resolved);
+                        self.last_draw_target_sig =
+                            self.last_draw_target_sig.wrapping_add(1).max(1);
+                        self.last_draw_target_key = Some(target_key);
+                        self.last_draw_ctx = Some(Arc::clone(ctx_arc));
+                        self.last_draw_zeta_va_len = zeta_va_len;
+                        self.last_draw_map_epochs = (map_ep.gmmu_raw, map_ep.host_raw);
+                        self.last_draw_target_phys = resolved;
+                        self.last_draw_target_unknown = unknown;
+                        (self.last_draw_target_sig, unknown)
                     }
-                    coalesce_pa_len_ranges(&mut resolved);
-                    self.last_draw_target_sig = self.last_draw_target_sig.wrapping_add(1).max(1);
-                    self.last_draw_target_key = Some(target_key);
-                    self.last_draw_target_phys = resolved;
-                    self.last_draw_target_unknown = unknown;
-                    (self.last_draw_target_sig, unknown)
                 };
                 if unknown_target {
                     self.image_writes.insert_unknown_tagged(
@@ -1361,6 +1410,7 @@ impl SplitDataStage {
                 }
                 // Check if any graphics shader binds a writable storage image.
                 let has_writable_si = match op.inputs.as_ref() {
+                    Some(ResidentDrawInputs::Cached { payload, .. }) => payload.has_writable_si,
                     Some(ResidentDrawInputs::Owned(owned)) => {
                         let (_, vs_tr, _, _) = &owned.vs;
                         let (_, fs_tr, _, _) = &owned.fs;
@@ -1376,20 +1426,6 @@ impl SplitDataStage {
                                     t.resources.storage_images.iter().any(|si| si.writable)
                                 })
                             })
-                    }
-                    Some(ResidentDrawInputs::Cached { payload, .. }) => {
-                        payload
-                            .vs_tr
-                            .resources
-                            .storage_images
-                            .iter()
-                            .any(|si| si.writable)
-                            || payload
-                                .fs_tr
-                                .resources
-                                .storage_images
-                                .iter()
-                                .any(|si| si.writable)
                     }
                     None => false,
                 };
@@ -1446,7 +1482,7 @@ impl SplitDataStage {
                 Ok(ImageOp(ImageOpInner::ResidentDraw(slot)))
             }
             PreparedDrawOutcome::Exact(op) => {
-                slot.0 = None;
+                slot.draw.reset_after_image_draw();
                 if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                     self.draw_slot_pool.push(slot);
                 }
@@ -1962,14 +1998,16 @@ impl SplitDataStage {
                 let op_seq = self.allocate_op_seq();
                 return Ok(ImageOp(ImageOpInner::WorkerPassThrough {
                     op_seq,
-                    msg: WorkerMsg::SnapshotListWordsAsync {
-                        target: self.data.compute_dummy_target,
-                        slot,
-                        src: ListSnapshotSrc::ResidentSsbo { content_id, offset },
-                        count,
-                        draw_words,
-                        ssbo_updates,
-                    },
+                    msg: WorkerMsg::SnapshotListWordsAsync(Box::new(
+                        super::worker::SnapshotListWordsAsyncMsg {
+                            target: self.data.compute_dummy_target,
+                            slot,
+                            src: ListSnapshotSrc::ResidentSsbo { content_id, offset },
+                            count,
+                            draw_words,
+                            ssbo_updates,
+                        },
+                    )),
                 }));
             }
         }
@@ -1990,14 +2028,16 @@ impl SplitDataStage {
         let op_seq = self.allocate_op_seq();
         Ok(ImageOp(ImageOpInner::WorkerPassThrough {
             op_seq,
-            msg: WorkerMsg::SnapshotListWordsAsync {
-                target: self.data.compute_dummy_target,
-                slot,
-                src: ListSnapshotSrc::InlineWords(words),
-                count,
-                draw_words,
-                ssbo_updates: Vec::new(),
-            },
+            msg: WorkerMsg::SnapshotListWordsAsync(Box::new(
+                super::worker::SnapshotListWordsAsyncMsg {
+                    target: self.data.compute_dummy_target,
+                    slot,
+                    src: ListSnapshotSrc::InlineWords(words),
+                    count,
+                    draw_words,
+                    ssbo_updates: Vec::new(),
+                },
+            )),
         }))
     }
 
@@ -2072,16 +2112,18 @@ impl SplitDataStage {
                     .fetch_add(u64::from(count), Ordering::Relaxed);
                 return Ok(Some(ImageOp(ImageOpInner::WorkerPassThrough {
                     op_seq,
-                    msg: WorkerMsg::LandListWordsAsync {
-                        target: self.data.compute_dummy_target,
-                        slot,
-                        first_word,
-                        count,
-                        dst_content_id: bytes.content_id,
-                        dst_offset,
-                        ssbo_updates,
-                        early_copies,
-                    },
+                    msg: WorkerMsg::LandListWordsAsync(Box::new(
+                        super::worker::LandListWordsAsyncMsg {
+                            target: self.data.compute_dummy_target,
+                            slot,
+                            first_word,
+                            count,
+                            dst_content_id: bytes.content_id,
+                            dst_offset,
+                            ssbo_updates,
+                            early_copies,
+                        },
+                    )),
                 })));
             }
         }
@@ -2263,7 +2305,9 @@ impl SplitImageStage {
                     let send_res = self
                         .image
                         .ensure_worker_flushed()?
-                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, rtx)));
+                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(Box::new((
+                            cond_seq, rtx,
+                        )))));
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2342,13 +2386,12 @@ impl SplitImageStage {
             ImageOpInner::ReadListSlots { slots, reply, .. } => {
                 let res = (|| {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let send_res =
-                        self.image
-                            .ensure_worker_flushed()?
-                            .send(WorkerMsg::ReadListSlots {
-                                slots,
-                                reply: reply_tx,
-                            });
+                    let send_res = self.image.ensure_worker_flushed()?.send(
+                        WorkerMsg::ReadListSlots(Box::new(super::worker::ReadListSlotsMsg {
+                            slots,
+                            reply: reply_tx,
+                        })),
+                    );
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2401,16 +2444,18 @@ impl SplitImageStage {
         }
         self.image.check_async_error()?;
         self.image
-            .send_async_worker_msg(WorkerMsg::FillResidentSsbo {
-                target,
-                content_id,
-                offset,
-                len,
-                data,
-                ssbo_updates,
-                early_copies,
-                discard_surfaces,
-            })?;
+            .send_async_worker_msg(WorkerMsg::FillResidentSsbo(Box::new(
+                super::worker::FillResidentSsboMsg {
+                    target,
+                    content_id,
+                    offset,
+                    len,
+                    data,
+                    ssbo_updates,
+                    early_copies,
+                    discard_surfaces,
+                },
+            )))?;
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
         if self.image.ssbo_filled_ranges.len() >= 64 {
             self.image.ssbo_filled_ranges.clear();
@@ -2468,26 +2513,24 @@ impl SplitImageStage {
         let t_img_ph = self.image.perf.start_timer();
         let res = match op.0 {
             ImageOpInner::ResidentDraw(mut slot) => {
-                let Some(draw) = slot.0.as_mut() else {
+                if slot.draw.ctx.is_none() {
                     Vk3dPerfAtomics::add_ns_opt(&self.image.perf.image_phase_ns, t_img_ph);
                     return Ok(());
-                };
+                }
                 self.image.step_rdc_capture();
                 // It may have been taken back meanwhile, or the worker may be a new one.
                 self.image.send_zpass_selection(self.selected_zpass)?;
-                let mut recycled = RecycledDrawScratch::default();
-                let res = self.image.resident_draw(draw, &mut recycled, bus);
-                slot.0 = None;
-                self.push_return_item(ImageReturnItem::DrawScratch {
-                    scratch: recycled,
-                    draw_slot: Some(slot),
-                });
+                let res = self
+                    .image
+                    .resident_draw(&mut slot.draw, &mut slot.scratch, bus);
+                slot.draw.reset_after_image_draw();
+                self.push_return_item(ImageReturnItem::DrawSlot(slot));
                 res
             }
             ImageOpInner::ExactDraw { cond_seq, op, .. } => {
                 if cond_seq != 0 {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let msg = WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, reply_tx));
+                    let msg = WorkerMsg::ZPass(ZPassMsg::ResolveCond(Box::new((cond_seq, reply_tx))));
                     if self.image.ensure_worker_flushed()?.send(msg).is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2594,7 +2637,9 @@ impl SplitImageStage {
                     let send_res = self
                         .image
                         .ensure_worker_flushed()?
-                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, rtx)));
+                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(Box::new((
+                            cond_seq, rtx,
+                        )))));
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2673,13 +2718,12 @@ impl SplitImageStage {
             ImageOpInner::ReadListSlots { slots, reply, .. } => {
                 let res = (|| {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let send_res =
-                        self.image
-                            .ensure_worker_flushed()?
-                            .send(WorkerMsg::ReadListSlots {
-                                slots,
-                                reply: reply_tx,
-                            });
+                    let send_res = self.image.ensure_worker_flushed()?.send(
+                        WorkerMsg::ReadListSlots(Box::new(super::worker::ReadListSlotsMsg {
+                            slots,
+                            reply: reply_tx,
+                        })),
+                    );
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

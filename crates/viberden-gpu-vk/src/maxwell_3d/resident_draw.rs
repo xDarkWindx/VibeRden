@@ -74,7 +74,7 @@ use super::copy_images::{
     record_mip_chain_copies,
 };
 use super::descriptors::{
-    GEOMETRY_UPLOAD_ALIGN, alloc_transient_buffer, bind_bindless_heap,
+    CbufSlices, GEOMETRY_UPLOAD_ALIGN, alloc_transient_buffer, bind_bindless_heap,
     cmd_ssbo_write_barrier_if_needed, prepare_descriptors, record_storage_images_readback,
     record_storage_images_upload,
 };
@@ -384,7 +384,7 @@ impl Maxwell3dVkSession {
             .resident_draw_scratch
             .take()
             .unwrap_or_else(|| Box::new(ResidentDrawScratch::default()));
-        scratch.clear();
+        // `scratch` is always cleared on exit below (and fresh defaults are empty).
         let mut tex_uploads = std::mem::take(&mut scratch.tex_uploads);
         // Always apply main-thread cache evictions and resident SSBO/geom updates before any
         // fallible draw validation/pipeline step so Puller-side `TextureDecodeCache`,
@@ -423,9 +423,16 @@ impl Maxwell3dVkSession {
                 self.depth_bias,
                 &self.device_limits,
             )?;
-            req.desc
-                .vertex_layout
-                .validate_against(&self.device_limits)?;
+            let pid = req.preamble_id;
+            let pid_slot = (pid as usize) & (super::VALIDATED_PREAMBLE_SLOTS - 1);
+            if pid == 0 || self.validated_preamble_ids[pid_slot] != pid {
+                req.desc
+                    .vertex_layout
+                    .validate_against(&self.device_limits)?;
+                if pid != 0 {
+                    self.validated_preamble_ids[pid_slot] = pid;
+                }
+            }
             let (prepared_ib, zero_draw) = self.validate_resident_draw_kind(req)?;
             self.execute_resident_draw_inner(
                 req,
@@ -528,8 +535,9 @@ impl Maxwell3dVkSession {
     ) -> Res<ResidentDrawOutput> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let t_tex = self.perf.start_timer();
-        self.prepare_fused_texture_uploads_into(
-            req.normal_textures,
+        let has_texel_window = self.prepare_resident_texture_uploads_into(
+            req.decoded_tex_banks,
+            req.decoded_textures,
             req.heap.as_ref(),
             transient,
             Some(&mut scratch.transient_bound_keys),
@@ -1201,10 +1209,18 @@ impl Maxwell3dVkSession {
             scratch.read_buffers.push(cid);
             scratch.non_rw_read_buffers.push(cid);
         }
-        let texels = (req.normal_textures.iter()).filter_map(|(.., upload, _)| upload.texel_window);
-        for window in texels {
-            scratch.read_buffers.push(window.content_id);
-            scratch.non_rw_read_buffers.push(window.content_id);
+        if has_texel_window {
+            let texels = req
+                .decoded_tex_banks
+                .iter()
+                .flatten()
+                .flat_map(|b| b.iter())
+                .chain(req.decoded_textures.iter())
+                .filter_map(|tex| tex.texel_window);
+            for window in texels {
+                scratch.read_buffers.push(window.content_id);
+                scratch.non_rw_read_buffers.push(window.content_id);
+            }
         }
         let desc_set = if let Some(ref p) = pipe {
             let ubo_ring_safe_end = self.ensure_ubo_ring_headroom(1024 * 1024)?;
@@ -1311,11 +1327,14 @@ impl Maxwell3dVkSession {
             } else {
                 None
             };
+            let cbuf_slices = req
+                .owned_cbufs
+                .map_or(CbufSlices::Raw(req.desc.cbufs), CbufSlices::Owned);
             let ps = prepare_descriptors(
                 ctx,
                 dev,
                 p,
-                req.desc.cbufs,
+                cbuf_slices,
                 req.cbuf_ids,
                 req.ssbos,
                 req.shared_ssbos,

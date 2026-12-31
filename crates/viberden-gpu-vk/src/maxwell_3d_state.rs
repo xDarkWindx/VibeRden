@@ -1753,24 +1753,55 @@ pub(crate) struct ResidentTextureKey {
 }
 
 impl ResidentTextureKey {
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "zero-copy field constructor avoids building a temporary Maxwell3dTextureUpload"
+    )]
+    pub(crate) fn from_fields(
+        address: u64,
+        sample_count: u32,
+        content_id: u64,
+        width: u32,
+        height: u32,
+        depth: u32,
+        mip_levels: u32,
+        array_layers: u32,
+        vk_format: vk::Format,
+        target: viberden_shader::TexTarget,
+    ) -> Self {
+        Self {
+            address,
+            width,
+            height,
+            depth,
+            mip_levels,
+            array_layers,
+            sample_count,
+            format: u32::from_ne_bytes(vk_format.as_raw().to_ne_bytes()),
+            layout: image_kind_tag(target),
+            content_id,
+        }
+    }
+
     pub(crate) fn from_upload(
         address: u64,
         sample_count: u32,
         content_id: u64,
         upload: &Maxwell3dTextureUpload<'_>,
     ) -> Self {
-        Self {
+        Self::from_fields(
             address,
-            width: upload.width,
-            height: upload.height,
-            depth: upload.depth,
-            mip_levels: upload.mip_levels,
-            array_layers: upload.array_layers,
             sample_count,
-            format: u32::from_ne_bytes(upload.vk_format.as_raw().to_ne_bytes()),
-            layout: image_kind_tag(upload.target),
             content_id,
-        }
+            upload.width,
+            upload.height,
+            upload.depth,
+            upload.mip_levels,
+            upload.array_layers,
+            upload.vk_format,
+            upload.target,
+        )
     }
 }
 

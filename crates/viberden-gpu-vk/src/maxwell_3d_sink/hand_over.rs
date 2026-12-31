@@ -294,25 +294,27 @@ impl ImageStage {
         }
         let (expected_surface_count, expected_dirty_count) =
             self.apply_optimistic_surface_updates(added, &removed, unknown_storage);
-        let sent = self.send_async_worker_msg(WorkerMsg::HandOverAsync {
-            target: *target,
-            req: Box::new(HandOverReq {
-                plan,
-                source_image_ids,
-                format,
-                packing: packing.clone(),
-                image_id,
-                rest,
-                from_memory,
-                turing_gob_swap: self.config.turing_gob_swap,
-                skip_target_fill: next.full_overwrite,
-            }),
-            optimistic_sync: OptimisticSurfaceSync {
-                pre_mark_seq,
-                expected_surface_count,
-                expected_dirty_count,
+        let sent = self.send_async_worker_msg(WorkerMsg::HandOverAsync(Box::new(
+            super::worker::HandOverAsyncMsg {
+                target: *target,
+                req: Box::new(HandOverReq {
+                    plan,
+                    source_image_ids,
+                    format,
+                    packing: packing.clone(),
+                    image_id,
+                    rest,
+                    from_memory,
+                    turing_gob_swap: self.config.turing_gob_swap,
+                    skip_target_fill: next.full_overwrite,
+                }),
+                optimistic_sync: OptimisticSurfaceSync {
+                    pre_mark_seq,
+                    expected_surface_count,
+                    expected_dirty_count,
+                },
             },
-        });
+        )));
         if let Err(err) = sent {
             self.give_up_hand_over(new_ids, pre_mark_seq, bus);
             return Err(err);
@@ -488,22 +490,24 @@ impl ImageStage {
         if let Some(clean_id) = clean_same_key_id {
             worker_removed_ids.push(clean_id);
         }
-        let sent = self.send_async_worker_msg(WorkerMsg::TrimAndCreateSurfaceAsync {
-            target: *target,
-            req: Box::new(TrimAndCreateSurfaceReq {
-                target_key: next.key.clone(),
-                format,
-                packing: packing.clone(),
-                image_id,
-                removed_source_ids: worker_removed_ids,
-                trimmed_sources,
-            }),
-            optimistic_sync: OptimisticSurfaceSync {
-                pre_mark_seq,
-                expected_surface_count,
-                expected_dirty_count,
+        let sent = self.send_async_worker_msg(WorkerMsg::TrimAndCreateSurfaceAsync(Box::new(
+            super::worker::TrimAndCreateSurfaceAsyncMsg {
+                target: *target,
+                req: Box::new(TrimAndCreateSurfaceReq {
+                    target_key: next.key.clone(),
+                    format,
+                    packing: packing.clone(),
+                    image_id,
+                    removed_source_ids: worker_removed_ids,
+                    trimmed_sources,
+                }),
+                optimistic_sync: OptimisticSurfaceSync {
+                    pre_mark_seq,
+                    expected_surface_count,
+                    expected_dirty_count,
+                },
             },
-        });
+        )));
         if let Err(err) = sent {
             self.give_up_hand_over(&[image_id], pre_mark_seq, bus);
             return Err(err);

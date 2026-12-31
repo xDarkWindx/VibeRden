@@ -171,6 +171,33 @@ impl UndoWriteScratch {
         }
     }
 
+    /// Compares `new_bytes` directly against the current bytes at `pa` and copies the old bytes
+    /// into scratch at `*offset` only when they differ (`Some(true)` -> staged, `Some(false)` ->
+    /// equal, nothing copied or staged, `None` -> read/compare failed).
+    pub fn prebuilt_stage_if_changed(
+        &mut self,
+        pa: u64,
+        new_bytes: &[u8],
+        offset: &mut usize,
+        read_if_changed: impl FnOnce(u64, &[u8], &mut [u8]) -> Option<bool>,
+    ) -> Option<bool> {
+        let len = new_bytes.len();
+        let start = *offset;
+        let end = start.checked_add(len)?;
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        let dst = self.bytes.get_mut(start..end)?;
+        let changed = read_if_changed(pa, new_bytes, dst)?;
+        if !changed {
+            return Some(false);
+        }
+        self.meta.push((pa, len, start));
+        *offset = end;
+        self.prebuilt_bytes = end;
+        Some(true)
+    }
+
     /// Reads the current bytes at `pa` once into scratch at `*offset` and compares them against
     /// `new_bytes`. Returns `Some(false)` when equal (nothing staged), `Some(true)` when
     /// different (staged in `self.meta` and `*offset` advanced), or `None` if `read_prev` failed.

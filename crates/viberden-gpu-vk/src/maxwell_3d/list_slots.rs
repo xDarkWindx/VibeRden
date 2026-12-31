@@ -48,6 +48,17 @@ pub(crate) enum ListSnapshotSrc {
     InlineWords([u32; SLOT_WORDS as usize]),
 }
 
+/// CPU-resident payload for [`ListSnapshotSrc::InlineWords`] slots. Keeping CPU-known indirect
+/// words on the host avoids ending the active Vulkan render pass, issuing 2 full pipeline barriers,
+/// and recording up to 11 `vkCmdFillBuffer` calls per draw, and lets draws/dispatches emit direct
+/// `vkCmdDraw*`/`vkCmdDispatch` calls right inside the open render pass (major TBDR & CPU win).
+#[derive(Clone, Copy)]
+struct InlineListSlot {
+    raw: [u32; SLOT_WORDS as usize],
+    count: u8,
+    draw_words: Option<ListDrawWords>,
+}
+
 /// Device-local Vulkan buffer storing indirect dispatch/draw arguments for carried SL-5 slots.
 #[derive(Default)]
 pub(super) struct ListSlotBuffer {
@@ -59,6 +70,8 @@ pub(super) struct ListSlotBuffer {
     direct_indexed: Vec<Option<(u64, vk::Buffer, u64)>>,
     /// Compact list of slot indices currently populated in `direct_indexed` (typically 0 or 1).
     direct_indexed_slots: Vec<u32>,
+    /// CPU-resident `InlineWords` slots kept off GPU until a rare GPU-only consumer needs them.
+    inline_slots: Vec<Option<InlineListSlot>>,
 }
 
 fn barrier_before_write(
@@ -280,9 +293,91 @@ impl ListSlotBuffer {
         ))
     }
 
+    #[inline]
+    pub(super) fn set_inline(
+        &mut self,
+        slot: u32,
+        raw: [u32; SLOT_WORDS as usize],
+        count: u8,
+        draw_words: Option<ListDrawWords>,
+    ) {
+        if slot >= SLOT_COUNT {
+            return;
+        }
+        if self.inline_slots.is_empty() {
+            self.inline_slots.resize(SLOT_COUNT as usize, None);
+        }
+        if let Some(cell) = self.inline_slots.get_mut(slot as usize) {
+            *cell = Some(InlineListSlot {
+                raw,
+                count,
+                draw_words,
+            });
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_inline(&mut self, slot: u32) {
+        if let Some(cell) = self.inline_slots.get_mut(slot as usize) {
+            *cell = None;
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_inline(&self, slot: u32) -> bool {
+        self.inline_slots
+            .get(slot as usize)
+            .is_some_and(Option::is_some)
+    }
+
+    #[inline]
+    fn inline_slot(&self, slot: u32) -> Option<InlineListSlot> {
+        self.inline_slots.get(slot as usize).and_then(|s| *s)
+    }
+
+    #[inline]
+    pub(super) fn inline_dispatch_args(&self, slot: u32) -> Option<(u32, u32, u32)> {
+        let inl = self.inline_slot(slot)?;
+        if u32::from(inl.count) == COMPUTE_SLOT_WORDS {
+            Some((inl.raw[0], inl.raw[1] & 0xFFFF, inl.raw[2] & 0xFFFF))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn inline_draw_args(&self, slot: u32) -> Option<(u32, u32, u32, u32)> {
+        let inl = self.inline_slot(slot)?;
+        let dw = inl.draw_words?;
+        let word = |at: u8| inl.raw.get(usize::from(at & 1)).copied().unwrap_or(0);
+        let [vc, fv] = [dw.count, dw.first].map(word);
+        Some((vc, 1, fv, 0))
+    }
+
+    #[inline]
+    pub(super) fn inline_mesh_draw_args(&self, slot: u32) -> Option<(u32, u32, u32)> {
+        let inl = self.inline_slot(slot)?;
+        let dw = inl.draw_words?;
+        let vc = inl.raw.get(usize::from(dw.count & 1)).copied().unwrap_or(0);
+        Some((vc, 1, 1))
+    }
+
+    #[inline]
+    pub(super) fn inline_indexed_draw_args(&self, slot: u32) -> Option<(u32, u32, u32, i32, u32)> {
+        let inl = self.inline_slot(slot)?;
+        Some((
+            inl.raw[0],
+            inl.raw[1],
+            inl.raw[2],
+            inl.raw[3].cast_signed(),
+            inl.raw[4],
+        ))
+    }
+
     pub(super) fn destroy(&mut self, ctx: &VkHeadlessContext) {
         self.direct_indexed.clear();
         self.direct_indexed_slots.clear();
+        self.inline_slots.clear();
         if let Some(entry) = self.buffer.take() {
             entry.destroy(ctx);
         }
@@ -358,6 +453,61 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
+    /// Materializes a single CPU-resident `InlineWords` slot into `list_slots.buffer` when a rare
+    /// GPU-only path (e.g. `indirect_ubo_patch` or unaligned `LandListWordsAsync`) needs a VkBuffer.
+    pub(super) fn materialize_inline_list_slot(&mut self, slot: u32) -> Res<()> {
+        let Some(inl) = self.list_slots.inline_slot(slot) else {
+            return Ok(());
+        };
+        self.list_slots.clear_inline(slot);
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        if self.active_render_pass.is_some() {
+            super::resident_draw::record_rp_end_cause(2);
+        }
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+        let dst = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            self.list_slots.ensure_buffer(ctx, &dev, cb)?
+        };
+        let base = u64::from(slot).saturating_mul(SLOT_BYTES);
+        let mut slot_bytes = [0_u8; SLOT_BYTES as usize];
+        let mut write_u32 = |off: usize, val: u32| {
+            if let Some(d) = slot_bytes.get_mut(off..off.saturating_add(4)) {
+                d.copy_from_slice(&val.to_le_bytes());
+            }
+        };
+        for (i, &w) in inl.raw.iter().take(usize::from(inl.count)).enumerate() {
+            write_u32(i.saturating_mul(4), w);
+        }
+        if let Some(dw) = inl.draw_words {
+            let word = |at: u8| inl.raw.get(usize::from(at & 1)).copied().unwrap_or(0);
+            let [vc, fv] = [dw.count, dw.first].map(word);
+            write_u32(DRAW_OFFSET as usize, vc);
+            write_u32((DRAW_OFFSET + 4) as usize, 1);
+            write_u32((DRAW_OFFSET + 8) as usize, fv);
+            write_u32((DRAW_OFFSET + 12) as usize, 0);
+            write_u32(MESH_DRAW_OFFSET as usize, vc);
+            write_u32((MESH_DRAW_OFFSET + 4) as usize, 1);
+            write_u32((MESH_DRAW_OFFSET + 8) as usize, 1);
+        } else if u32::from(inl.count) == COMPUTE_SLOT_WORDS {
+            write_u32(DISPATCH_OFFSET as usize, inl.raw[0]);
+            write_u32((DISPATCH_OFFSET + 4) as usize, inl.raw[1] & 0xFFFF);
+            write_u32((DISPATCH_OFFSET + 8) as usize, inl.raw[2] & 0xFFFF);
+        }
+        barrier_before_write(&dev, cb, None, dst, base, SLOT_BYTES);
+        // SAFETY: `cb` is outside any render pass; `base` and `slot_bytes` (64B) are 4B-aligned.
+        unsafe { dev.cmd_update_buffer(cb, dst, base, &slot_bytes) };
+        barrier_after_write(&dev, cb, dst, base, SLOT_BYTES);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        Ok(())
+    }
+
     /// Records an SL-5 snapshot copying `count` 32-bit words into `slot` (outside any render pass).
     pub(crate) fn snapshot_list_words(
         &mut self,
@@ -378,6 +528,15 @@ impl Maxwell3dVkSession {
         if !ssbo_updates.is_empty() {
             self.upload_resident_ssbos(ssbo_updates)?;
         }
+        // Zero-command, zero-render-pass-break fast path for CPU-known `InlineWords`: keep the
+        // 3..=5 u32 words on the host so subsequent draws/dispatches emit direct `vkCmdDraw*`/
+        // `vkCmdDispatch` calls right inside the open render pass.
+        if let ListSnapshotSrc::InlineWords(raw) = *src {
+            self.list_slots.clear_direct_indexed(slot);
+            self.list_slots.set_inline(slot, raw, count, draw_words);
+            return Ok(());
+        }
+        self.list_slots.clear_inline(slot);
         let word_bytes = u64::from(count).saturating_mul(4);
         // Zero-copy, zero-render-pass-break fast path for 5-word `DrawElementsIndirect`: the 5
         // words in the resident SSBO are already a native 20-byte `VkDrawIndexedIndirectCommand`.
@@ -581,6 +740,16 @@ impl Maxwell3dVkSession {
         if self.list_slots.has_direct_indexed() {
             self.materialize_direct_list_slots_except(None, None)?;
         }
+        let inline_payload = if let Some(inl) = self.list_slots.inline_slot(slot) {
+            if dst_offset.is_multiple_of(4) {
+                Some(inl.raw)
+            } else {
+                self.materialize_inline_list_slot(slot)?;
+                None
+            }
+        } else {
+            None
+        };
         let cb = self.acquire_batched_command_buffer()?;
         let dev = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -593,9 +762,11 @@ impl Maxwell3dVkSession {
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
 
-        let src = {
+        let src = if inline_payload.is_none() {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            self.list_slots.ensure_buffer(ctx, &dev, cb)?
+            Some(self.list_slots.ensure_buffer(ctx, &dev, cb)?)
+        } else {
+            None
         };
         let Some((dst_buf, dst_size)) = self.resident_ssbos.buffer_for_content_id(dst_content_id)
         else {
@@ -604,13 +775,6 @@ impl Maxwell3dVkSession {
         if dst_offset.saturating_add(byte_len) > dst_size {
             return Err(E::RecorderStateViolation("list_land_words_ssbo_oob"));
         }
-        let copy = vk::BufferCopy {
-            src_offset: u64::from(slot)
-                .saturating_mul(SLOT_BYTES)
-                .saturating_add(u64::from(first_word).saturating_mul(4)),
-            dst_offset,
-            size: byte_len,
-        };
         let before = vk::BufferMemoryBarrier::default()
             .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
             .dst_access_mask(Acc::TRANSFER_WRITE)
@@ -634,8 +798,36 @@ impl Maxwell3dVkSession {
                 &[],
             );
         }
-        // SAFETY: `src` and `dst_buf` are valid and bounds-checked.
-        unsafe { dev.cmd_copy_buffer(cb, src, dst_buf, std::slice::from_ref(&copy)) };
+        if let Some(raw) = inline_payload {
+            let mut bytes = [0_u8; (SLOT_WORDS as usize) * 4];
+            let start = usize::from(first_word);
+            let len_u = usize::from(count);
+            for (i, &w) in raw
+                .get(start..start.saturating_add(len_u))
+                .unwrap_or(&[])
+                .iter()
+                .enumerate()
+            {
+                let off = i.saturating_mul(4);
+                if let Some(d) = bytes.get_mut(off..off.saturating_add(4)) {
+                    d.copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            let slice = bytes.get(..len_u.saturating_mul(4)).unwrap_or(&[]);
+            // SAFETY: `cb` is outside any render pass; `dst_offset` and `slice.len()` are 4B-aligned
+            // and bounds-checked against `dst_size`.
+            unsafe { dev.cmd_update_buffer(cb, dst_buf, dst_offset, slice) };
+        } else if let Some(src) = src {
+            let copy = vk::BufferCopy {
+                src_offset: u64::from(slot)
+                    .saturating_mul(SLOT_BYTES)
+                    .saturating_add(u64::from(first_word).saturating_mul(4)),
+                dst_offset,
+                size: byte_len,
+            };
+            // SAFETY: `src` and `dst_buf` are valid and bounds-checked.
+            unsafe { dev.cmd_copy_buffer(cb, src, dst_buf, std::slice::from_ref(&copy)) };
+        }
         let after = vk::BufferMemoryBarrier::default()
             .src_access_mask(Acc::TRANSFER_WRITE)
             .dst_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
@@ -678,6 +870,20 @@ impl Maxwell3dVkSession {
     pub(crate) fn read_list_slots(&mut self, slots: &[u32]) -> Res<Vec<u32>> {
         let mut out = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
         if slots.is_empty() {
+            return Ok(out);
+        }
+        let mut any_gpu = false;
+        for (i, &s) in slots.iter().enumerate() {
+            if let Some(inl) = self.list_slots.inline_slot(s) {
+                let base = i.saturating_mul(SLOT_WORDS as usize);
+                if let Some(dst) = out.get_mut(base..base.saturating_add(SLOT_WORDS as usize)) {
+                    dst.copy_from_slice(&inl.raw);
+                }
+            } else {
+                any_gpu = true;
+            }
+        }
+        if !any_gpu {
             return Ok(out);
         }
         if self.list_slots.has_direct_indexed() {
@@ -772,6 +978,13 @@ impl Maxwell3dVkSession {
                 .saturating_mul(READBACK_CHUNK_SLOTS)
                 .saturating_mul(SLOT_WORDS as usize);
             for (k, c4) in mapped.as_chunks::<4>().0.iter().enumerate() {
+                let slot_i = k / (SLOT_WORDS as usize);
+                if chunk
+                    .get(slot_i)
+                    .is_some_and(|&s| self.list_slots.is_inline(s))
+                {
+                    continue;
+                }
                 if let Some(slot_out) = out.get_mut(base_word.saturating_add(k)) {
                     *slot_out = u32::from_le_bytes(*c4);
                 }

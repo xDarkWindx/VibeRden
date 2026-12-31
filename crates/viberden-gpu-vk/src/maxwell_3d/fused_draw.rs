@@ -382,6 +382,13 @@ pub(super) fn record_draw_invocation_cached(
             return Err(E::RecorderStateViolation("mesh_draw_with_index_buffer"));
         };
         if let Some(slot) = indirect_slot {
+            if let Some((gx, gy, gz)) = list_slots.and_then(|ls| ls.inline_mesh_draw_args(slot)) {
+                if gx > 0 && gy > 0 && gz > 0 {
+                    // SAFETY: `VK_EXT_mesh_shader` is enabled and pipeline/descriptors are bound.
+                    unsafe { mesh_dev.cmd_draw_mesh_tasks(cb, gx, gy, gz) };
+                }
+                return Ok(());
+            }
             let (buf, off) = list_slots
                 .and_then(|ls| ls.mesh_draw_arguments(slot))
                 .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
@@ -423,12 +430,20 @@ pub(super) fn record_draw_invocation_cached(
             ..
         } => {
             if let Some(slot) = indirect_slot {
-                let (buf, off) = list_slots
-                    .and_then(|ls| ls.draw_arguments(slot))
-                    .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
-                // SAFETY: `buf` holds a valid `VkDrawIndirectCommand` at `off` synchronized by
-                // `barrier_after_write`, and pipeline/viewport/scissor/descriptors/VB are bound.
-                unsafe { dev.cmd_draw_indirect(cb, buf, off, 1, 16) };
+                if let Some((vc, ic, fv, fi)) = list_slots.and_then(|ls| ls.inline_draw_args(slot))
+                {
+                    if vc > 0 && ic > 0 {
+                        // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound.
+                        unsafe { dev.cmd_draw(cb, vc, ic, fv, fi) };
+                    }
+                } else {
+                    let (buf, off) = list_slots
+                        .and_then(|ls| ls.draw_arguments(slot))
+                        .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
+                    // SAFETY: `buf` holds a valid `VkDrawIndirectCommand` at `off` synchronized by
+                    // `barrier_after_write`, and pipeline/viewport/scissor/descriptors/VB are bound.
+                    unsafe { dev.cmd_draw_indirect(cb, buf, off, 1, 16) };
+                }
             } else {
                 // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound inside rendering.
                 unsafe {
@@ -472,12 +487,23 @@ pub(super) fn record_draw_invocation_cached(
                 unsafe { dev.cmd_bind_index_buffer(cb, ib_buf, ib_offset, vk_idx_ty) };
             }
             if let Some(slot) = indirect_slot {
-                let (arg_buf, arg_off) = list_slots
-                    .and_then(|ls| ls.indexed_draw_arguments(slot))
-                    .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
-                // SAFETY: `arg_buf` holds a valid 20-byte `VkDrawIndexedIndirectCommand` at
-                // `arg_off` synchronized by `barrier_after_write`, and pipeline/VB/IB are bound.
-                unsafe { dev.cmd_draw_indexed_indirect(cb, arg_buf, arg_off, 1, 20) };
+                if let Some((ic, inst_c, first_i, vtx_off, first_inst)) =
+                    list_slots.and_then(|ls| ls.inline_indexed_draw_args(slot))
+                {
+                    if ic > 0 && inst_c > 0 {
+                        // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound.
+                        unsafe {
+                            dev.cmd_draw_indexed(cb, ic, inst_c, first_i, vtx_off, first_inst);
+                        }
+                    }
+                } else {
+                    let (arg_buf, arg_off) = list_slots
+                        .and_then(|ls| ls.indexed_draw_arguments(slot))
+                        .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
+                    // SAFETY: `arg_buf` holds a valid 20-byte `VkDrawIndexedIndirectCommand` at
+                    // `arg_off` synchronized by `barrier_after_write`, and pipeline/VB/IB are bound.
+                    unsafe { dev.cmd_draw_indexed_indirect(cb, arg_buf, arg_off, 1, 20) };
+                }
             } else {
                 // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
                 unsafe {

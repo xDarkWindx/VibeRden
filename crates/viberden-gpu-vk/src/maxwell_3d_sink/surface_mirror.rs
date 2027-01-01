@@ -335,6 +335,17 @@ impl<'l, 'm> Surfaces<'l, 'm> {
         }
     }
 
+    #[inline]
+    pub(super) fn get_by_id(self, image_id: u64) -> Option<&'l ResidentSurfaceSnapshot> {
+        match self.mirror {
+            Some(mirror) => self.list.get(*mirror.by_image.get(&image_id)?),
+            None => self
+                .list
+                .iter()
+                .find(|surface| !surface.is_partial() && surface.image_id == image_id),
+        }
+    }
+
     /// Those whose first byte is at `first`.
     pub(super) fn starting_at(
         self,

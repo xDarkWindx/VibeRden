@@ -877,6 +877,7 @@ impl Maxwell3dVkSession {
                 },
                 true,
             );
+            self.reset_bound_compute_state();
             if let Err(err) = record_res {
                 self.pending_transient.merge_from(&mut transient);
                 // Put image into a temporary entry so it gets destroyed safely.
@@ -1404,6 +1405,7 @@ impl Maxwell3dVkSession {
                     },
                     true,
                 )?;
+                self.reset_bound_compute_state();
                 let copies = copies_of(&use_plan.target);
                 self.fill_hand_over_image(&dev, cb, run.buffer, target_key, &copies)?;
                 if let Some((submit, span)) = prof_span {

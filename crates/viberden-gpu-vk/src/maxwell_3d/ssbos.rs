@@ -56,8 +56,43 @@ type DirtyCopyJob = (u64, vk::Buffer, usize, usize, u64);
 /// Offset of the first 32-bit word at or after `from` that is equal in both slices (`equal`), or that
 /// differs. Both slices have the same length; a shorter tail counts as a word.
 fn next_word(old: &[u8], new: &[u8], from: usize, equal: bool) -> Option<usize> {
-    let (old_words, old_tail) = old.get(from..)?.as_chunks::<4>();
-    let (new_words, new_tail) = new.get(from..)?.as_chunks::<4>();
+    let old_rem = old.get(from..)?;
+    let new_rem = new.get(from..)?;
+    let mut off = 0usize;
+    if !equal {
+        // Skip identical 32-byte blocks first (auto-vectorizes to AVX2 `vpcmpeqb`/`vpmovmskb`)
+        // before scanning individual 32-bit words inside the first differing block.
+        let (old32, _) = old_rem.as_chunks::<32>();
+        let (new32, _) = new_rem.as_chunks::<32>();
+        let skip_blocks = old32
+            .iter()
+            .zip(new32)
+            .take_while(|(a, b)| a == b)
+            .count();
+        off = skip_blocks.saturating_mul(32);
+    } else {
+        // Skip 32-byte blocks where all eight 32-bit lanes differ before narrowing to 4-byte words.
+        let (old32, _) = old_rem.as_chunks::<32>();
+        let (new32, _) = new_rem.as_chunks::<32>();
+        for (a, b) in old32.iter().zip(new32) {
+            let (aw, _) = a.as_chunks::<4>();
+            let (bw, _) = b.as_chunks::<4>();
+            if aw[0] == bw[0]
+                || aw[1] == bw[1]
+                || aw[2] == bw[2]
+                || aw[3] == bw[3]
+                || aw[4] == bw[4]
+                || aw[5] == bw[5]
+                || aw[6] == bw[6]
+                || aw[7] == bw[7]
+            {
+                break;
+            }
+            off = off.saturating_add(32);
+        }
+    }
+    let (old_words, old_tail) = old_rem.get(off..)?.as_chunks::<4>();
+    let (new_words, new_tail) = new_rem.get(off..)?.as_chunks::<4>();
     let words = old_words
         .iter()
         .zip(new_words)
@@ -65,7 +100,7 @@ fn next_word(old: &[u8], new: &[u8], from: usize, equal: bool) -> Option<usize> 
         .or_else(|| {
             (!old_tail.is_empty() && (old_tail == new_tail) == equal).then_some(old_words.len())
         })?;
-    Some(from.saturating_add(words.saturating_mul(4)))
+    Some(from.saturating_add(off).saturating_add(words.saturating_mul(4)))
 }
 
 /// Runs of 32-bit words, as `(offset, bytes)`, that the GPU changed in a buffer since `shadow` was
@@ -614,29 +649,6 @@ impl BatchBufUsage {
         } else {
             self.l0[slot_idx] = (raw, start, end);
         }
-    }
-
-    #[inline]
-    pub(super) fn mark_whole(&mut self, buf: vk::Buffer) {
-        let raw = vk::Handle::as_raw(buf);
-        for &(r, s, e) in &self.l0 {
-            if r == raw && s == 0 && e == u64::MAX {
-                return;
-            }
-        }
-        self.by_buf
-            .entry(raw)
-            .or_default()
-            .mark_whole(&mut self.vec_pool);
-        for slot in &mut self.l0 {
-            if slot.0 == raw {
-                *slot = (raw, 0, u64::MAX);
-                return;
-            }
-        }
-        let idx = usize::from(self.l0_next) & 7;
-        self.l0[idx] = (raw, 0, u64::MAX);
-        self.l0_next = self.l0_next.wrapping_add(1);
     }
 
     #[inline]

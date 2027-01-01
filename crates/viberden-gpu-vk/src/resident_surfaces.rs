@@ -1895,15 +1895,26 @@ impl ResidentSurfaceEntry {
             return Ok(view);
         }
         let (vk_format, aspect, swizzle, view_type) = view_key;
-        let mut srgb_usage_info = vk::ImageViewUsageCreateInfo::default().usage(
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::SAMPLED,
+        let is_cross_format_alias = !self.key.is_depth_stencil
+            && vk_format != self.base_format
+            && !crate::resources::compatible_formats_for(self.base_format).contains(&vk_format);
+        let mut restricted_usage_info = vk::ImageViewUsageCreateInfo::default().usage(
+            if is_cross_format_alias {
+                vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED
+            } else {
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED
+            },
         );
-        let needs_srgb_usage_strip = self.supports_storage
-            && !self.key.is_depth_stencil
-            && crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format) != vk_format;
+        let needs_usage_strip = is_cross_format_alias
+            || (self.supports_storage
+                && !self.key.is_depth_stencil
+                && crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format)
+                    != vk_format);
         let layer_count = match view_type {
             vk::ImageViewType::TYPE_2D_ARRAY => self.key.target_layers(),
             vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_3D => 1,
@@ -1926,8 +1937,8 @@ impl ResidentSurfaceEntry {
                 base_array_layer: 0,
                 layer_count,
             });
-        if needs_srgb_usage_strip {
-            view_info = view_info.push_next(&mut srgb_usage_info);
+        if needs_usage_strip {
+            view_info = view_info.push_next(&mut restricted_usage_info);
         }
         // SAFETY: `dev` and `self.image` are live, and `vk_format`/`aspect` match image creation.
         let view = unsafe { dev.create_image_view(&view_info, None) }

@@ -1994,10 +1994,27 @@ fn compact_z32_x24s8_texels_to_f32(pixels: &mut Vec<u8>, regions: &mut [Maxwell3
     }
 }
 
+#[cfg(test)]
 pub(super) fn vk_formats_alias_compatible(a: vk::Format, b: vk::Format) -> bool {
     if a == b {
         return true;
     }
     let compat = crate::resources::compatible_formats_for(a);
     !compat.is_empty() && compat.contains(&b)
+}
+
+pub(super) fn vk_formats_mutable_view_compatible(
+    base: vk::Format,
+    view: vk::Format,
+    allow_cross_class: bool,
+) -> bool {
+    if base == view {
+        return true;
+    }
+    let compat = if allow_cross_class {
+        crate::resources::mutable_view_formats_for(base)
+    } else {
+        crate::resources::compatible_formats_for(base)
+    };
+    !compat.is_empty() && compat.contains(&view)
 }

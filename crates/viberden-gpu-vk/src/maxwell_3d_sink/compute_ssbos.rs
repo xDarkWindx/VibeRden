@@ -173,12 +173,22 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         if self.bindings.is_empty() && self.texels.is_empty() {
             return Ok(None);
         }
-        if sync_landed {
+        if sync_landed || lookup.cache.dirty_ssbos.has_pending_syncs() {
             lookup.cache.sync_landed_ssbos(bus);
         }
         let timing_on = lookup.perf.timing_enabled();
-        let mut ssbo_epochs = (!self.bindings.is_empty())
-            .then(|| SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
+        let mut fast_ep = (!self.bindings.is_empty()).then(|| bus.bus_epoch_snapshot(false));
+        let mut has_pending_syncs = lookup.cache.dirty_ssbos.has_pending_syncs();
+        let maybe_overlays = lookup
+            .cache
+            .dirty_ssbos
+            .has_pending_overlays
+            .load(Ordering::Acquire);
+        let mut cur_dirty_ssbo_land_gen = lookup.cache.dirty_ssbos.land_gen();
+        let mut validated_mask: u16 = 0;
+        let mut eff_epochs: Option<(Option<u64>, Option<u64>)> = None;
+        let mut fast_hits: u64 = 0;
+        let mut ssbo_epochs: Option<SsboEpochSnapshot> = None;
         let mut probes_done = 0_u64;
         for ssbo in self.bindings {
             let cbuf_bytes = match cached_cb_slot {
@@ -232,21 +242,64 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 viberden_shader::PointerTable::unpack(ssbo.cbuf_byte_offset),
                 Some((_, viberden_shader::TablePart::Memory))
             );
-            let misses_before = lookup.cache.misses;
+            let reach = buffer.reach(sub_offset, min_bytes);
             let t_prb = timing_on.then(Instant::now);
-            let probed = lookup
-                .cache
-                .get_or_probe_for_access_with_epochs_maybe_sparse(
+            let fast_resolved = if !is_sparse_table
+                && let Some(ep) = fast_ep
+                && let (Some(gmmu_raw), Some(armed)) = (ep.gmmu_raw, ep.armed)
+            {
+                lookup.cache.resolve_compute_window_binding(
+                    &mut validated_mask,
                     aligned_base,
-                    buffer.reach(sub_offset, min_bytes),
+                    min_aligned,
+                    reach,
                     u64::from(self.align),
                     ssbo.writable,
-                    ssbo_epochs,
+                    gmmu_raw,
+                    ep.host_raw,
+                    armed,
+                    ep.global,
+                    ep.non_inline,
+                    has_pending_syncs,
+                    maybe_overlays,
+                    cur_dirty_ssbo_land_gen,
                     Some(lookup.dirty_surfaces),
-                    Some(lookup.perf),
-                    is_sparse_table,
+                    &mut eff_epochs,
                     bus,
-                );
+                )
+            } else {
+                None
+            };
+            let probed = if let Some(pair) = fast_resolved {
+                fast_hits = fast_hits.saturating_add(1);
+                Ok(pair)
+            } else {
+                let misses_before = lookup.cache.misses;
+                let ep_snap = *ssbo_epochs
+                    .get_or_insert_with(|| SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
+                let res = lookup
+                    .cache
+                    .get_or_probe_for_access_with_epochs_maybe_sparse(
+                        aligned_base,
+                        reach,
+                        u64::from(self.align),
+                        ssbo.writable,
+                        Some(ep_snap),
+                        Some(lookup.dirty_surfaces),
+                        Some(lookup.perf),
+                        is_sparse_table,
+                        bus,
+                    );
+                if lookup.cache.misses != misses_before {
+                    ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
+                    fast_ep = Some(bus.bus_epoch_snapshot(false));
+                    has_pending_syncs = lookup.cache.dirty_ssbos.has_pending_syncs();
+                    cur_dirty_ssbo_land_gen = lookup.cache.dirty_ssbos.land_gen();
+                    eff_epochs = None;
+                    validated_mask = 0;
+                }
+                res
+            };
             if let Some(t) = t_prb {
                 CP_SSBO_DIAG_PROBE_NS.fetch_add(
                     u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -254,9 +307,6 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 );
             }
             probes_done = probes_done.saturating_add(1);
-            if lookup.cache.misses != misses_before {
-                ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
-            }
             let probed = match probed {
                 Err(GpuExecError::UnmappedGpuVa { .. }) if is_sparse_table => {
                     probe_sparse_pointer_table_ssbo(aligned_base, min_aligned, bus)
@@ -319,6 +369,11 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 acc.dirty_spans.push((0, 0));
             }
             acc.slices.push((ShaderStage::Compute, ssbo.binding, bytes));
+        }
+        if fast_hits > 0 {
+            lookup
+                .cache
+                .note_compute_window_hit(validated_mask, fast_hits, Some(lookup.perf));
         }
         if probes_done > 0 {
             CP_SSBO_DIAG_PROBES.fetch_add(probes_done, Ordering::Relaxed);

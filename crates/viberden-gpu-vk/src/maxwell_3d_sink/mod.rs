@@ -19,9 +19,9 @@ mod constants_ahead;
 mod cpu_copies;
 mod data_image_split;
 mod data_stage;
-mod descriptor_cache;
+pub(crate) mod descriptor_cache;
 mod dirty_records;
-mod dirty_ssbo;
+pub(crate) mod dirty_ssbo;
 mod dma_blit;
 mod draw;
 mod exact_draw;
@@ -511,6 +511,9 @@ impl VkMaxwell3dSink {
             clear_only_surface_ids: FxHashSet::default(),
             clear_exact_pending: FxHashMap::default(),
             clear_exact_unsafe: FxHashSet::default(),
+            learned_rt_extents: FxHashMap::default(),
+            learned_rt_unsafe: FxHashSet::default(),
+            learned_rt_epoch: 0,
             ssbo_filled_ranges: Vec::new(),
             synced_device_caps: Arc::new(Mutex::new(None)),
             synced_compute_limits: Arc::new(Mutex::new(None)),
@@ -623,6 +626,8 @@ impl VkMaxwell3dSink {
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
             last_stage_tex_memo: [FxHashMap::default(), FxHashMap::default()],
             last_stage_tex_hit_mh: [0, 0],
+            validated_desc_words: vec![image_stage::ValidatedDescWordSlot::EMPTY; 1024]
+                .into_boxed_slice(),
             changed_mappings: stage_memory::ChangedMappings::default(),
             stage_tex_bank_seen: [
                 vec![0u64; 65_536].into_boxed_slice(),

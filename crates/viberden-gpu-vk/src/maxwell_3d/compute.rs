@@ -55,6 +55,17 @@ pub(super) struct ResidentComputeState {
             vk::Pipeline,
         ),
     >,
+    /// L0 last-hit compute pipeline skipping `FxHasher` + `HashMap` lookup on consecutive
+    /// dispatches of the same compute shader and binding signature.
+    last_pipe: Option<(
+        [u8; 32],
+        bool,
+        [(u32, i32); 16],
+        u8,
+        vk::DescriptorSetLayout,
+        vk::PipelineLayout,
+        vk::Pipeline,
+    )>,
     pub(super) ubo_pool: Vec<VkBufferEntry>,
     pub(super) ssbo_upload_pool: Vec<VkBufferEntry>,
     ssbo_readback_pool: Vec<VkBufferEntry>,
@@ -374,76 +385,105 @@ impl Maxwell3dVkSession {
             req.spirv_hash[6],
             req.spirv_hash[7],
         ]);
-        let fast_key_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = crate::resident_surfaces::FxHasher::default();
-            req.spirv_hash.hash(&mut h);
-            req.uses_bindless_heap.hash(&mut h);
-            for &(b, ty) in bindings.iter() {
-                b.hash(&mut h);
-                ty.as_raw().hash(&mut h);
-            }
-            h.finish()
-        };
-        let (set_layout, pipeline_layout, pipeline) = if let Some((
-            sh,
-            ubh,
-            cached_binds,
-            sl,
-            pl,
-            pipe,
-        )) = self.compute_state.pipeline_fast.get(&fast_key_hash)
-            && *sh == req.spirv_hash
-            && *ubh == req.uses_bindless_heap
-            && cached_binds.len() == bindings.len()
-            && cached_binds
+        let (set_layout, pipeline_layout, pipeline) = if bindings.len() <= 16
+            && let Some((sh, ubh, ref lbinds, llen, sl, pl, pipe)) = self.compute_state.last_pipe
+            && sh == req.spirv_hash
+            && ubh == req.uses_bindless_heap
+            && usize::from(llen) == bindings.len()
+            && lbinds[..bindings.len()]
                 .iter()
                 .zip(bindings.iter())
                 .all(|(&(cb, ct), &(b, ty))| cb == b && ct == ty.as_raw())
         {
-            (*sl, *pl, *pipe)
+            (sl, pl, pipe)
         } else {
-            let raw_binds: Vec<(u32, i32)> =
-                bindings.iter().map(|&(b, ty)| (b, ty.as_raw())).collect();
-            let pipe_key = ComputePipelineKey {
-                spirv_hash: req.spirv_hash,
-                bindings: raw_binds.clone(),
-                uses_bindless_heap: req.uses_bindless_heap,
+            let fast_key_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = crate::resident_surfaces::FxHasher::default();
+                req.spirv_hash.hash(&mut h);
+                req.uses_bindless_heap.hash(&mut h);
+                for &(b, ty) in bindings.iter() {
+                    b.hash(&mut h);
+                    ty.as_raw().hash(&mut h);
+                }
+                h.finish()
             };
-            let (sl, pl, pipe) =
-                if let Some(entry) = self.compute_state.pipelines.get(&pipe_key) {
-                    (entry.set_layout, entry.pipeline_layout, entry.pipeline)
-                } else {
-                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                    let building = self.shader_builds.start();
-                    let created = create_compute_pipeline(
-                        ctx,
-                        &req.spirv,
-                        bindings,
-                        req.uses_bindless_heap,
-                        self.vk_pipeline_cache,
-                    )?;
-                    building.finish(created.from_cache);
-                    let out = (
-                        created.set_layout,
-                        created.pipeline_layout,
-                        created.pipeline,
-                    );
-                    self.compute_state.pipelines.insert(pipe_key, created);
-                    out
+            let resolved = if let Some((
+                sh,
+                ubh,
+                cached_binds,
+                sl,
+                pl,
+                pipe,
+            )) = self.compute_state.pipeline_fast.get(&fast_key_hash)
+                && *sh == req.spirv_hash
+                && *ubh == req.uses_bindless_heap
+                && cached_binds.len() == bindings.len()
+                && cached_binds
+                    .iter()
+                    .zip(bindings.iter())
+                    .all(|(&(cb, ct), &(b, ty))| cb == b && ct == ty.as_raw())
+            {
+                (*sl, *pl, *pipe)
+            } else {
+                let raw_binds: Vec<(u32, i32)> =
+                    bindings.iter().map(|&(b, ty)| (b, ty.as_raw())).collect();
+                let pipe_key = ComputePipelineKey {
+                    spirv_hash: req.spirv_hash,
+                    bindings: raw_binds.clone(),
+                    uses_bindless_heap: req.uses_bindless_heap,
                 };
-            self.compute_state.pipeline_fast.insert(
-                fast_key_hash,
-                (
+                let (sl, pl, pipe) =
+                    if let Some(entry) = self.compute_state.pipelines.get(&pipe_key) {
+                        (entry.set_layout, entry.pipeline_layout, entry.pipeline)
+                    } else {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let building = self.shader_builds.start();
+                        let created = create_compute_pipeline(
+                            ctx,
+                            &req.spirv,
+                            bindings,
+                            req.uses_bindless_heap,
+                            self.vk_pipeline_cache,
+                        )?;
+                        building.finish(created.from_cache);
+                        let out = (
+                            created.set_layout,
+                            created.pipeline_layout,
+                            created.pipeline,
+                        );
+                        self.compute_state.pipelines.insert(pipe_key, created);
+                        out
+                    };
+                self.compute_state.pipeline_fast.insert(
+                    fast_key_hash,
+                    (
+                        req.spirv_hash,
+                        req.uses_bindless_heap,
+                        raw_binds.into_boxed_slice(),
+                        sl,
+                        pl,
+                        pipe,
+                    ),
+                );
+                (sl, pl, pipe)
+            };
+            if bindings.len() <= 16 {
+                let mut lbinds = [(0u32, 0i32); 16];
+                for (dst, &(b, ty)) in lbinds.iter_mut().zip(bindings.iter()) {
+                    *dst = (b, ty.as_raw());
+                }
+                self.compute_state.last_pipe = Some((
                     req.spirv_hash,
                     req.uses_bindless_heap,
-                    raw_binds.into_boxed_slice(),
-                    sl,
-                    pl,
-                    pipe,
-                ),
-            );
-            (sl, pl, pipe)
+                    lbinds,
+                    bindings.len() as u8,
+                    resolved.0,
+                    resolved.1,
+                    resolved.2,
+                ));
+            }
+            resolved
         };
         let heap_set = if req.uses_bindless_heap {
             Some(self.sync_bindless_heap(None)?)
@@ -1864,13 +1904,11 @@ impl Maxwell3dVkSession {
         }
 
         let cb = self.acquire_batched_command_buffer()?;
-        {
+        if self.active_render_pass.is_some() {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
             let dev = dev.clone();
-            if self.active_render_pass.is_some() {
-                super::resident_draw::record_rp_end_cause(6);
-            }
+            super::resident_draw::record_rp_end_cause(6);
             self.end_active_render_pass(&dev, cb);
         }
         let prof_haz_mask: u32;
@@ -2105,13 +2143,19 @@ impl Maxwell3dVkSession {
             }
 
             // Assemble any multi-mip 2D / 6-face cubemap resident sampled textures GPU-to-GPU.
-            record_mip_chain_copies(
-                &mut self.resident_surfaces,
-                &mut self.pending_reads,
-                dev,
-                cb,
-                &cp_mip_chain_copies,
-            )?;
+            if !cp_mip_chain_copies.is_empty() {
+                record_mip_chain_copies(
+                    &mut self.resident_surfaces,
+                    &mut self.pending_reads,
+                    dev,
+                    cb,
+                    &cp_mip_chain_copies,
+                )?;
+                self.bound_compute_pipeline = vk::Pipeline::null();
+                self.bound_compute_set0 = None;
+                self.bound_compute_heap_set =
+                    (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+            }
 
             // Upload any newly-cached static read-only compute sampled textures.
             if !cp_static_tex_uploads.is_empty() {
@@ -2260,37 +2304,85 @@ impl Maxwell3dVkSession {
                 );
             }
 
-            // SAFETY: `cb` is recording outside any render pass and `pipeline` belongs to `dev`.
-            unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline) };
+            if self.bound_compute_pipeline != pipeline {
+                // SAFETY: `cb` is recording outside any render pass and `pipeline` belongs to `dev`.
+                unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline) };
+                self.bound_compute_pipeline = pipeline;
+            }
+            let mut cp_heap_bound_with_set0 = false;
             if desc_set != vk::DescriptorSet::null() {
-                let dyn_slice = dyn_offsets
-                    .get(..usize::from(dyn_offset_count))
-                    .unwrap_or(&[]);
-                // SAFETY: `desc_set` matches `pipeline_layout` set 0 and `dyn_slice` supplies
-                // offsets in ascending binding order for all `UNIFORM_BUFFER_DYNAMIC` bindings.
-                unsafe {
-                    dev.cmd_bind_descriptor_sets(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        pipeline_layout,
-                        0,
-                        std::slice::from_ref(&desc_set),
-                        dyn_slice,
-                    );
+                if self.bound_compute_heap_set.0 != pipeline_layout {
+                    self.bound_compute_heap_set =
+                        (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+                }
+                let want_key = (pipeline_layout, desc_set, dyn_offset_count);
+                let n = usize::from(dyn_offset_count);
+                let dyn_slice = dyn_offsets.get(..n).unwrap_or(&[]);
+                let same_set0 = self.bound_compute_set0 == Some(want_key)
+                    && self.bound_compute_set0_dyn_offsets.get(..n) == Some(dyn_slice);
+                if !same_set0 {
+                    if let Some(hset) = heap_set
+                        && self.bound_compute_heap_set != (pipeline_layout, hset)
+                    {
+                        let sets = [desc_set, hset];
+                        // SAFETY: `desc_set` matches set 0 with `dyn_slice`, and `hset` matches
+                        // set 1 (bindless heap, zero dynamic offsets) of `pipeline_layout`.
+                        unsafe {
+                            dev.cmd_bind_descriptor_sets(
+                                cb,
+                                vk::PipelineBindPoint::COMPUTE,
+                                pipeline_layout,
+                                0,
+                                &sets,
+                                dyn_slice,
+                            );
+                        }
+                        self.bound_compute_heap_set = (pipeline_layout, hset);
+                        cp_heap_bound_with_set0 = true;
+                    } else {
+                        // SAFETY: `desc_set` matches `pipeline_layout` set 0 and `dyn_slice`
+                        // supplies offsets for all `UNIFORM_BUFFER_DYNAMIC` bindings.
+                        unsafe {
+                            dev.cmd_bind_descriptor_sets(
+                                cb,
+                                vk::PipelineBindPoint::COMPUTE,
+                                pipeline_layout,
+                                0,
+                                std::slice::from_ref(&desc_set),
+                                dyn_slice,
+                            );
+                        }
+                    }
+                    self.bound_compute_set0 = Some(want_key);
+                    if let Some(dst) = self.bound_compute_set0_dyn_offsets.get_mut(..n) {
+                        dst.copy_from_slice(dyn_slice);
+                    }
                 }
             }
             if let Some(hset) = heap_set {
-                // SAFETY: `pipeline_layout` includes the bindless heap layout at set 1 and
-                // `hset` is owned by `self.bindless_heap` for the lifetime of this batch.
-                unsafe {
-                    dev.cmd_bind_descriptor_sets(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        pipeline_layout,
-                        viberden_shader::BINDLESS_HEAP_SET,
-                        std::slice::from_ref(&hset),
-                        &[],
-                    );
+                if !cp_heap_bound_with_set0 {
+                    let want = (pipeline_layout, hset);
+                    if self.bound_compute_heap_set != want {
+                        if self
+                            .bound_compute_set0
+                            .is_some_and(|(pl, ..)| pl != pipeline_layout)
+                        {
+                            self.bound_compute_set0 = None;
+                        }
+                        // SAFETY: `pipeline_layout` includes the bindless heap layout at set 1 and
+                        // `hset` is owned by `self.bindless_heap` for the lifetime of this batch.
+                        unsafe {
+                            dev.cmd_bind_descriptor_sets(
+                                cb,
+                                vk::PipelineBindPoint::COMPUTE,
+                                pipeline_layout,
+                                viberden_shader::BINDLESS_HEAP_SET,
+                                std::slice::from_ref(&hset),
+                                &[],
+                            );
+                        }
+                        self.bound_compute_heap_set = want;
+                    }
                 }
                 if let Some(heap) = self.bindless_heap.as_mut() {
                     heap.mark_pending_used();

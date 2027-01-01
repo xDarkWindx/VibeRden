@@ -270,7 +270,7 @@ pub(super) struct DescPrepScratch {
     pub(super) imgs: Vec<(u32, vk::DescriptorImageInfo)>,
     pub(super) texel_bufs: Vec<(u32, vk::BufferView)>,
     pub(super) dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
-    fast_set0_l0: Box<[LastFastSet0Ubos; 8]>,
+    fast_set0_l0: Box<[LastFastSet0Ubos; 32]>,
     pipe_set0_cache: Box<[[PipeSet0CacheEntry; PIPE_SET0_CACHE_WAYS]]>,
 }
 
@@ -282,7 +282,7 @@ impl Default for DescPrepScratch {
             imgs: Vec::new(),
             texel_bufs: Vec::new(),
             dyn_offsets: [0; MAX_DYNAMIC_UBOS],
-            fast_set0_l0: Box::new([LastFastSet0Ubos::EMPTY; 8]),
+            fast_set0_l0: Box::new([LastFastSet0Ubos::EMPTY; 32]),
             pipe_set0_cache: vec![
                 [PipeSet0CacheEntry::EMPTY; PIPE_SET0_CACHE_WAYS];
                 PIPE_SET0_CACHE_SLOTS
@@ -2782,10 +2782,10 @@ pub(super) fn prepare_descriptors(
             let layout_raw = vk::Handle::as_raw(pipe.descriptor_set_layout);
             let cache_gen = cache.clear_gen();
             let ring_head = ring.head_abs();
-            // Direct-mapped 8-slot L0 UBO shortcut indexed by `set_raw`: O(1) 1-slot check with
-            // zero scan or MRU rotation copies, catching both consecutive and alternating draws
-            // hitting a cached set0, layout, and exact non-zero `cbuf_ids` + lengths.
-            let l0_idx = usize::try_from(set_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61)
+            // Direct-mapped 32-slot L0 UBO shortcut indexed by `set_raw` (keeps full 16-cbuf
+            // coverage, ~8 KiB in L1d): O(1) 1-slot check with 4x fewer collisions across
+            // alternating draws hitting a cached set0, layout, and exact non-zero `cbuf_ids`.
+            let l0_idx = usize::try_from(set_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59)
                 .unwrap_or(0);
             if n_cbufs > 0 && n_cbufs <= 16 && cbuf_ids.len() >= n_cbufs {
                 let slot = &prep_scratch.fast_set0_l0[l0_idx];

@@ -297,18 +297,18 @@ impl ImageStage {
             return Ok(());
         }
         let work_seq = work_seqs.next()?;
-        let mut stack_marks: [(u64, &[(u64, u64)], bool); 12] = [(0, &[], true); 12];
+        let mut stack_marks: [(u64, &[(u64, u64)], bool); 12] = [(0, &[], false); 12];
         let mut heap_marks: Vec<(u64, &[(u64, u64)], bool)> = Vec::new();
         let mark_slice: &[(u64, &[(u64, u64)], bool)] = if marks.len() <= stack_marks.len() {
             for (slot, (img_id, phys)) in stack_marks.iter_mut().zip(marks.iter()) {
-                *slot = (*img_id, phys.as_ref(), true);
+                *slot = (*img_id, phys.as_ref(), false);
             }
             stack_marks.get(..marks.len()).unwrap_or(&[])
         } else {
             heap_marks.extend(
                 marks
                     .iter()
-                    .map(|(img_id, phys)| (*img_id, phys.as_ref(), true)),
+                    .map(|(img_id, phys)| (*img_id, phys.as_ref(), false)),
             );
             heap_marks.as_slice()
         };

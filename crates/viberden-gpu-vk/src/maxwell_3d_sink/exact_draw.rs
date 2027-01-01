@@ -1306,12 +1306,19 @@ impl super::data_stage::DataStage {
                     && cached.global_write_epoch == cur_global)
                     || (cached.armed_invalidation_epoch.is_some()
                         && cur_armed == cached.armed_invalidation_epoch)
-                    || (!cached.vs_region_epochs.is_empty()
-                        && cached.vs_region_epochs.is_valid(bus)
-                        && (!cached.fs_enabled
-                            || (!cached.fs_region_epochs.is_empty()
-                                && cached.fs_region_epochs.is_valid(bus))))
                 {
+                    cached.global_write_epoch = cur_global;
+                    true
+                } else if !cached.vs_region_epochs.is_empty()
+                    && cached.vs_region_epochs.is_valid(bus)
+                    && (!cached.fs_enabled
+                        || (!cached.fs_region_epochs.is_empty()
+                            && cached.fs_region_epochs.is_valid(bus)))
+                {
+                    cached.global_write_epoch = cur_global;
+                    if cached.armed_invalidation_epoch.is_some() {
+                        cached.armed_invalidation_epoch = cur_armed;
+                    }
                     true
                 } else {
                     let vs_ok = bus.region_write_epoch_for_gpu_range(
@@ -2015,10 +2022,16 @@ impl super::data_stage::DataStage {
                     false
                 }
             };
-            let (vs, fs, with_tables) = (m.vs.clone(), m.fs.clone(), m.with_tables.clone());
+            let (vs, fs, with_tables, vs_cpu_cbuf, fs_cpu_cbuf) = (
+                m.vs.clone(),
+                m.fs.clone(),
+                m.with_tables.clone(),
+                m.vs_cpu_read_cbuf,
+                m.fs_cpu_read_cbuf,
+            );
             if mem_ok && self.has_jump_tables(cmd, &with_tables, bus) {
                 self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
-                Some((vs, fs))
+                Some((vs, fs, vs_cpu_cbuf, fs_cpu_cbuf))
             } else {
                 None
             }
@@ -2026,10 +2039,14 @@ impl super::data_stage::DataStage {
             None
         };
         let mut mesh_state = None;
-        let ((vs_key, vs_tr, vs_bytecode, vs_digest), (fs_key, fs_tr, fs_bytecode, fs_digest)) =
-            if let Some(hit) = sh_mru_hit {
-                hit
-            } else {
+        let (
+            (vs_key, vs_tr, vs_bytecode, vs_digest),
+            (fs_key, fs_tr, fs_bytecode, fs_digest),
+            (vs_cpu_read_cbuf_fixed, vs_cpu_read_uses_bindless),
+            (fs_cpu_read_cbuf_fixed, fs_cpu_read_uses_bindless),
+        ) = if let Some((vs, fs, vs_cb, fs_cb)) = sh_mru_hit {
+            (vs, fs, vs_cb, fs_cb)
+        } else {
                 // The new shaders may not be kept, and nobody may take these for them.
                 if !has_opt_stages {
                     self.draw_shaders_cache.remove(&sh_pair_key);
@@ -2211,11 +2228,19 @@ impl super::data_stage::DataStage {
                                 ],
                                 vs: translated.0.clone(),
                                 fs: translated.1.clone(),
+                                vs_cpu_read_cbuf: split_draw_stage_cpu_read_cbuf_mask(
+                                    &translated.0.1.resources,
+                                ),
+                                fs_cpu_read_cbuf: split_draw_stage_cpu_read_cbuf_mask(
+                                    &translated.1.1.resources,
+                                ),
                             },
                         );
                     }
                 }
-                translated
+                let vs_cb = split_draw_stage_cpu_read_cbuf_mask(&translated.0.1.resources);
+                let fs_cb = split_draw_stage_cpu_read_cbuf_mask(&translated.1.1.resources);
+                (translated.0, translated.1, vs_cb, fs_cb)
             };
         let opt_stages = if cmd.has_optional_shader_stages() {
             Some(self.fetch_and_translate_optional_draw_stages(
@@ -2317,10 +2342,6 @@ impl super::data_stage::DataStage {
         let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
         let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
         resident_ubos.clear();
-        let (vs_cpu_read_cbuf_fixed, vs_cpu_read_uses_bindless) =
-            split_draw_stage_cpu_read_cbuf_mask(&vs_tr.resources);
-        let (fs_cpu_read_cbuf_fixed, fs_cpu_read_uses_bindless) =
-            split_draw_stage_cpu_read_cbuf_mask(&fs_tr.resources);
         let vs_cpu_mask = resolve_cpu_read_cbuf_mask(
             vs_cpu_read_cbuf_fixed,
             vs_cpu_read_uses_bindless,

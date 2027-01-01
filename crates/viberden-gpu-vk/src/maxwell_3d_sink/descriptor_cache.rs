@@ -44,12 +44,33 @@ type ValidatedSampler = (
 /// A decoded sampler and the descriptor words it came from.
 type CachedSampler = (Maxwell3dSamplerConfig, [u32; 8]);
 
+const TSC_L0_SLOTS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct TscL0Entry {
+    desc_va: u64,
+    gen_id: u64,
+    global: u64,
+    armed: Option<u64>,
+    val: Option<ValidatedSampler>,
+}
+
+impl TscL0Entry {
+    const EMPTY: Self = Self {
+        desc_va: u64::MAX,
+        gen_id: 0,
+        global: 0,
+        armed: None,
+        val: None,
+    };
+}
+
 const DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD: u8 = 4;
 
 /// Snapshot of write/dirty-SSBO epochs captured once per stage to avoid redundant atomic loads and
 /// `DirtySsboIndex` checks per descriptor binding.
 #[derive(Clone, Copy)]
-pub(super) struct DescPoolEpochs {
+pub(crate) struct DescPoolEpochs {
     pub(super) global: u64,
     pub(super) non_inline: Option<u64>,
     pub(super) armed: Option<u64>,
@@ -57,6 +78,68 @@ pub(super) struct DescPoolEpochs {
     pub(super) has_dirty_ssbos: bool,
     pub(super) dirty_va_min: u64,
     pub(super) dirty_va_max: u64,
+}
+
+/// Borrowed descriptor-pool cache context passed into compute texture / storage-image fetchers so
+/// 250k+ compute dispatches reuse cached TIC/TSC descriptors instead of reading guest RAM per call.
+pub(crate) struct ComputeDescCache<'a> {
+    pub(crate) pool_cache: &'a mut DescriptorPoolCache,
+    pub(crate) epochs: DescPoolEpochs,
+    pub(crate) inline_epochs: &'a InlinePageEpochTable,
+    pub(crate) dirty_ssbos: &'a DirtySsboIndex,
+}
+
+impl ComputeDescCache<'_> {
+    /// Looks up a decoded TSC sampler config through `DescriptorPoolCache` (including `tsc_l0`).
+    /// Returns `Ok(None)` if the page overlaps a dirty SSBO and must fall back to raw bus reads.
+    #[inline]
+    pub(crate) fn get_sampler(
+        &mut self,
+        pool: Maxwell3dDescriptorPool,
+        sampler_id: u32,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<Option<Maxwell3dSamplerConfig>, GpuExecError> {
+        Ok(self
+            .pool_cache
+            .get_sampler(
+                pool,
+                sampler_id,
+                self.epochs,
+                Some(self.inline_epochs),
+                self.dirty_ssbos,
+                bus,
+            )?
+            .map(|(cfg, _, _, _)| cfg))
+    }
+
+    /// Looks up a decoded TIC descriptor and its raw 8-word header through `DescriptorPoolCache`.
+    /// Returns `Ok(Some(Some((tic, words))))` for a valid descriptor, `Ok(Some(None))` for a
+    /// null/unmapped descriptor, or `Ok(None)` when the caller must fall back to raw `bus.read_gpu`.
+    #[inline]
+    pub(crate) fn get_tic(
+        &mut self,
+        pool: Maxwell3dDescriptorPool,
+        header_id: u32,
+        bus: &mut dyn GpuMemoryBus,
+        last_err: Option<&mut Option<String>>,
+    ) -> Result<Option<Option<(TicDescriptor, [u32; 8])>>, GpuExecError> {
+        let Some((slot, _, _, (_, words))) = self.pool_cache.get_tic_slot_mut(
+            pool,
+            header_id,
+            self.epochs,
+            Some(self.inline_epochs),
+            self.dirty_ssbos,
+            bus,
+            last_err,
+        )?
+        else {
+            return Ok(None);
+        };
+        match slot {
+            CachedTicSlot::Decoded { tic, .. } => Ok(Some(Some(((**tic).clone(), words)))),
+            CachedTicSlot::Null { .. } | CachedTicSlot::Unmapped { .. } => Ok(Some(None)),
+        }
+    }
 }
 
 impl DescPoolEpochs {
@@ -220,7 +303,7 @@ const TSC_FLAT_PAGES: usize = 64;
 /// Per-4KiB-page RO-armed cache for Maxwell TIC/TSC descriptor pools, with an O(1) fast path for
 /// uploaded static textures (`fast_static`) that bypasses descriptor reads, decoding, resident RT
 /// matching, and `TextureDecodeCache` hash lookups when page/region epochs are unchanged.
-pub(super) struct DescriptorPoolCache {
+pub(crate) struct DescriptorPoolCache {
     gmmu_gen: Option<u64>,
     host_epoch: Option<u64>,
     submit_seq: u64,
@@ -228,6 +311,8 @@ pub(super) struct DescriptorPoolCache {
     tsc_pages: FxHashMap<u64, u32>,
     tsc_flat_base: u64,
     tsc_flat: Box<[u32; TSC_FLAT_PAGES]>,
+    tsc_l0_gen: u64,
+    tsc_l0: Box<[TscL0Entry; TSC_L0_SLOTS]>,
     tic_arena: Vec<Option<(u64, CachedTicPage)>>,
     tic_pages: FxHashMap<u64, u32>,
     tic_flat_base: u64,
@@ -251,6 +336,8 @@ impl Default for DescriptorPoolCache {
             tsc_pages: FxHashMap::default(),
             tsc_flat_base: 0,
             tsc_flat: Box::new([u32::MAX; TSC_FLAT_PAGES]),
+            tsc_l0_gen: 1,
+            tsc_l0: Box::new([TscL0Entry::EMPTY; TSC_L0_SLOTS]),
             tic_arena: Vec::new(),
             tic_pages: FxHashMap::default(),
             tic_flat_base: 0,
@@ -339,6 +426,7 @@ impl DescriptorPoolCache {
         self.tsc_pages.clear();
         self.tsc_flat_base = 0;
         self.tsc_flat.fill(u32::MAX);
+        self.tsc_l0_gen = self.tsc_l0_gen.wrapping_add(1);
     }
 
     fn clear_tic_pages(&mut self) {
@@ -353,6 +441,7 @@ impl DescriptorPoolCache {
         if let Some(slot) = self.tsc_flat_slot(page_va) {
             self.tsc_flat[slot] = u32::MAX;
         }
+        self.tsc_l0_gen = self.tsc_l0_gen.wrapping_add(1);
         self.tsc_arena
             .get_mut(idx as usize)
             .and_then(Option::take)
@@ -469,6 +558,7 @@ impl DescriptorPoolCache {
                                 }
                             }
                             *entry = None;
+                            self.tsc_l0_gen = self.tsc_l0_gen.wrapping_add(1);
                         }
                     }
                     let tic_base = self.tic_flat_base;
@@ -592,7 +682,20 @@ impl DescriptorPoolCache {
         if (desc_va & 0x1F) != 0 {
             return Ok(None);
         }
-        if epochs.may_overlap_dirty_va(page_va, 4096) && dirty_ssbos.overlaps_va(page_va, 4096) {
+        let l0_idx = ((desc_va >> 5) as usize) & (TSC_L0_SLOTS - 1);
+        let may_overlap_dirty = epochs.may_overlap_dirty_va(page_va, 4096);
+        if !may_overlap_dirty {
+            let slot = self.tsc_l0[l0_idx];
+            if slot.desc_va == desc_va
+                && slot.gen_id == self.tsc_l0_gen
+                && (slot.global == epochs.global
+                    || (epochs.armed.is_some() && slot.armed == epochs.armed))
+                && let Some(val) = slot.val
+            {
+                return Ok(Some(val));
+            }
+        }
+        if may_overlap_dirty && dirty_ssbos.overlaps_va(page_va, 4096) {
             if let Some(ref p) = self.perf
                 && p.timing_enabled()
             {
@@ -674,6 +777,7 @@ impl DescriptorPoolCache {
                     page.validated_at_submit = self.submit_seq;
                 } else {
                     page.dirty_mask = u128::MAX;
+                    self.tsc_l0_gen = self.tsc_l0_gen.wrapping_add(1);
                     page.inval_count = page.inval_count.saturating_add(1);
                     if page.inval_count >= DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD {
                         page.shared_write_page = true;
@@ -712,12 +816,25 @@ impl DescriptorPoolCache {
             if (page.dirty_mask & slot_bit) == 0
                 && let Some((cfg, words)) = *sampler
             {
-                return Ok(Some((
+                let out = (
                     cfg,
                     (page.region_idx, page.region_epoch),
                     page.page_stamp,
                     (GpuVAddr::new(desc_va), words),
-                )));
+                );
+                if !is_shared {
+                    let g = page.validated_at_global;
+                    let a = page.armed_epoch;
+                    let gen_id = self.tsc_l0_gen;
+                    self.tsc_l0[l0_idx] = TscL0Entry {
+                        desc_va,
+                        gen_id,
+                        global: g,
+                        armed: a,
+                        val: Some(out),
+                    };
+                }
+                return Ok(Some(out));
             }
             if is_shared
                 && let Some((cfg, prev_words)) = *sampler

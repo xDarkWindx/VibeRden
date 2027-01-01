@@ -454,20 +454,27 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    /// Returns `true` when no render pass is open or `req` definitely switches render targets so
-    /// flushing `pending_cb` before recording `req` breaks zero active render passes.
+    /// Returns `true` when no render pass is open or `(rts, zeta, rasterizer_discard)` definitely
+    /// switches render passes so ending the active pass or hoisting SSBO updates before this draw
+    /// breaks zero active render passes.
     #[inline]
-    fn draw_switches_render_pass(&self, req: &ResidentDrawRequest<'_>) -> bool {
+    pub(crate) fn attachments_switch_render_pass(
+        &self,
+        rts: &[Option<super::ResidentRtAttachmentReq>],
+        zeta: Option<&super::ResidentZetaAttachmentReq>,
+        rasterizer_discard: bool,
+    ) -> bool {
         if self.active_render_pass.is_none() {
             return true;
         }
         let Some(fast) = self.active_pass_fast else {
             return false;
         };
-        if req.rts.len() != usize::from(fast.rt_count) {
+        if fast.rasterizer_discard != rasterizer_discard || rts.len() != usize::from(fast.rt_count)
+        {
             return true;
         }
-        for (opt_rt, opt_fast) in req.rts.iter().zip(fast.rts.iter()) {
+        for (opt_rt, opt_fast) in rts.iter().zip(fast.rts.iter()) {
             match (opt_rt, opt_fast) {
                 (None, None) => {}
                 (Some(rt), Some((fh, ff))) => {
@@ -478,11 +485,22 @@ impl Maxwell3dVkSession {
                 _ => return true,
             }
         }
-        match (req.zeta, fast.zeta) {
+        match (zeta, fast.zeta) {
             (None, None) => false,
             (Some(z), Some((zh, _))) => z.handle.is_some_and(|h| h != zh),
             _ => true,
         }
+    }
+
+    /// Returns `true` when no render pass is open or `req` definitely switches render targets so
+    /// flushing `pending_cb` before recording `req` breaks zero active render passes.
+    #[inline]
+    fn draw_switches_render_pass(&self, req: &ResidentDrawRequest<'_>) -> bool {
+        self.attachments_switch_render_pass(
+            req.rts,
+            req.zeta,
+            req.desc.rasterizer_state.rasterizer_discard_enable,
+        )
     }
 
     pub(crate) fn execute_resident_draw(
@@ -2103,13 +2121,16 @@ impl Maxwell3dVkSession {
                     target_layout,
                 );
             }
-            record_mip_chain_copies(
-                &mut self.resident_surfaces,
-                &mut self.pending_reads,
-                &dev,
-                cb,
-                mip_chain_copies,
-            )?;
+            if !mip_chain_copies.is_empty() {
+                record_mip_chain_copies(
+                    &mut self.resident_surfaces,
+                    &mut self.pending_reads,
+                    &dev,
+                    cb,
+                    mip_chain_copies,
+                )?;
+                self.reset_bound_compute_state();
+            }
             for &(h, aspect_all) in direct_tex_transitions.iter() {
                 let entry = self
                     .resident_surfaces
@@ -2207,50 +2228,19 @@ impl Maxwell3dVkSession {
                         allow_zeta_ro_in_writable = true;
                     }
                 }
+                // Invariant: any layout transition on any resident surface happens strictly outside
+                // an active render pass (which clears `active_render_pass` and `active_pass_fast`).
+                // Thus matching `active_pass_fast` while `active_render_pass.is_some()` guarantees
+                // all bound RT and ZETA layouts remain unchanged without per-draw slot lookups.
                 let fast_reuse_hit = if let Some(fk) = fast_pass_key
                     && self.active_render_pass.is_some()
                     && let Some(active_fk) = self.active_pass_fast
                     && active_fk.matches_asymmetric(&fk, allow_zeta_ro_in_writable)
                 {
-                    let rt_layout = if self.use_general_resident_layout {
-                        Lay::GENERAL
-                    } else {
-                        Lay::COLOR_ATTACHMENT_OPTIMAL
-                    };
-                    let rts_ready =
-                        fk.rts
-                            .iter()
-                            .take(usize::from(fk.rt_count))
-                            .all(|slot| match slot {
-                                None => true,
-                                Some((h, _)) => self
-                                    .resident_surfaces
-                                    .get_by_handle(*h)
-                                    .is_some_and(|e| e.current_layout == rt_layout),
-                            });
-                    let zeta_ready = match active_fk.zeta {
-                        Some((zh, zw)) => {
-                            let z_layout = if self.use_general_resident_layout {
-                                Lay::GENERAL
-                            } else if !zw {
-                                Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                            } else {
-                                Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                            };
-                            self.resident_surfaces
-                                .get_by_handle(zh)
-                                .is_some_and(|e| e.current_layout == z_layout)
-                        }
-                        None => true,
-                    };
-                    if rts_ready && zeta_ready {
-                        if active_fk.zeta != fk.zeta {
-                            zeta_ro_kept = true;
-                        }
-                        true
-                    } else {
-                        false
+                    if active_fk.zeta != fk.zeta {
+                        zeta_ro_kept = true;
                     }
+                    true
                 } else {
                     false
                 };

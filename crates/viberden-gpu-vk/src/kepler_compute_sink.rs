@@ -1237,6 +1237,7 @@ fn fetch_compute_storage_images_inner(
         origins,
         None,
         &[],
+        None,
     )
     .map(Option::unwrap_or_default)
 }
@@ -1260,6 +1261,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
     mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
     mut resident_matcher: Option<&mut ResidentStorageMatcher<'_>>,
     in_buffers: &[u32],
+    mut desc_cache: Option<&mut crate::maxwell_3d_sink::descriptor_cache::ComputeDescCache<'_>>,
 ) -> Result<Option<ComputeStorageImageFetchResult>, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut writebacks = Vec::new();
@@ -1271,31 +1273,56 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             read_u32_from_cbufs(cbufs, cb_slot, offset)
         })?;
         let tic_index = handle_word & 0x000F_FFFF;
-        let tic_words = read_pool_descriptor_words(
-            snapshot.tex_header_pool.address,
-            snapshot.tex_header_pool.limit,
-            tic_index,
-            bus,
-        )?;
-        if TicDescriptor::is_null_header(&tic_words) {
-            reqs.push(make_null_compute_storage_image(img));
-            continue;
-        }
-        let tic = match TicDescriptor::decode(tic_words) {
-            Ok(t) => t,
-            Err(_) if crate::maxwell_3d_sink::tic_raw_address_is_unmapped(&tic_words, bus) => {
+        let cached_tic = if let Some(dc) = desc_cache.as_deref_mut()
+            && snapshot.tex_header_pool.address.get() != 0
+            && tic_index <= snapshot.tex_header_pool.limit
+        {
+            dc.get_tic(
+                viberden_gpu_core::maxwell::Maxwell3dDescriptorPool {
+                    address: snapshot.tex_header_pool.address,
+                    limit: snapshot.tex_header_pool.limit,
+                },
+                tic_index,
+                bus,
+                last_err.as_deref_mut(),
+            )?
+        } else {
+            None
+        };
+        let tic = match cached_tic {
+            Some(Some((t, _))) => t,
+            Some(None) => {
                 reqs.push(make_null_compute_storage_image(img));
                 continue;
             }
-            Err(spec_err) => {
-                if let Some(slot) = last_err.as_deref_mut() {
-                    *slot = Some(format!(
-                        "kepler_compute_invalid_tic_descriptor (storage_image): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
-                    ));
+            None => {
+                let tic_words = read_pool_descriptor_words(
+                    snapshot.tex_header_pool.address,
+                    snapshot.tex_header_pool.limit,
+                    tic_index,
+                    bus,
+                )?;
+                if TicDescriptor::is_null_header(&tic_words) {
+                    reqs.push(make_null_compute_storage_image(img));
+                    continue;
                 }
-                return Err(GpuExecError::InvalidSurface(
-                    "kepler_compute_invalid_tic_descriptor",
-                ));
+                match TicDescriptor::decode(tic_words) {
+                    Ok(t) => t,
+                    Err(_) if crate::maxwell_3d_sink::tic_raw_address_is_unmapped(&tic_words, bus) => {
+                        reqs.push(make_null_compute_storage_image(img));
+                        continue;
+                    }
+                    Err(spec_err) => {
+                        if let Some(slot) = last_err.as_deref_mut() {
+                            *slot = Some(format!(
+                                "kepler_compute_invalid_tic_descriptor (storage_image): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
+                            ));
+                        }
+                        return Err(GpuExecError::InvalidSurface(
+                            "kepler_compute_invalid_tic_descriptor",
+                        ));
+                    }
+                }
             }
         };
         if tic_format_info(tic.format).is_none_or(|i| i.is_compressed) {
@@ -1937,6 +1964,7 @@ pub(crate) fn fetch_compute_textures_2d_inner(
         last_err,
         origins,
         None,
+        None,
     )
 }
 
@@ -1955,6 +1983,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
     mut last_err: Option<&mut Option<String>>,
     mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
     mut source: Option<&mut dyn ComputeTextureSource>,
+    mut desc_cache: Option<&mut crate::maxwell_3d_sink::descriptor_cache::ComputeDescCache<'_>>,
 ) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut ranges = Vec::with_capacity(bindings.len());
@@ -1963,6 +1992,10 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
         snapshot.tex_header_pool.limit
     } else {
         snapshot.tex_sampler_pool.limit
+    };
+    let effective_sampler_pool = viberden_gpu_core::Maxwell3dDescriptorPool {
+        address: snapshot.tex_sampler_pool.address,
+        limit: effective_sampler_limit,
     };
     for tex in bindings {
         let shader_target = tex.target;
@@ -1987,6 +2020,10 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 *c = c.saturating_add(1);
             }
             Maxwell3dSamplerConfig::default()
+        } else if let Some(dc) = desc_cache.as_deref_mut()
+            && let Some(cfg) = dc.get_sampler(effective_sampler_pool, sampler_index, bus)?
+        {
+            cfg
         } else {
             let sampler_words = read_pool_descriptor_words(
                 snapshot.tex_sampler_pool.address,
@@ -2011,37 +2048,62 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
             continue;
         }
-        let tic_words = read_pool_descriptor_words(
-            snapshot.tex_header_pool.address,
-            snapshot.tex_header_pool.limit,
-            tic_index,
-            bus,
-        )?;
-        if TicDescriptor::is_null_header(&tic_words) {
-            if let Some(c) = null_tex_counter.as_deref_mut() {
-                *c = c.saturating_add(1);
-            }
-            reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
-            continue;
-        }
-        let tic = match TicDescriptor::decode(tic_words) {
-            Ok(t) => t,
-            Err(_) if crate::maxwell_3d_sink::tic_raw_address_is_unmapped(&tic_words, bus) => {
+        let cached_tic = if let Some(dc) = desc_cache.as_deref_mut() {
+            dc.get_tic(
+                viberden_gpu_core::maxwell::Maxwell3dDescriptorPool {
+                    address: snapshot.tex_header_pool.address,
+                    limit: snapshot.tex_header_pool.limit,
+                },
+                tic_index,
+                bus,
+                last_err.as_deref_mut(),
+            )?
+        } else {
+            None
+        };
+        let (tic, tic_words) = match cached_tic {
+            Some(Some(tw)) => tw,
+            Some(None) => {
                 if let Some(c) = null_tex_counter.as_deref_mut() {
                     *c = c.saturating_add(1);
                 }
                 reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
                 continue;
             }
-            Err(spec_err) => {
-                if let Some(slot) = last_err.as_deref_mut() {
-                    *slot = Some(format!(
-                        "kepler_compute_invalid_tic_descriptor (sampled_texture): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
-                    ));
+            None => {
+                let tic_words = read_pool_descriptor_words(
+                    snapshot.tex_header_pool.address,
+                    snapshot.tex_header_pool.limit,
+                    tic_index,
+                    bus,
+                )?;
+                if TicDescriptor::is_null_header(&tic_words) {
+                    if let Some(c) = null_tex_counter.as_deref_mut() {
+                        *c = c.saturating_add(1);
+                    }
+                    reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
+                    continue;
                 }
-                return Err(GpuExecError::InvalidSurface(
-                    "kepler_compute_invalid_tic_descriptor",
-                ));
+                match TicDescriptor::decode(tic_words) {
+                    Ok(t) => (t, tic_words),
+                    Err(_) if crate::maxwell_3d_sink::tic_raw_address_is_unmapped(&tic_words, bus) => {
+                        if let Some(c) = null_tex_counter.as_deref_mut() {
+                            *c = c.saturating_add(1);
+                        }
+                        reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
+                        continue;
+                    }
+                    Err(spec_err) => {
+                        if let Some(slot) = last_err.as_deref_mut() {
+                            *slot = Some(format!(
+                                "kepler_compute_invalid_tic_descriptor (sampled_texture): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
+                            ));
+                        }
+                        return Err(GpuExecError::InvalidSurface(
+                            "kepler_compute_invalid_tic_descriptor",
+                        ));
+                    }
+                }
             }
         };
         if (!tex.query_only && tic.address.get() == 0)
@@ -4826,6 +4888,40 @@ pub(crate) struct CachedComputeTranslation {
     pub(crate) spirv: Arc<[u32]>,
     pub(crate) spirv_hash: [u8; 32],
     pub(crate) resources: Arc<viberden_shader::ResourceInfo>,
+    /// Precomputed fixed constant-buffer bitmask read on CPU (`ssbos`, fixed `textures_2d`, fixed
+    /// `storage_images`).
+    pub(crate) cpu_read_cbuf_fixed: u32,
+    /// `true` if any texture or storage image uses the dynamic QMD `bindless_cb_slot`.
+    pub(crate) cpu_read_cbuf_uses_bindless: bool,
+}
+
+fn compute_cpu_read_cbuf_mask(resources: &viberden_shader::ResourceInfo) -> (u32, bool) {
+    let mut fixed = 0u32;
+    let mut uses_bindless = false;
+    for ssbo in &resources.ssbos {
+        if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
+            fixed |= bit;
+        }
+    }
+    for tex in &resources.textures_2d {
+        if let Some(slot) = tex.cbuf_binding {
+            if let Some(bit) = 1u32.checked_shl(slot) {
+                fixed |= bit;
+            }
+        } else {
+            uses_bindless = true;
+        }
+    }
+    for img in &resources.storage_images {
+        if let Some(slot) = img.handle.cbuf_binding {
+            if let Some(bit) = 1u32.checked_shl(slot) {
+                fixed |= bit;
+            }
+        } else {
+            uses_bindless = true;
+        }
+    }
+    (fixed, uses_bindless)
 }
 
 /// Shared trait allowing `ImageStage::finish_resident_compute_images` to run against either
@@ -5029,10 +5125,14 @@ impl ComputeImageHost for ComputeImageContext {
         }
         let spirv_hash =
             viberden_shader::hash_spirv_words(&tr.spirv, viberden_shader::TRANSLATOR_REVISION);
+        let (cpu_read_cbuf_fixed, cpu_read_cbuf_uses_bindless) =
+            compute_cpu_read_cbuf_mask(&tr.resources);
         let cached = CachedComputeTranslation {
             spirv: Arc::from(tr.spirv),
             spirv_hash,
             resources: Arc::new(tr.resources),
+            cpu_read_cbuf_fixed,
+            cpu_read_cbuf_uses_bindless,
         };
         self.translation_cache
             .insert(key, (seq, Arc::clone(code), cached.clone()));
@@ -5354,6 +5454,7 @@ error={err_msg}
     pub(crate) fn prepare_shader_for_resident(
         &mut self,
         snapshot: &KeplerComputeDispatchSnapshot,
+        dirty_ssbos: &crate::maxwell_3d_sink::dirty_ssbo::DirtySsboIndex,
         bus: &mut dyn GpuMemoryBus,
         timers_enabled: bool,
     ) -> Result<ResidentComputeShader, GpuExecError> {
@@ -5368,18 +5469,13 @@ error={err_msg}
             ShaderIsa::Maxwell
         };
         let t_sh = timers_enabled.then(std::time::Instant::now);
-        let (code_arc, has_brx, cached_hash) = self.shader_bytecode_cache.fetch_compute(
+        let (final_arc, code_hash) = self.shader_bytecode_cache.fetch_compute_with_jump_tables(
             snapshot.program_address,
             snapshot.is_ampere_shader,
+            &snapshot.qmd.constant_buffers,
+            dirty_ssbos,
             bus,
         )?;
-        let (final_arc, code_hash) = if has_brx {
-            let code = with_jump_tables(&code_arc, snapshot, bus)?;
-            let hash = crate::maxwell_3d::fnv1a_64(&code);
-            (code, hash)
-        } else {
-            (code_arc, cached_hash)
-        };
         let tr = self.translate_compute_cached_with_arc_and_hash(
             &snapshot.qmd,
             &final_arc,
@@ -5685,10 +5781,14 @@ error={err_msg}
         }
         let spirv_hash =
             viberden_shader::hash_spirv_words(&tr.spirv, viberden_shader::TRANSLATOR_REVISION);
+        let (cpu_read_cbuf_fixed, cpu_read_cbuf_uses_bindless) =
+            compute_cpu_read_cbuf_mask(&tr.resources);
         let cached = CachedComputeTranslation {
             spirv: Arc::from(tr.spirv),
             spirv_hash,
             resources: Arc::new(tr.resources),
+            cpu_read_cbuf_fixed,
+            cpu_read_cbuf_uses_bindless,
         };
         let stored_code = code_arc.map_or_else(|| Arc::from(code), Arc::clone);
         self.translation_cache

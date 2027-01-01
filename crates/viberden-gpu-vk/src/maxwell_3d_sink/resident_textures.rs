@@ -19,7 +19,7 @@ use super::textures::{ResidentTexLookupCtx, tex_sample_grid};
 use super::tic::{
     BlockLinearMipLayout, compute_block_linear_mip_layout_stack, compute_tic_cache_footprint,
     sampled_levels, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
-    vk_formats_alias_compatible,
+    vk_formats_mutable_view_compatible,
 };
 use crate::maxwell_3d::{
     ConvertedLevel, GuestLevel, LevelTexels, MipChainSlice, ResidentSurfaceSnapshot,
@@ -144,7 +144,11 @@ impl TextureLevel {
             return Some(view(base, vk::ImageAspectFlags::COLOR, !whole));
         }
         let aspect = tic_format_aspect(self.format);
-        if vk_formats_alias_compatible(base, self.vk_format) {
+        if vk_formats_mutable_view_compatible(
+            base,
+            self.vk_format,
+            !key.is_3d && !key.sample_count.is_multisampled(),
+        ) {
             return Some(view(self.vk_format, aspect, !whole));
         }
         (aspect == vk::ImageAspectFlags::COLOR).then(|| view(self.vk_format, aspect, true))
@@ -195,6 +199,62 @@ impl TextureLevel {
             ResidentSurfaceLayout::BlockLinear { .. } => gobs(self.width) == gobs(key.width),
         }
     }
+}
+
+/// Whether `(w1, h1)` and `(w2, h2)` share bit-identical BlockLinear GOB row width and vertical
+/// block count on a single-layer 2D surface.
+#[inline]
+pub(super) fn same_block_linear_grid(
+    layout: ResidentSurfaceLayout,
+    bpp_bytes: u32,
+    w1: u32,
+    h1: u32,
+    w2: u32,
+    h2: u32,
+) -> bool {
+    let ResidentSurfaceLayout::BlockLinear {
+        block_height_log2, ..
+    } = layout
+    else {
+        return false;
+    };
+    let bpp = u64::from(bpp_bytes);
+    if bpp == 0 || w1 == 0 || h1 == 0 || w2 == 0 || h2 == 0 {
+        return false;
+    }
+    let bh_rows = 8_u32
+        .checked_shl(u32::from(block_height_log2))
+        .unwrap_or(u32::MAX);
+    let gobs1 = u64::from(w1).saturating_mul(bpp).div_ceil(GOB_ROW_BYTES);
+    let gobs2 = u64::from(w2).saturating_mul(bpp).div_ceil(GOB_ROW_BYTES);
+    gobs1 == gobs2 && h1.div_ceil(bh_rows) == h2.div_ceil(bh_rows)
+}
+
+/// Whether `(logical_w, logical_h)` is a strictly smaller corner of a single-layer 2D `BlockLinear`
+/// surface `key` with bit-identical GOB row width and vertical block count (identical physical
+/// memory footprint).
+#[inline]
+pub(super) fn is_same_block_linear_footprint(
+    key: &ResidentSurfaceKey,
+    logical_w: u32,
+    logical_h: u32,
+) -> bool {
+    if key.is_3d
+        || key.array_layers != 1
+        || logical_w > key.width
+        || logical_h > key.height
+        || (logical_w == key.width && logical_h == key.height)
+    {
+        return false;
+    }
+    same_block_linear_grid(
+        key.layout,
+        key.bpp_bytes,
+        logical_w,
+        logical_h,
+        key.width,
+        key.height,
+    )
 }
 
 /// Whether the memory of `key` starts with that of a texture level.
@@ -421,6 +481,23 @@ impl<'a> SampledTexture<'a> {
                 continue;
             }
             let Some(view) = level.view_of(&surface.key, surface.base_format) else {
+                if !surface.key.is_3d
+                    && surface.key.array_layers == 1
+                    && (level.width > surface.key.width || level.height > surface.key.height)
+                    && level.width >= surface.key.width
+                    && level.height >= surface.key.height
+                    && same_block_linear_grid(
+                        surface.key.layout,
+                        surface.key.bpp_bytes,
+                        surface.key.width,
+                        surface.key.height,
+                        level.width,
+                        level.height,
+                    )
+                {
+                    ctx.out_unsafe_extents
+                        .push((first_phys, level.width, level.height));
+                }
                 continue;
             };
             if !is_current(surface, range.gpu_va(), range.len(), bus) {
@@ -480,6 +557,18 @@ impl<'a> SampledTexture<'a> {
             return false;
         }
         let source = if view.copied || is_written {
+            if view.copied
+                && is_same_block_linear_footprint(&surface.key, extent.0, extent.1)
+                && let Some(&(first_phys, _)) = surface.key.phys_ranges.first()
+            {
+                ctx.out_learned_extents.push((
+                    first_phys,
+                    surface.key.width,
+                    surface.key.height,
+                    extent.0,
+                    extent.1,
+                ));
+            }
             ResidentTexSource::FeedbackCopy {
                 handle: surface.handle,
                 image_id: Some(surface.image_id),

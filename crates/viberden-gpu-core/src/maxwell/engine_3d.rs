@@ -4350,7 +4350,7 @@ impl Maxwell3dEngine {
                 continue;
             }
             if !is_special_3d_method(m) {
-                if let Ok(entry) = self.regs.save_undo_and_write(m, item.arg) {
+                if let Ok(Some(entry)) = self.regs.save_undo_and_write_if_changed(m, item.arg) {
                     reg_undo.push(entry);
                 }
                 continue;

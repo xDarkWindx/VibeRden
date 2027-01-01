@@ -511,6 +511,18 @@ impl ImageStage {
         } else {
             SurfaceList::default()
         };
+        let compute_desc_epochs = if need_simg || need_tex {
+            self.descriptor_pool_cache.sync_mapping(bus).map(|g| {
+                super::descriptor_cache::DescPoolEpochs::capture(
+                    g,
+                    bus,
+                    &self.dirty_ssbos,
+                    Some(&self.image_inline_page_epochs),
+                )
+            })
+        } else {
+            None
+        };
         let (mut storage_images, image_writebacks, storage_img_ranges) = if need_simg {
             let t_simg = timers_enabled.then(Instant::now);
             let ext_formats = compute_sink.compute_limits().storage_image_extended_formats;
@@ -735,6 +747,14 @@ impl ImageStage {
                             },
                         ))
                     };
+                let mut compute_desc = compute_desc_epochs.map(|epochs| {
+                    super::descriptor_cache::ComputeDescCache {
+                        pool_cache: &mut self.descriptor_pool_cache,
+                        epochs,
+                        inline_epochs: &self.image_inline_page_epochs,
+                        dirty_ssbos: &self.dirty_ssbos,
+                    }
+                });
                 let simg_res = fetch_compute_storage_images_with_resident(
                     &tr.resources.storage_images,
                     &cbufs,
@@ -745,6 +765,7 @@ impl ImageStage {
                     None,
                     Some(&mut matcher),
                     &in_buffers,
+                    compute_desc.as_mut(),
                 );
                 self.phys_range_cache = phys_cache;
                 if let Some(images) = simg_res? {
@@ -819,8 +840,8 @@ impl ImageStage {
                         texel_align: compute_limits.texel_buffer_offset_align,
                     }),
                     surfaces: self.mirror.surfaces(&snapshots),
-                    topology_epoch: 0,
-                    land_epoch: 0,
+                    topology_epoch: self.listed.topology,
+                    land_epoch: self.listed.land,
                     active_write_ranges: &[],
                     land_handle: &self.cached_land_handle,
                     phys_range_cache: &mut phys_cache_tex,
@@ -839,6 +860,8 @@ impl ImageStage {
                     out_heap_candidates: Vec::new(),
                     out_heap_mip_candidates: Vec::new(),
                     out_covered: Vec::new(),
+                    out_learned_extents: Vec::new(),
+                    out_unsafe_extents: Vec::new(),
                     perf: Some(&self.perf),
                 },
                 made: (storage_images.iter())
@@ -847,6 +870,14 @@ impl ImageStage {
                 cache: &mut self.texture_cache,
                 scratch: &mut scratch_for_cp,
             };
+            let mut compute_desc = compute_desc_epochs.map(|epochs| {
+                super::descriptor_cache::ComputeDescCache {
+                    pool_cache: &mut self.descriptor_pool_cache,
+                    epochs,
+                    inline_epochs: &self.image_inline_page_epochs,
+                    dirty_ssbos: &self.dirty_ssbos,
+                }
+            });
             let tex_res = crate::kepler_compute_sink::fetch_compute_textures_2d_with_resident(
                 &tr.resources.textures_2d,
                 &cbufs,
@@ -857,9 +888,18 @@ impl ImageStage {
                 Some(compute_sink.last_vk_error_mut()),
                 None,
                 Some(&mut textures),
+                compute_desc.as_mut(),
             );
+            let learned_extents = textures.lookup.out_learned_extents;
+            let unsafe_extents = textures.lookup.out_unsafe_extents;
             self.scratch_buffers = scratch_for_cp;
             self.phys_range_cache = phys_cache_tex;
+            for (fp, ow, oh) in unsafe_extents {
+                self.mark_learned_rt_unsafe(fp, ow, oh);
+            }
+            for (fp, ow, oh, lw, lh) in learned_extents {
+                self.record_learned_rt_extent(fp, ow, oh, lw, lh);
+            }
             let (sampled_textures, sampled_tex_ranges) = tex_res?;
             *compute_sink.null_tex_counter_mut() = compute_sink
                 .null_tex_counter_mut()

@@ -1003,6 +1003,11 @@ struct PageRecord {
     query_producer: ProducerSlotSnapshot,
     producers_in_ram: bool,
     left_closed: bool,
+    /// Set when `Armed` was entered/retained directly from GPU producer landing so a subsequent
+    /// CPU write fault identifies read-then-write buffers that should stop re-arming `RO` on land.
+    rearmed_by_land: bool,
+    /// Saturating streak of `land -> Armed -> CPU write fault` cycles (not wiped by GPU marks).
+    land_write_streak: u8,
     volatile_write_streak: u32,
     volatile_clean_streak: u32,
     last_written_frame: Option<FrameId>,
@@ -1025,6 +1030,8 @@ impl Default for PageRecord {
             query_producer: ProducerSlotSnapshot::default(),
             producers_in_ram: false,
             left_closed: false,
+            rearmed_by_land: false,
+            land_write_streak: 0,
             volatile_write_streak: 0,
             volatile_clean_streak: 0,
             last_written_frame: None,
@@ -1112,7 +1119,11 @@ impl PageRecord {
 
     const fn settled_non_producer_state(self) -> PageProtectionState {
         if self.has_any_watch() {
-            PageProtectionState::Armed
+            if self.land_write_streak >= 2 {
+                PageProtectionState::Quiet
+            } else {
+                PageProtectionState::Armed
+            }
         } else {
             PageProtectionState::Untracked
         }
@@ -1122,6 +1133,10 @@ impl PageRecord {
         match self.protection_state {
             PageProtectionState::Armed => {
                 self.protection_state = PageProtectionState::Quiet;
+                if self.rearmed_by_land {
+                    self.rearmed_by_land = false;
+                    self.land_write_streak = self.land_write_streak.saturating_add(1).min(8);
+                }
                 if let PageRewatchConfig::Learned {
                     promote_after_consecutive_frames,
                     ..
@@ -2127,6 +2142,25 @@ impl PageLedger {
     /// Watches `pages`, the pages of `ranges`, for writes and returns a `(PageIndex, ContentEpoch)`
     /// stamp for each.
     ///
+    /// Returns `true` when `page` has repeatedly taken CPU write faults immediately after
+    /// GPU producer landing, so landing should leave it `Quiet`/`Untracked` (`RW` on CPU open)
+    /// instead of re-arming `PAGE_READONLY` and triggering a second `RO -> RW` write fault.
+    #[inline]
+    #[must_use]
+    pub fn page_skip_land_rearm(&self, page: PageIndex) -> bool {
+        self.read_record_or_default(page).land_write_streak >= 2
+    }
+
+    /// Like [`Self::arm_ro_and_snapshot_pages`], marking armed pages as `rearmed_by_land` so
+    /// subsequent CPU write faults can adaptively disable speculative post-land RO re-arming.
+    pub fn arm_ro_and_snapshot_pages_for_land(
+        &mut self,
+        pages: &[PageIndex],
+        ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<ArmRoPagesOutcome, PageLedgerError> {
+        self.arm_ro_and_snapshot_pages_inner(pages, ranges, true)
+    }
+
     /// A page that a GPU producer holds only outside `ranges` keeps its producer: it is stamped
     /// with an epoch of its own, which ends as soon as the page is written or a producer reaches
     /// bytes it did not hold.
@@ -2134,6 +2168,15 @@ impl PageLedger {
         &mut self,
         pages: &[PageIndex],
         ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<ArmRoPagesOutcome, PageLedgerError> {
+        self.arm_ro_and_snapshot_pages_inner(pages, ranges, false)
+    }
+
+    fn arm_ro_and_snapshot_pages_inner(
+        &mut self,
+        pages: &[PageIndex],
+        ranges: &[(GuestPAddr, ByteLen)],
+        from_land: bool,
     ) -> Result<ArmRoPagesOutcome, PageLedgerError> {
         for &page in pages {
             self.validate_page(page)?;
@@ -2191,6 +2234,14 @@ impl PageLedger {
             ) {
                 rec.protection_state = PageProtectionState::Armed;
                 changed_pages.push(page);
+            }
+            if from_land {
+                if rec.protection_state == PageProtectionState::Armed {
+                    rec.rearmed_by_land = true;
+                }
+            } else {
+                rec.rearmed_by_land = false;
+                rec.land_write_streak = rec.land_write_streak.saturating_sub(1);
             }
             stamps.push((page, rec.content_epoch));
             if !rec.has_any_watch() {
@@ -2336,6 +2387,8 @@ impl PageLedger {
                 rec.protection_state = PageProtectionState::Armed;
                 changed_pages.push(page);
             }
+            rec.rearmed_by_land = false;
+            rec.land_write_streak = rec.land_write_streak.saturating_sub(1);
             stamps.push((page, rec.content_epoch));
             if !rec.has_any_watch() {
                 rec.watch_images = rec.watch_images.saturating_add(1);
@@ -2947,6 +3000,10 @@ impl PageLedger {
                         let was_producer = rec.protection_state == PageProtectionState::Producer;
                         let was_armed = rec.protection_state == PageProtectionState::Armed;
                         let was_volatile = rec.protection_state == PageProtectionState::Volatile;
+                        if was_armed && rec.rearmed_by_land {
+                            rec.land_write_streak = rec.land_write_streak.saturating_sub(1);
+                        }
+                        rec.rearmed_by_land = false;
                         if rec.host_access != HostPageAccess::NoAccess {
                             any_prot_change = true;
                         }
@@ -5415,6 +5472,10 @@ impl PageLedger {
         if let Some(rec) = self.ensure_record_mut(page) {
             let was_armed = rec.protection_state == PageProtectionState::Armed;
             let was_volatile = rec.protection_state == PageProtectionState::Volatile;
+            if was_armed && rec.rearmed_by_land {
+                rec.land_write_streak = rec.land_write_streak.saturating_sub(1);
+            }
+            rec.rearmed_by_land = false;
             stayed_noaccess = rec.host_access == HostPageAccess::NoAccess;
             if reset_volatile {
                 rec.reset_volatile_streaks();
@@ -5532,6 +5593,7 @@ impl PageLedger {
             rec.query_producer = ProducerSlotSnapshot::default();
             rec.visibility = VisibilityState::GuestAuthoritative;
             rec.protection_state = rec.settled_non_producer_state();
+            rec.rearmed_by_land = rec.protection_state == PageProtectionState::Armed;
             if was_armed && rec.protection_state != PageProtectionState::Armed {
                 invalidated_armed = true;
             }
@@ -5695,6 +5757,10 @@ impl PageLedger {
             rec.query_producer = qry;
             rec.producers_in_ram = false;
             if rec.has_any_producer() {
+                if was_armed && rec.rearmed_by_land {
+                    rec.land_write_streak = rec.land_write_streak.saturating_sub(1);
+                }
+                rec.rearmed_by_land = false;
                 rec.left_closed = false;
                 stayed_noaccess = was_noaccess;
                 if let Some(fence_seq) = landing_fence {
@@ -5710,6 +5776,7 @@ impl PageLedger {
                 rec.left_closed |= was_closed;
                 rec.visibility = VisibilityState::GuestAuthoritative;
                 rec.protection_state = rec.settled_non_producer_state();
+                rec.rearmed_by_land = rec.protection_state == PageProtectionState::Armed;
             }
             if was_armed && rec.protection_state != PageProtectionState::Armed {
                 invalidated_armed = true;

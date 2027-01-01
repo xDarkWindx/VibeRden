@@ -719,6 +719,69 @@ impl ImageStage {
             (None, false, None)
         };
 
+        // Apply learned GOB-identical logical extents observed from `is_corner_of` sampling so
+        // clears create/reuse the exact logical-size surface without triggering `FeedbackCopy`.
+        if self.config.residency_mode != GpuResidencyMode::Verify
+            && !self.learned_rt_extents.is_empty()
+        {
+            let rect_end_x = u32::try_from(rect.x)
+                .unwrap_or(0)
+                .saturating_add(rect.width);
+            let rect_end_y = u32::try_from(rect.y)
+                .unwrap_or(0)
+                .saturating_add(rect.height);
+            let mut shrunk_dim: Option<(u32, u32)> = None;
+            let mut color_conflict: Option<(u64, u32, u32)> = None;
+            if let Some(csurf) = pre_color_key.as_ref()
+                && let Some(&(fp, _)) = csurf.key.phys_ranges.first()
+                && let Some(&(lw, lh)) = self
+                    .learned_rt_extents
+                    .get(&(fp, csurf.key.width, csurf.key.height))
+                && !is_full_rect
+                && (rect_end_x > lw || rect_end_y > lh)
+            {
+                color_conflict = Some((fp, csurf.key.width, csurf.key.height));
+            }
+            if let Some((fp, ow, oh)) = color_conflict {
+                self.mark_learned_rt_unsafe(fp, ow, oh);
+            } else if let Some(csurf) = pre_color_key.as_mut()
+                && let Some((lw, lh)) =
+                    self.apply_learned_rt_extent(csurf, rt_opt.as_mut(), None)
+            {
+                shrunk_dim = Some((lw, lh));
+            }
+            let mut zeta_conflict: Option<(u64, u32, u32)> = None;
+            if let Some(zsurf) = pre_zeta_key.as_ref()
+                && let Some(&(fp, _)) = zsurf.key.phys_ranges.first()
+                && let Some(&(lw, lh)) = self
+                    .learned_rt_extents
+                    .get(&(fp, zsurf.key.width, zsurf.key.height))
+                && !is_full_rect
+                && (rect_end_x > lw || rect_end_y > lh)
+            {
+                zeta_conflict = Some((fp, zsurf.key.width, zsurf.key.height));
+            }
+            if let Some((fp, ow, oh)) = zeta_conflict {
+                self.mark_learned_rt_unsafe(fp, ow, oh);
+            } else if let Some(zsurf) = pre_zeta_key.as_mut()
+                && let Some((lw, lh)) =
+                    self.apply_learned_rt_extent(zsurf, None, zeta_opt.as_mut())
+            {
+                shrunk_dim = match shrunk_dim {
+                    Some((w, h)) => Some((w.min(lw), h.min(lh))),
+                    None => Some((lw, lh)),
+                };
+            }
+            if let Some((lw, lh)) = shrunk_dim {
+                target.width = target.width.min(lw);
+                target.height = target.height.min(lh);
+                if !is_full_rect && rect.x == 0 && rect.y == 0 && rect.width == lw && rect.height == lh
+                {
+                    is_full_rect = true;
+                }
+            }
+        }
+
         // Self-verifying exact scissor width for BlockLinear clears whose register width is padded
         // to a 64-byte GOB pitch boundary while the clear scissor and subsequent draws use the
         // logical width. Identical GOB row pitch guarantees bit-identical physical ranges.
@@ -888,7 +951,7 @@ impl ImageStage {
         ] {
             if let Some(surface) = surface
                 && is_overwritten
-                && self.dirty_ssbos.count() > 0
+                && self.dirty_ssbos.may_overlap_phys(&surface.key.phys_ranges)
             {
                 let dropped = self
                     .cached_land_handle

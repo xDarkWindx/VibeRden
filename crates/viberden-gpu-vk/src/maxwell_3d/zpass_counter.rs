@@ -1618,6 +1618,9 @@ impl Maxwell3dVkSession {
             }
         }
         drained.append(&mut self.zpass.gpu_recording);
+        if self.zpass.gpu_eval.is_some() {
+            self.reset_bound_compute_state();
+        }
 
         let mut ops: Vec<[u32; 4]> = Vec::with_capacity(drained.len().saturating_add(8));
         let mut queries: Vec<QuerySlot> = Vec::new();

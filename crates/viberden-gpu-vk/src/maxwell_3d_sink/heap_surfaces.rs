@@ -429,17 +429,29 @@ impl CachedBindlessHeapState {
     }
 
     pub(super) fn refresh_followed_clean_keys(&mut self, surfaces: &SurfaceList) {
-        self.followed_clean_keys.clear();
+        self.followed_clean_ids.clear();
+        let has_res = !self.resident_candidates.is_empty();
+        let has_mip_cand = !self.mip_chain_candidates.is_empty();
+        let has_mip_slots = !self.mip_chain_slots.is_empty();
+        if !has_res && !has_mip_cand && !has_mip_slots {
+            self.follows_mirror = false;
+            return;
+        }
         let mut follows = false;
         let mut overflow_keys = false;
         for surface in surfaces
             .iter()
             .filter(|surface| !surface.dirty_on_gpu && !surface.is_partial())
         {
-            if self.is_under_a_texture(surface) {
+            let ranges = &surface.key.phys_ranges;
+            let under = ranges.first().is_some_and(|&(first, _)| {
+                (has_res && self.resident_candidates.has_first_phys(first))
+                    || (has_mip_cand && self.mip_chain_candidates.has_first_phys(first))
+            }) || (has_mip_slots && self.is_under_a_chain(ranges));
+            if under {
                 follows = true;
-                if self.followed_clean_keys.len() < 512 {
-                    self.followed_clean_keys.push(surface.key.clone());
+                if self.followed_clean_ids.len() < 512 {
+                    self.followed_clean_ids.push(surface.image_id);
                 } else {
                     overflow_keys = true;
                     break;
@@ -447,22 +459,9 @@ impl CachedBindlessHeapState {
             }
         }
         if overflow_keys {
-            self.followed_clean_keys.clear();
+            self.followed_clean_ids.clear();
         }
         self.follows_mirror = follows;
-    }
-
-    /// Whether what becomes of `surface` may change what a slot is read from.
-    fn is_under_a_texture(&self, surface: &ResidentSurfaceSnapshot) -> bool {
-        let ranges = &surface.key.phys_ranges;
-        ranges.first().is_some_and(|&(first, _)| {
-            self.resident_candidates.starting_at(first).next().is_some()
-                || self
-                    .mip_chain_candidates
-                    .starting_at(first)
-                    .next()
-                    .is_some()
-        }) || self.is_under_a_chain(ranges)
     }
 
     /// What the slots of `new` and the copies that draws left behind need now. A copy of a surface

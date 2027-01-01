@@ -92,6 +92,27 @@ pub(super) struct RecycledComputeScratch {
     pub(super) early_copies: Option<Vec<EarlyCopy>>,
 }
 
+/// Per-submit 32-byte validated TIC/TSC descriptor word slot used by `StageTexBankMemo`'s
+/// `slow_coh` descriptor validation path.
+#[derive(Clone, Copy)]
+pub(super) struct ValidatedDescWordSlot {
+    pub(super) phys: u64,
+    pub(super) submit_seq: u64,
+    pub(super) non_inline_epoch: u64,
+    pub(super) inline_seq: u64,
+    pub(super) bytes: [u8; 32],
+}
+
+impl ValidatedDescWordSlot {
+    pub(super) const EMPTY: Self = Self {
+        phys: u64::MAX,
+        submit_seq: u64::MAX,
+        non_inline_epoch: u64::MAX,
+        inline_seq: u64::MAX,
+        bytes: [0; 32],
+    };
+}
+
 /// Image-phase state of [`super::VkMaxwell3dSink`], isolated from `DataStage` caches and stream
 /// sequence counters.
 #[expect(
@@ -114,6 +135,13 @@ pub(super) struct ImageStage {
     pub(super) clear_exact_pending: FxHashMap<u64, (u32, u32)>,
     /// Addresses where a draw/clear/blit used a different size after `clear_exact`, disabling it.
     pub(super) clear_exact_unsafe: FxHashSet<u64>,
+    /// Learned logical `(w, h)` extents for GOB-padded BlockLinear RTs observed via `is_corner_of`:
+    /// `(first_phys, orig_w, orig_h) -> (logical_w, logical_h)`.
+    pub(super) learned_rt_extents: FxHashMap<(u64, u32, u32), (u32, u32)>,
+    /// Per-shape keys `(first_phys, orig_w, orig_h)` blacklisted from learned logical RT shrinking.
+    pub(super) learned_rt_unsafe: FxHashSet<(u64, u32, u32)>,
+    /// Epoch bumped whenever `learned_rt_extents` changes so `RtZetaMemo` picks up new logical sizes.
+    pub(super) learned_rt_epoch: u64,
     /// Bounded recent physical ranges filled via `vkCmdFillBuffer` (for bounce-back diagnostics).
     pub(super) ssbo_filled_ranges: Vec<(u64, u64)>,
     pub(super) synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
@@ -242,12 +270,14 @@ pub(super) struct ImageStage {
         FxHashMap<ResidentSurfaceKey, super::draw::PartialCleanSurfaceWatch>,
     pub(super) draw_seq: u64,
     pub(super) stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
-    /// Most recently valid `StageTexBankMemo` hashes per shader (2-slot MRU) for 1..=2-slot
+    /// Most recently valid `StageTexBankMemo` hashes per shader (4-slot MRU) for 1..=4-slot
     /// delta-patch reuse.
-    pub(super) last_stage_tex_memo: [FxHashMap<ShaderCacheKey, [u64; 2]>; 2],
+    pub(super) last_stage_tex_memo: [FxHashMap<ShaderCacheKey, [u64; 4]>; 2],
     /// Last hit/inserted `stage_memo_hash` per stage (`[VS, FS]`) skipping `last_stage_tex_memo`
     /// hash-map lookups on repeated consecutive hits for the same shader+handles.
     pub(super) last_stage_tex_hit_mh: [u64; 2],
+    /// 1024-slot per-submit cache of validated 32-byte TIC/TSC descriptor words.
+    pub(super) validated_desc_words: Box<[ValidatedDescWordSlot]>,
     pub(super) changed_mappings: stage_memory::ChangedMappings,
     pub(super) stage_tex_bank_seen: [Box<[u64]>; 2],
     pub(super) cpu_copies: Arc<CpuCopies>,
@@ -301,6 +331,112 @@ impl ImageStage {
         {
             self.mark_clear_exact_unsafe(gpu_va);
         }
+    }
+
+    /// Records a GOB-identical logical sample extent `(lw, lh)` for a padded BlockLinear RT at
+    /// `first_phys` so subsequent draws/clears render directly into `(lw, lh)` without `FeedbackCopy`.
+    pub(super) fn record_learned_rt_extent(
+        &mut self,
+        first_phys: u64,
+        orig_w: u32,
+        orig_h: u32,
+        lw: u32,
+        lh: u32,
+    ) {
+        let key = (first_phys, orig_w, orig_h);
+        if first_phys == 0 || self.learned_rt_unsafe.contains(&key) {
+            return;
+        }
+        if let Some(&prev) = self.learned_rt_extents.get(&key) {
+            if prev != (lw, lh) {
+                self.mark_learned_rt_unsafe(first_phys, orig_w, orig_h);
+            }
+            return;
+        }
+        if self.learned_rt_extents.len() >= 2048 {
+            return;
+        }
+        self.learned_rt_extents.insert(key, (lw, lh));
+        self.learned_rt_epoch = self.learned_rt_epoch.wrapping_add(1);
+    }
+
+    /// Blacklists `(first_phys, orig_w, orig_h)` (or any learned key at `first_phys` whose shrunk
+    /// dims are strictly smaller than `(orig_w, orig_h)`) from learned logical RT shrinking.
+    pub(super) fn mark_learned_rt_unsafe(&mut self, first_phys: u64, orig_w: u32, orig_h: u32) {
+        if first_phys == 0 {
+            return;
+        }
+        if self.learned_rt_unsafe.len() >= 4096 {
+            self.learned_rt_unsafe.clear();
+        }
+        let key = (first_phys, orig_w, orig_h);
+        self.learned_rt_unsafe.insert(key);
+        let mut removed = self.learned_rt_extents.remove(&key).is_some();
+        let before = self.learned_rt_extents.len();
+        self.learned_rt_extents
+            .retain(|&(fp, ow, oh), &mut (lw, lh)| {
+            if fp == first_phys
+                && (orig_w > lw || orig_h > lh)
+                && orig_w <= ow
+                && orig_h <= oh
+            {
+                self.learned_rt_unsafe.insert((fp, ow, oh));
+                false
+            } else {
+                true
+            }
+        });
+        if self.learned_rt_extents.len() != before {
+            removed = true;
+        }
+        if removed {
+            self.learned_rt_epoch = self.learned_rt_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Applies a learned GOB-identical logical extent to a `TargetSurface` (and optional RT/ZETA
+    /// register copy) when `residency_mode != Verify`. Returns `Some((lw, lh))` if shrunk.
+    #[inline]
+    pub(super) fn apply_learned_rt_extent(
+        &self,
+        surface: &mut super::residency::TargetSurface,
+        rt_copy: Option<&mut viberden_gpu_core::Maxwell3dRenderTarget>,
+        zeta_copy: Option<&mut viberden_gpu_core::Maxwell3dZetaTarget>,
+    ) -> Option<(u32, u32)> {
+        if self.config.residency_mode == viberden_policy::GpuResidencyMode::Verify
+            || self.learned_rt_extents.is_empty()
+        {
+            return None;
+        }
+        let &(first_phys, _) = surface.key.phys_ranges.first()?;
+        let &(lw, lh) = self
+            .learned_rt_extents
+            .get(&(first_phys, surface.key.width, surface.key.height))?;
+        if !super::resident_textures::is_same_block_linear_footprint(&surface.key, lw, lh) {
+            return None;
+        }
+        surface.key.width = lw;
+        surface.key.height = lh;
+        match &mut surface.packing {
+            crate::resident_surfaces::ResidentSurfacePackingMeta::Color { rt, .. } => {
+                rt.width = lw;
+                rt.height = lh;
+            }
+            crate::resident_surfaces::ResidentSurfacePackingMeta::DepthStencil { zeta, .. } => {
+                zeta.width = lw;
+                zeta.height = lh;
+            }
+            _ => {}
+        }
+        if let Some(rt) = rt_copy {
+            rt.width = lw;
+            rt.height = lh;
+        }
+        if let Some(zeta) = zeta_copy {
+            zeta.width = lw;
+            zeta.height = lh;
+        }
+        Some((lw, lh))
     }
 
     /// Returns whether `vk_format`'s linear storage-image alias supports `STORAGE_IMAGE` on the
@@ -427,6 +563,9 @@ impl ImageStage {
         self.last_vk_error = Some(msg);
         self.cached_bindless_heap = None;
         self.clear_exact_pending.clear();
+        self.learned_rt_extents.clear();
+        self.learned_rt_unsafe.clear();
+        self.learned_rt_epoch = self.learned_rt_epoch.wrapping_add(1);
         self.last_rt_zeta = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
@@ -777,6 +916,9 @@ impl ImageStage {
         self.partial_clean_watches.clear();
         self.cached_bindless_heap = None;
         self.clear_exact_pending.clear();
+        self.learned_rt_extents.clear();
+        self.learned_rt_unsafe.clear();
+        self.learned_rt_epoch = self.learned_rt_epoch.wrapping_add(1);
         self.last_rt_zeta = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();

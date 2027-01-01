@@ -738,8 +738,53 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         Ok(resolved)
     }
 
+    /// Writes `arg` to `method` and returns a [`RegUndoEntry`] only when either the active
+    /// register or shadow slot actually changed (`EXP14`: drops unchanged macro state writes
+    /// before touching the dirty bitmap or undo log).
+    #[inline]
+    pub(crate) fn save_undo_and_write_if_changed(
+        &mut self,
+        method: u16,
+        arg: u32,
+    ) -> Result<Option<RegUndoEntry>, MaxwellFrontError> {
+        let idx = usize::from(method);
+        let Some(shadow_slot) = self.shadow.get_mut(idx) else {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds",
+            ));
+        };
+        let Some(reg_slot) = self.regs.get_mut(idx) else {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds",
+            ));
+        };
+        let prev_reg = *reg_slot;
+        let prev_shadow = *shadow_slot;
+        let (new_shadow, resolved) = match self.shadow_control {
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => (arg, arg),
+            ShadowRamControl::Passthrough => (prev_shadow, arg),
+            ShadowRamControl::Replay => (prev_shadow, prev_shadow),
+        };
+        if prev_reg == resolved && prev_shadow == new_shadow {
+            return Ok(None);
+        }
+        let was_dirty = self.changes.dirty.is_dirty(idx);
+        *shadow_slot = new_shadow;
+        if prev_reg != resolved {
+            self.changes.note(idx, prev_reg, resolved);
+            *reg_slot = resolved;
+        }
+        Ok(Some(RegUndoEntry {
+            idx,
+            reg: prev_reg,
+            shadow: prev_shadow,
+            was_dirty,
+        }))
+    }
+
     /// Saves a [`RegUndoEntry`] and writes `arg` to `method` in one indexed lookup for macro
     /// replay fast paths.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn save_undo_and_write(
         &mut self,

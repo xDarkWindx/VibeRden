@@ -9254,7 +9254,7 @@ struct CliFrontReadBridge<'a, 'h, 'g> {
     back_tx: &'a std::sync::mpsc::SyncSender<BackStageMsg>,
     back_recycle: &'a Mutex<SharedBackRecycle>,
     progress: &'a BackStageProgress,
-    data_consumed: &'a std::sync::atomic::AtomicU64,
+    data_consumed: &'a BackStageProgress,
     front_land_requests: u64,
 }
 
@@ -9406,11 +9406,15 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
     }
 
     fn data_consumed_seq(&self) -> u64 {
-        self.data_consumed.load(Ordering::Acquire)
+        self.data_consumed.consumed_seq()
     }
 
     fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
         self.progress.wait_for(target_seq)
+    }
+
+    fn wait_for_data_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+        self.data_consumed.wait_for(target_seq)
     }
 
     fn read_render_condition(&mut self) -> Result<bool, GpuExecError> {
@@ -10178,6 +10182,21 @@ impl BatchedImageOp {
             Self::DataError { .. } => 0,
         }
     }
+
+    #[inline]
+    fn may_touch_resident_surfaces(&self) -> bool {
+        match self {
+            Self::Op(op) => op.may_touch_resident_surfaces(),
+            Self::DmaCopy { .. } | Self::DmaClear { .. } => true,
+            Self::SemaphoreRelease { .. }
+            | Self::ComputeSemaphoreRelease { .. }
+            | Self::ReportReleaseWake { .. }
+            | Self::SyncpointIncrement { .. }
+            | Self::ReleaseListSlot { .. }
+            | Self::PruneFence { .. }
+            | Self::DataError { .. } => false,
+        }
+    }
 }
 
 struct ImageStageOpBatch {
@@ -10264,6 +10283,10 @@ struct UnsentImageOps {
     tx: std::sync::mpsc::SyncSender<ImageStageMsg>,
     ret_rx: std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
     last_sent_op: Arc<std::sync::atomic::AtomicU64>,
+    /// Highest `op_seq` of any emitted op that may read, write, or hand over resident surfaces
+    /// on `ImageStage` (monotonic across the `DataStage` thread; avoids waiting behind pure-SSBO
+    /// compute dispatches, reports, and syncpoints in `forget_leftovers_synced` / `land_surf`).
+    last_surface_op: std::rc::Rc<std::cell::Cell<u64>>,
     /// Of the batch that `DataStage` works on.
     as_view: Option<Arc<OwnedNvGpuAsView>>,
     gpu_ticks: u64,
@@ -10283,6 +10306,7 @@ impl UnsentImageOps {
             tx,
             ret_rx,
             last_sent_op,
+            last_surface_op: std::rc::Rc::new(std::cell::Cell::new(0)),
             as_view: None,
             gpu_ticks: 0,
             ops: Vec::with_capacity(IMAGE_BATCH_LIMIT),
@@ -10294,8 +10318,16 @@ impl UnsentImageOps {
         unsent
     }
 
+    fn last_surface_op_cell(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
+        std::rc::Rc::clone(&self.last_surface_op)
+    }
+
     fn push(&mut self, op: BatchedImageOp) {
-        self.max_op_seq = self.max_op_seq.max(op.op_seq());
+        let seq = op.op_seq();
+        self.max_op_seq = self.max_op_seq.max(seq);
+        if op.may_touch_resident_surfaces() && seq > self.last_surface_op.get() {
+            self.last_surface_op.set(seq);
+        }
         self.ops.push(op);
     }
 
@@ -11183,6 +11215,7 @@ struct DataGpuMemoryBus<'a, 'b, 't, 'h, 'g, 's> {
     commands_run: &'t RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
     current_write_op: u64,
     prev_emitted_op: u64,
+    last_surface_op: &'a std::cell::Cell<u64>,
 }
 
 impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
@@ -11380,10 +11413,12 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     }
 
     /// Forgets dirty leftover/partial surfaces overlapping `phys_ranges` in strict GPU stream
-    /// order: when an overlapping leftover exists and `ImageStage` still has earlier ops queued
-    /// or running (`prev_emitted_op > consumed_seq`), drains `ImageStage` first because discarding
-    /// a `SurfaceOrigin::Leftover` drops its entire physical extent (which may also be consumed by
-    /// an earlier `ImageStage` hand-over or texture read outside `phys_ranges`).
+    /// order: when an overlapping leftover exists and `ImageStage` still has earlier surface-
+    /// touching ops queued or running (`last_surface_op > consumed_seq`), drains `ImageStage`
+    /// only up to `last_surface_op` (skipping trailing pure-SSBO compute dispatches, reports,
+    /// and syncpoints) because discarding a `SurfaceOrigin::Leftover` drops its entire physical
+    /// extent (which may also be consumed by an earlier `ImageStage` hand-over or texture read
+    /// outside `phys_ranges`).
     fn forget_leftovers_synced(&mut self, phys_ranges: &[(u64, u64)]) -> Result<bool, GpuExecError> {
         let Some(h) = self.inner.land_handle else {
             return Ok(false);
@@ -11394,8 +11429,9 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         {
             return Ok(false);
         }
-        if self.prev_emitted_op > self.images_op_progress.consumed_seq() {
-            self.wait_images_dropping_gate(self.prev_emitted_op)?;
+        let target_surface_op = self.last_surface_op.get();
+        if target_surface_op > self.images_op_progress.consumed_seq() {
+            self.wait_images_dropping_gate(target_surface_op)?;
             if !h.overlaps_dirty_leftovers(phys_ranges) {
                 return Ok(false);
             }
@@ -11424,13 +11460,14 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let land_ssbo =
             h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(phys_ranges);
         // Before synchronously landing any dirty resident surface, catch `ImageStage` up to
-        // `prev_emitted_op`: a later queued draw/clear/hand-over on another part of the same
+        // `last_surface_op`: a later queued draw/clear/hand-over on another part of the same
         // surface may trim it into a forgettable leftover (avoiding a multi-MiB readback under
         // `image_to_buffer=forget`) or bump `producer_gen` concurrently while `PackedSurface::new`
         // packs bytes on CPU (causing `CheckProducerGen` to discard the landing and leave the
         // surface dirty).
-        if land_surf && self.prev_emitted_op > self.images_op_progress.consumed_seq() {
-            self.wait_images_dropping_gate(self.prev_emitted_op)?;
+        let target_surface_op = self.last_surface_op.get();
+        if land_surf && target_surface_op > self.images_op_progress.consumed_seq() {
+            self.wait_images_dropping_gate(target_surface_op)?;
             if check_forget_leftovers && is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
                 forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
             }
@@ -14127,7 +14164,7 @@ impl AsyncGpuPipelineBackend {
         let progress = Arc::new(BackStageProgress::new());
         let back_progress = Arc::clone(&progress);
         let front_progress = Arc::clone(&progress);
-        let data_consumed_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let data_consumed_seq = Arc::new(BackStageProgress::new());
         let back_data_consumed = Arc::clone(&data_consumed_seq);
         let front_data_consumed = Arc::clone(&data_consumed_seq);
         let back_notify = Arc::clone(&syncpoint_notify);
@@ -15195,6 +15232,9 @@ impl AsyncGpuPipelineBackend {
                 .spawn(move || {
                     let _ = pin_current_thread_to_mask(data_mask);
                     let _gpu_stage_guard = GpuStageThreadGuard::enter();
+                    let _data_disconnect_guard = BackProgressDisconnectGuard {
+                        progress: Arc::clone(&back_data_consumed),
+                    };
                     let mut persistent_guards = Vec::with_capacity(back_hosts.len());
                     for host in &back_hosts {
                         if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
@@ -15223,6 +15263,7 @@ impl AsyncGpuPipelineBackend {
                         img_ret_rx,
                         Arc::clone(&data_last_sent_op),
                     );
+                    let data_last_surface_op = unsent_image_ops.borrow().last_surface_op_cell();
 
                     let recv_back_msg = || -> Option<BackStageMsg> {
                         const BACK_RECV_SPIN_ITERS: usize = 32;
@@ -15349,6 +15390,7 @@ impl AsyncGpuPipelineBackend {
                                                 commands_run: &commands_cell,
                                                 current_write_op: 0,
                                                 prev_emitted_op: 0,
+                                                last_surface_op: &data_last_surface_op,
                                             };
                                             let mut data_sink_3d = DataMaxwell3dSink {
                                                 data: &split_data_cell,
@@ -15399,8 +15441,7 @@ impl AsyncGpuPipelineBackend {
                                                     )
                                                 {
                                                     back_constants.note_done(done);
-                                                    back_data_consumed
-                                                        .store(done, Ordering::Release);
+                                                    let _ = back_data_consumed.advance_to(done);
                                                 }
                                                 done = done.saturating_add(1);
                                                 let prev_emitted_op =
@@ -15832,7 +15873,7 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 viberden_frame_trace::point(viberden_frame_trace::Kind::DataBatchEnd, end_seq);
                                 back_constants.note_done(end_seq);
-                                back_data_consumed.store(end_seq, Ordering::Release);
+                                let _ = back_data_consumed.advance_to(end_seq);
                                 let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
                             }
                             BackStageMsg::GpuVisibleForRange {
@@ -16035,6 +16076,9 @@ impl AsyncGpuPipelineBackend {
                     let _disconnect_guard = BackProgressDisconnectGuard {
                         progress: Arc::clone(&back_progress),
                     };
+                    let _data_disconnect_guard = BackProgressDisconnectGuard {
+                        progress: Arc::clone(&back_data_consumed),
+                    };
                     let mut persistent_guards = Vec::with_capacity(back_hosts.len());
                     for host in &back_hosts {
                         if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
@@ -16205,8 +16249,7 @@ impl AsyncGpuPipelineBackend {
                                                         )
                                                     {
                                                         back_constants.note_done(done);
-                                                        back_data_consumed
-                                                            .store(done, Ordering::Release);
+                                                        let _ = back_data_consumed.advance_to(done);
                                                     }
                                                     done = done.saturating_add(1);
                                                     let _traced = viberden_frame_trace::labelled(
@@ -16273,7 +16316,7 @@ impl AsyncGpuPipelineBackend {
                                     end_seq,
                                 );
                                 back_constants.note_done(end_seq);
-                                back_data_consumed.store(end_seq, Ordering::Release);
+                                let _ = back_data_consumed.advance_to(end_seq);
                                 back_progress.advance_to(end_seq);
                                 // A full queue needs no message: the front looks after each one.
                                 if back_progress.take_told() {

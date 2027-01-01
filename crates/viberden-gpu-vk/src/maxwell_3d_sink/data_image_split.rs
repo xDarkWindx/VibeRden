@@ -271,6 +271,39 @@ impl ImageOp {
         }
     }
 
+    /// Returns `true` when executing this operation may read, write, or hand over a resident
+    /// GPU surface on `ImageStage` (false for pure-SSBO compute dispatches, reports, ZPass,
+    /// barriers, inline notifications, and metadata ops).
+    #[must_use]
+    pub fn may_touch_resident_surfaces(&self) -> bool {
+        match &self.0 {
+            ImageOpInner::ResidentDraw(_)
+            | ImageOpInner::ExactDraw { .. }
+            | ImageOpInner::ResidentClear { .. }
+            | ImageOpInner::LinearSsboClear(_)
+            | ImageOpInner::Blit2d { .. } => true,
+            ImageOpInner::ResidentCompute(slot) => slot.op.as_ref().is_none_or(|op| {
+                op.prepared.shader.as_ref().is_none_or(|(_, _, _, tr)| {
+                    !tr.resources.storage_images.is_empty()
+                        || !tr.resources.textures_2d.is_empty()
+                        || tr.resources.bindless_heap_bindings != 0
+                })
+            }),
+            ImageOpInner::Report { .. }
+            | ImageOpInner::SelectZPass { .. }
+            | ImageOpInner::ClearZPass { .. }
+            | ImageOpInner::SetGpuRenderCondition(_)
+            | ImageOpInner::ResolveGpuCond { .. }
+            | ImageOpInner::Barrier { .. }
+            | ImageOpInner::InlineCbufWritten { .. }
+            | ImageOpInner::CpuMemorySync { .. }
+            | ImageOpInner::EndSubmit { .. }
+            | ImageOpInner::WorkerPassThrough { .. }
+            | ImageOpInner::SyncDeviceCaps { .. }
+            | ImageOpInner::ReadListSlots { .. } => false,
+        }
+    }
+
     /// Returns `true` when executing this operation requires a [`GpuMemoryBus`] (and therefore
     /// `SubmitGate::run_image_commands()`). Lightweight metadata/pass-through ops return `false`.
     #[must_use]

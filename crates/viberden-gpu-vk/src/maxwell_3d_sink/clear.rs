@@ -748,17 +748,33 @@ impl ImageStage {
             } else {
                 (0, 0)
             };
-            if rect.width < orig_w && rect.height == orig_h {
+            if (rect.width < orig_w || rect.height < orig_h)
+                && rect.width <= orig_w
+                && rect.height <= orig_h
+            {
                 let color_elig = match (pre_color_key.as_ref(), rt_opt) {
                     (Some(csurf), Some(rt)) => {
                         let bpp = u64::from(csurf.key.bpp_bytes);
-                        matches!(rt.layout, Maxwell3dSurfaceLayout::BlockLinear { .. })
+                        let (is_bl, bh_rows) = match rt.layout {
+                            Maxwell3dSurfaceLayout::BlockLinear {
+                                block_height_log2, ..
+                            } => (
+                                true,
+                                8_u32
+                                    .checked_shl(u32::from(block_height_log2))
+                                    .unwrap_or(u32::MAX),
+                            ),
+                            Maxwell3dSurfaceLayout::Linear => (false, 1),
+                        };
+                        is_bl
                             && !rt.is_volume
                             && rt.depth <= 1
                             && cmd.layer == 0
                             && bpp > 0
                             && u64::from(rect.width).saturating_mul(bpp).div_ceil(64)
                                 == u64::from(orig_w).saturating_mul(bpp).div_ceil(64)
+                            && (rect.height == orig_h
+                                || rect.height.div_ceil(bh_rows) == orig_h.div_ceil(bh_rows))
                             && !self.clear_exact_unsafe.contains(&rt.address.get())
                     }
                     (None, _) => true,
@@ -767,8 +783,19 @@ impl ImageStage {
                 let zeta_elig = match (pre_zeta_key.as_ref(), zeta_opt) {
                     (Some(zsurf), Some(zeta)) => {
                         let zbpp = u64::from(zsurf.key.bpp_bytes);
+                        let (is_bl, bh_rows) = match zeta.layout {
+                            Maxwell3dSurfaceLayout::BlockLinear {
+                                block_height_log2, ..
+                            } => (
+                                true,
+                                8_u32
+                                    .checked_shl(u32::from(block_height_log2))
+                                    .unwrap_or(u32::MAX),
+                            ),
+                            Maxwell3dSurfaceLayout::Linear => (false, 1),
+                        };
                         cmd.clear_z
-                            && matches!(zeta.layout, Maxwell3dSurfaceLayout::BlockLinear { .. })
+                            && is_bl
                             && zeta.width == orig_w
                             && zeta.height == orig_h
                             && zeta.depth <= 1
@@ -776,6 +803,8 @@ impl ImageStage {
                             && zbpp > 0
                             && u64::from(rect.width).saturating_mul(zbpp).div_ceil(64)
                                 == u64::from(zeta.width).saturating_mul(zbpp).div_ceil(64)
+                            && (rect.height == orig_h
+                                || rect.height.div_ceil(bh_rows) == orig_h.div_ceil(bh_rows))
                             && !self.clear_exact_unsafe.contains(&zeta.address.get())
                     }
                     (None, _) => true,
@@ -806,34 +835,41 @@ impl ImageStage {
                         }
                         if let (Some(csurf), Some(rt)) = (pre_color_key.as_mut(), rt_opt.as_mut()) {
                             rt.width = rect.width;
+                            rt.height = rect.height;
                             csurf.key.width = rect.width;
+                            csurf.key.height = rect.height;
                             if let crate::resident_surfaces::ResidentSurfacePackingMeta::Color {
                                 rt: ref mut pack_rt,
                                 ..
                             } = csurf.packing
                             {
                                 pack_rt.width = rect.width;
+                                pack_rt.height = rect.height;
                             }
                             self.clear_exact_pending
-                                .insert(rt.address.get(), (rect.width, orig_h));
+                                .insert(rt.address.get(), (rect.width, rect.height));
                         }
                         if let (Some(zsurf), Some(zeta)) =
                             (pre_zeta_key.as_mut(), zeta_opt.as_mut())
                         {
                             zeta.width = rect.width;
+                            zeta.height = rect.height;
                             zsurf.key.width = rect.width;
+                            zsurf.key.height = rect.height;
                             if let crate::resident_surfaces::ResidentSurfacePackingMeta::DepthStencil {
                                 zeta: ref mut pack_zeta,
                                 ..
                             } = zsurf.packing
                             {
                                 pack_zeta.width = rect.width;
+                                pack_zeta.height = rect.height;
                             }
                             self.clear_exact_pending
-                                .insert(zeta.address.get(), (rect.width, orig_h));
+                                .insert(zeta.address.get(), (rect.width, rect.height));
                         }
                         is_full_rect = true;
                         target.width = rect.width;
+                        target.height = rect.height;
                     }
                 }
             }

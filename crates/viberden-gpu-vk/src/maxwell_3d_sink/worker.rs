@@ -93,7 +93,7 @@ type DrawPreambleRefs<'a> = (
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ActiveSessionKey {
     pub(super) width: u32,
-    height: u32,
+    pub(super) height: u32,
     formats: [MaxwellRtFormat; MAX_COLOR_ATTACHMENTS],
     pub(super) format_len: u8,
     /// `None` preserves the active session's current depth format (defaulting to `D32SfloatS8Uint`

@@ -5237,10 +5237,29 @@ impl WorkerState {
                         if next_ssbo_upd_idx < msgs.len()
                             && next_ssbo_upd_idx <= idx.saturating_add(MAX_HOIST_LOOKAHEAD)
                         {
-                            let in_rp = self
-                                .session
-                                .as_ref()
-                                .is_some_and(Maxwell3dVkSession::has_active_render_pass);
+                            let in_rp = self.session.as_ref().is_some_and(|s| {
+                                if !s.has_active_render_pass() {
+                                    return false;
+                                }
+                                match msgs.get(idx) {
+                                    Some(WorkerMsg::ResidentDrawAsync { req, .. }) => {
+                                        let req_rts = req
+                                            .cached_rt_zeta
+                                            .as_deref()
+                                            .map_or(req.rts.as_slice(), |c| c.rts.as_slice());
+                                        let req_zeta = req
+                                            .cached_rt_zeta
+                                            .as_deref()
+                                            .map_or(req.zeta.as_ref(), |c| c.zeta.as_ref());
+                                        !s.attachments_switch_render_pass(
+                                            req_rts,
+                                            req_zeta,
+                                            req.rasterizer_state.rasterizer_discard_enable,
+                                        )
+                                    }
+                                    _ => true,
+                                }
+                            });
                             let session_ref = self.session.as_ref();
                             hoist_batch_draw_ssbo_updates(
                                 &mut msgs,

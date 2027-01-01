@@ -454,20 +454,27 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    /// Returns `true` when no render pass is open or `req` definitely switches render targets so
-    /// flushing `pending_cb` before recording `req` breaks zero active render passes.
+    /// Returns `true` when no render pass is open or `(rts, zeta, rasterizer_discard)` definitely
+    /// switches render passes so ending the active pass or hoisting SSBO updates before this draw
+    /// breaks zero active render passes.
     #[inline]
-    fn draw_switches_render_pass(&self, req: &ResidentDrawRequest<'_>) -> bool {
+    pub(crate) fn attachments_switch_render_pass(
+        &self,
+        rts: &[Option<super::ResidentRtAttachmentReq>],
+        zeta: Option<&super::ResidentZetaAttachmentReq>,
+        rasterizer_discard: bool,
+    ) -> bool {
         if self.active_render_pass.is_none() {
             return true;
         }
         let Some(fast) = self.active_pass_fast else {
             return false;
         };
-        if req.rts.len() != usize::from(fast.rt_count) {
+        if fast.rasterizer_discard != rasterizer_discard || rts.len() != usize::from(fast.rt_count)
+        {
             return true;
         }
-        for (opt_rt, opt_fast) in req.rts.iter().zip(fast.rts.iter()) {
+        for (opt_rt, opt_fast) in rts.iter().zip(fast.rts.iter()) {
             match (opt_rt, opt_fast) {
                 (None, None) => {}
                 (Some(rt), Some((fh, ff))) => {
@@ -478,11 +485,22 @@ impl Maxwell3dVkSession {
                 _ => return true,
             }
         }
-        match (req.zeta, fast.zeta) {
+        match (zeta, fast.zeta) {
             (None, None) => false,
             (Some(z), Some((zh, _))) => z.handle.is_some_and(|h| h != zh),
             _ => true,
         }
+    }
+
+    /// Returns `true` when no render pass is open or `req` definitely switches render targets so
+    /// flushing `pending_cb` before recording `req` breaks zero active render passes.
+    #[inline]
+    fn draw_switches_render_pass(&self, req: &ResidentDrawRequest<'_>) -> bool {
+        self.attachments_switch_render_pass(
+            req.rts,
+            req.zeta,
+            req.desc.rasterizer_state.rasterizer_discard_enable,
+        )
     }
 
     pub(crate) fn execute_resident_draw(

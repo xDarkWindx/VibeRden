@@ -2033,6 +2033,13 @@ ficam para a próxima passada do relógio (`VideoWait::poll_ahead`). `Flush`, `S
 (`VideoCell::quiesce`, um quadro no máximo), então nada de antes delas é publicado depois. Erro de decodificação sai na chamada
 seguinte. Só com `cpu_threading=multicore`. Ocarina, abertura e título na RTX 5060 Ti: de 28–38 para 60 FPS.
 
+No Switch 1 o mesmo modo tira da chamada o `Submit` do NVDEC e do VIC (`nvdrv/host1x_ahead.rs`): a chamada confere os comandos,
+entrega os valores das fences e volta; uma thread executa os `Submit` de todos os canais na ordem do jogo e alcança as fences,
+também quando um comando falha (contado em `nvdec_errors`/`vic_errors`) ou o canal fechou antes. Só com a GPU em thread própria
+(`gpu_threading=split`). Um save state espera a fila esvaziar (`stand_still`). Dentro da chamada, a decodificação segurava o núcleo
+do guest metade do tempo no OnePlus 7, e o filme de abertura de *Link's Awakening* travava: as threads dele dividem esse núcleo,
+e uma fila de 128 mensagens do jogo enchia. Medido: trava em 2 de 2 com `call`, toca em 5 de 5 com `ahead`.
+
 As regras nasceram de defeitos que o `Vibeden` corrigiu um codec e um jogo por vez (`21064159`, `db1bbf87`, `e75ce0c2`,
 `141643e8`, `1207e2b7`, `8a5a9c61`, `e8674d5d`):
 

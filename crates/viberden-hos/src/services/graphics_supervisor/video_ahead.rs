@@ -31,6 +31,10 @@ const BLOCKED_LOOK: Duration = Duration::from_millis(2);
 pub trait VideoFrameSink: Send + Sync + fmt::Debug {
     /// Writes the bytes of an image; `false` when the guest no longer maps all of it.
     fn write_frame(&self, address: GuestVAddr, bytes: &[u8]) -> bool;
+
+    /// Reads what a decoder of the console fetches by itself; `false` when the guest does not map
+    /// all of it.
+    fn read(&self, address: GuestVAddr, bytes: &mut [u8]) -> bool;
 }
 
 /// A session with what its threads and the calls of the guest wait on.

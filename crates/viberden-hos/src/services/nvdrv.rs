@@ -10,6 +10,8 @@
 //! - `/dev/nvhost-gpu` (groups `0x00`, `'H'` = `0x48`, `'G'` = `0x47`)
 //! - `/dev/nvhost-nvdec`, `/dev/nvhost-nvdec1`, `/dev/nvhost-vic` (groups `0x00`, `'H'` = `0x48`)
 
+mod host1x_ahead;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -22,6 +24,7 @@ use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 use viberden_types::{GuestVAddr, KernelObjectHandle, WriterId};
 use viberden_video_core::host1x::{Host1xMemory, Host1xVideoEngine, Host1xVideoError};
 
+use self::host1x_ahead::{Host1xAhead, Host1xJob, Host1xQueue};
 use crate::guest_report::NvdrvCallEvent;
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC,
@@ -2105,29 +2108,34 @@ struct Host1xGuestMemory<'a> {
     iova_map: &'a BTreeMap<u32, (u32, u64)>,
 }
 
-impl Host1xGuestMemory<'_> {
-    fn translate_chunk(&self, iova: u64, len: usize) -> Option<(GuestVAddr, usize)> {
-        if len == 0 {
-            return None;
-        }
-        let iova32 = u32::try_from(iova).ok()?;
-        let (&base, &(size, guest_va)) = self.iova_map.range(..=iova32).next_back()?;
-        if guest_va == 0 {
-            return None;
-        }
-        let rel = iova32.checked_sub(base)?;
-        if rel >= size {
-            return None;
-        }
-        let avail = usize::try_from(size.saturating_sub(rel)).ok()?;
-        let chunk = avail.min(len);
-        let va = guest_va.checked_add(u64::from(rel))?;
-        Some((GuestVAddr::new(va), chunk))
+/// Where the buffer that has `iova` is in guest memory, and how much of `len` it holds from there.
+fn translate_iova(
+    iova_map: &BTreeMap<u32, (u32, u64)>,
+    iova: u64,
+    len: usize,
+) -> Option<(GuestVAddr, usize)> {
+    if len == 0 {
+        return None;
     }
+    let iova32 = u32::try_from(iova).ok()?;
+    let (&base, &(size, guest_va)) = iova_map.range(..=iova32).next_back()?;
+    if guest_va == 0 {
+        return None;
+    }
+    let rel = iova32.checked_sub(base)?;
+    if rel >= size {
+        return None;
+    }
+    let avail = usize::try_from(size.saturating_sub(rel)).ok()?;
+    let chunk = avail.min(len);
+    let va = guest_va.checked_add(u64::from(rel))?;
+    Some((GuestVAddr::new(va), chunk))
+}
 
+impl Host1xGuestMemory<'_> {
     fn read_iova_inner(&mut self, mut iova: u64, mut dst: &mut [u8]) -> bool {
         while !dst.is_empty() {
-            let Some((va, chunk)) = self.translate_chunk(iova, dst.len()) else {
+            let Some((va, chunk)) = translate_iova(self.iova_map, iova, dst.len()) else {
                 return false;
             };
             let (head, tail) = dst.split_at_mut(chunk);
@@ -2145,7 +2153,7 @@ impl Host1xGuestMemory<'_> {
 
     fn write_iova_inner(&mut self, mut iova: u64, mut src: &[u8]) -> bool {
         while !src.is_empty() {
-            let Some((va, chunk)) = self.translate_chunk(iova, src.len()) else {
+            let Some((va, chunk)) = translate_iova(self.iova_map, iova, src.len()) else {
                 return false;
             };
             let (head, tail) = src.split_at(chunk);
@@ -2236,6 +2244,12 @@ impl PendingMultimediaSubmit {
         }
 
         // 2. Snapshot IOVA map, validate all command streams, and determine execution engine.
+        let queue = (self.nvdrv_state.lock())
+            .ok()
+            .and_then(|mut st| st.host1x_queue(&self.nvdrv_state));
+        if let Some(queue) = &queue {
+            queue.wait_for_room();
+        }
         let (kind, initial_method0, final_class, ops, iova_map, host1x_engine) = {
             let Ok(mut st) = self.nvdrv_state.lock() else {
                 return (NvResult::InvalidState, self.out_template.clone());
@@ -2292,6 +2306,11 @@ impl PendingMultimediaSubmit {
             } else {
                 st.host1x_video.as_ref().map(Arc::clone)
             };
+            if engine.is_some()
+                && let Some(queue) = &queue
+            {
+                return st.queue_multimedia(self, queue, (kind, sim_class), all_ops, iova_map);
+            }
             (kind, initial_method0, sim_class, all_ops, iova_map, engine)
         };
 
@@ -2308,71 +2327,24 @@ impl PendingMultimediaSubmit {
         let mut inc_syncpts: Vec<u32> = Vec::new();
         let mut exec_count = 0u64;
         let mut final_method0 = initial_method0;
-        let mut control_payload = 0u32;
 
         if let Some(engine_arc) = host1x_engine {
-            let Ok(mut engine) = engine_arc.lock() else {
-                return (NvResult::InvalidState, self.out_template.clone());
-            };
-            for (class_id, method, arg) in ops {
-                if class_id == HOST1X_CLASS_CONTROL {
-                    match method {
-                        CONTROL_METHOD_LOAD_SYNCPT_PAYLOAD_32 => {
-                            control_payload = arg;
-                        }
-                        CONTROL_METHOD_WAIT_SYNCPT => {
-                            let sp_id = (arg >> 24) & 0xFF;
-                            let thresh = arg & 0x00FF_FFFF;
-                            self.wait_for_syncpoint(sp_id, thresh);
-                        }
-                        CONTROL_METHOD_WAIT_SYNCPT_32 => {
-                            let sp_id = arg & 0xFF;
-                            self.wait_for_syncpoint(sp_id, control_payload);
-                        }
-                        CONTROL_METHOD_INC_SYNCPT => {
-                            inc_syncpts.push(arg & 0xFF);
-                        }
-                        _ => {}
-                    }
-                    continue;
+            let outcome = execute_host1x_ops(
+                &self.nvdrv_state,
+                &engine_arc,
+                (self.fd, kind, initial_method0),
+                &ops,
+                &mut mem,
+            );
+            if outcome.failed {
+                if let Ok(mut st) = self.nvdrv_state.lock() {
+                    st.count_multimedia(kind, &outcome);
                 }
-                match method {
-                    THI_METHOD_INC_SYNCPT => {
-                        inc_syncpts.push(arg & 0xFF);
-                    }
-                    THI_METHOD_SET_METHOD0 => {
-                        final_method0 = arg;
-                    }
-                    THI_METHOD_SET_METHOD1 => {
-                        let res = if kind.is_nvdec() {
-                            engine.write_nvdec_method(self.fd, final_method0, arg, &mut mem)
-                        } else {
-                            engine.write_vic_method(self.fd, final_method0, arg, &mut mem)
-                        };
-                        if let Ok(executed) = res {
-                            if executed {
-                                exec_count = exec_count.saturating_add(1);
-                            }
-                        } else {
-                            drop(engine);
-                            if let Ok(mut st) = self.nvdrv_state.lock() {
-                                if kind.is_nvdec() {
-                                    st.nvdec_submits = st
-                                        .nvdec_submits
-                                        .saturating_add(exec_count)
-                                        .saturating_add(1);
-                                    st.nvdec_errors = st.nvdec_errors.saturating_add(1);
-                                } else {
-                                    st.vic_submits = st.vic_submits.saturating_add(exec_count);
-                                    st.vic_errors = st.vic_errors.saturating_add(1);
-                                }
-                            }
-                            return (NvResult::NotSupported, self.out_template.clone());
-                        }
-                    }
-                    _ => {}
-                }
+                return (NvResult::NotSupported, self.out_template.clone());
             }
+            inc_syncpts = outcome.inc_syncpts;
+            exec_count = outcome.executed;
+            final_method0 = outcome.method0;
         } else {
             let Ok(mut st) = self.nvdrv_state.lock() else {
                 return (NvResult::InvalidState, self.out_template.clone());
@@ -2434,30 +2406,97 @@ impl PendingMultimediaSubmit {
         st.syncpoint_notify.bump_and_notify();
         (NvResult::Success, out_copy)
     }
+}
 
-    fn wait_for_syncpoint(&self, syncpt_id: u32, thresh: u32) {
-        let deadline = super::deadline_after(Duration::from_millis(200));
-        loop {
-            let (notify, seen_gen) = {
-                let Ok(st) = self.nvdrv_state.lock() else {
-                    return;
-                };
-                let done = st.syncpoints.slot(syncpt_id).is_none_or(|slot| {
-                    !slot.allocated || slot.min_val.wrapping_sub(thresh).cast_signed() >= 0
-                });
-                if done || !st.gpu_backend_is_async {
-                    return;
+/// What executing the commands of a Host1x submit left.
+#[derive(Debug, Default)]
+struct Host1xOutcome {
+    /// Syncpoints that the commands increment.
+    inc_syncpts: Vec<u32>,
+    /// Pictures decoded or composed.
+    executed: u64,
+    /// The method that the channel has selected by now.
+    method0: u32,
+    /// A command failed, and those after it did not run.
+    failed: bool,
+}
+
+/// Executes the commands of a submit to the channel `(fd, kind, selected method)`. Holds no lock
+/// while it waits for a syncpoint, which another submit may have to reach.
+fn execute_host1x_ops(
+    nvdrv: &Mutex<NvDrvState>,
+    engine: &Mutex<Host1xVideoEngine>,
+    (fd, kind, method0): (i32, MultimediaDeviceKind, u32),
+    ops: &[(u32, u32, u32)],
+    mem: &mut dyn Host1xMemory,
+) -> Host1xOutcome {
+    let mut out = Host1xOutcome {
+        method0,
+        ..Host1xOutcome::default()
+    };
+    let mut control_payload = 0u32;
+    for &(class_id, method, arg) in ops {
+        if class_id == HOST1X_CLASS_CONTROL {
+            match method {
+                CONTROL_METHOD_LOAD_SYNCPT_PAYLOAD_32 => control_payload = arg,
+                CONTROL_METHOD_WAIT_SYNCPT => {
+                    wait_for_host1x_syncpoint(nvdrv, (arg >> 24) & 0xFF, arg & 0x00FF_FFFF);
                 }
-                let notify = Arc::clone(&st.syncpoint_notify);
-                let g = notify.generation();
-                (notify, g)
+                CONTROL_METHOD_WAIT_SYNCPT_32 => {
+                    wait_for_host1x_syncpoint(nvdrv, arg & 0xFF, control_payload);
+                }
+                CONTROL_METHOD_INC_SYNCPT => out.inc_syncpts.push(arg & 0xFF),
+                _ => {}
+            }
+            continue;
+        }
+        match method {
+            THI_METHOD_INC_SYNCPT => out.inc_syncpts.push(arg & 0xFF),
+            THI_METHOD_SET_METHOD0 => out.method0 = arg,
+            THI_METHOD_SET_METHOD1 => {
+                let executed = engine.lock().is_ok_and(|mut engine| {
+                    let done = if kind.is_nvdec() {
+                        engine.write_nvdec_method(fd, out.method0, arg, mem)
+                    } else {
+                        engine.write_vic_method(fd, out.method0, arg, mem)
+                    };
+                    out.failed = done.is_err();
+                    done == Ok(true)
+                });
+                if out.failed {
+                    return out;
+                }
+                out.executed = out.executed.saturating_add(u64::from(executed));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Waits for a syncpoint that the commands of a submit name.
+fn wait_for_host1x_syncpoint(nvdrv: &Mutex<NvDrvState>, syncpt_id: u32, thresh: u32) {
+    let deadline = super::deadline_after(Duration::from_millis(200));
+    loop {
+        let (notify, seen_gen) = {
+            let Ok(st) = nvdrv.lock() else {
+                return;
             };
-            let now = Instant::now();
-            if now >= deadline {
+            let done = st.syncpoints.slot(syncpt_id).is_none_or(|slot| {
+                !slot.allocated || slot.min_val.wrapping_sub(thresh).cast_signed() >= 0
+            });
+            if done || !st.gpu_backend_is_async {
                 return;
             }
-            let _ = notify.wait_for_change(seen_gen, Some(deadline.saturating_duration_since(now)));
+            let notify = Arc::clone(&st.syncpoint_notify);
+            let g = notify.generation();
+            (notify, g)
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return;
         }
+        let _ = notify.wait_for_change(seen_gen, Some(deadline.saturating_duration_since(now)));
     }
 }
 
@@ -3043,6 +3082,8 @@ pub struct NvDrvState {
     custom_vic_sink: bool,
     #[state(skip, reason = "none is open at a cut")]
     host1x_video: Option<Arc<Mutex<Host1xVideoEngine>>>,
+    #[state(skip, reason = "belongs to the session, and has nothing to do at a cut")]
+    host1x_ahead: Option<Host1xAhead>,
     host1x_iova: Host1xIovaSpace,
     #[state(skip, reason = "only a report")]
     nvdec_submits: u64,
@@ -3148,6 +3189,7 @@ impl NvDrvState {
             custom_nvdec_sink: false,
             custom_vic_sink: false,
             host1x_video: None,
+            host1x_ahead: None,
             host1x_iova: Host1xIovaSpace::new(),
             nvdec_submits: 0,
             vic_submits: 0,
@@ -3472,7 +3514,10 @@ impl NvDrvState {
             _ => None,
         };
         self.open_fds.insert(fd, device);
-        if let (Some(kind), Some(hv)) = (mm_opened, self.host1x_video.as_ref())
+        // The thread beside the guest may hold the engine for long, and opens a channel by itself
+        // with the first command.
+        if self.host1x_ahead.is_none()
+            && let (Some(kind), Some(hv)) = (mm_opened, self.host1x_video.as_ref())
             && let Ok(mut engine) = hv.lock()
         {
             if kind.is_nvdec() {
@@ -3534,7 +3579,9 @@ impl NvDrvState {
                     let alive = self.nvmap.get(handle).is_some();
                     self.host1x_iova.release_handle(handle, alive);
                 }
-                if let Some(hv) = self.host1x_video.as_ref()
+                if let Some(queue) = self.host1x_ahead.as_ref().and_then(Host1xAhead::queue) {
+                    queue.close(fd, mm.kind);
+                } else if let Some(hv) = self.host1x_video.as_ref()
                     && let Ok(mut engine) = hv.lock()
                 {
                     if mm.kind.is_nvdec() {
@@ -6958,24 +7005,142 @@ impl NvDrvState {
         fence_off: usize,
         out_copy: &mut [u8],
     ) {
+        let fences = self.reserve_multimedia_fences(syncpt_incrs, fence_off, out_copy);
+        self.reach_multimedia_fences(&fences, cmdbuf_inc_syncpts);
+    }
+
+    /// Hands out the values that stand for the end of a submit, and returns them by syncpoint.
+    fn reserve_multimedia_fences(
+        &mut self,
+        syncpt_incrs: &[(u32, u32)],
+        fence_off: usize,
+        out_copy: &mut [u8],
+    ) -> Vec<(u32, u32)> {
+        let mut fences = Vec::with_capacity(syncpt_incrs.len());
         for (idx, &(id, increments)) in syncpt_incrs.iter().enumerate() {
             let thresh = self.syncpoints.reserve(id, increments).unwrap_or(0);
             let dst_off = fence_off.saturating_add(idx.saturating_mul(4));
             if let Some(slot) = out_copy.get_mut(dst_off..dst_off.saturating_add(4)) {
                 slot.copy_from_slice(&thresh.to_le_bytes());
             }
+            fences.push((id, thresh));
         }
+        fences
+    }
+
+    /// The submit that `fences` were handed out for is done.
+    fn reach_multimedia_fences(&mut self, fences: &[(u32, u32)], cmdbuf_inc_syncpts: &[u32]) {
         for &sp_id in cmdbuf_inc_syncpts {
             let _ = self.syncpoints.complete(sp_id, 1);
         }
-        for &(id, _) in syncpt_incrs {
+        for &(id, thresh) in fences {
             if let Some(slot) = self.syncpoints.slot(id) {
-                let behind = slot.max_val.wrapping_sub(slot.min_val);
+                let behind = thresh.wrapping_sub(slot.min_val);
                 if behind.cast_signed() > 0 {
                     let _ = self.syncpoints.complete(id, behind);
                 }
             }
         }
+    }
+
+    /// Hands out the fences of `submit` and leaves its commands to the thread of `queue`. Under one
+    /// lock, so that the values rise in the order of the queue.
+    fn queue_multimedia(
+        &mut self,
+        submit: &PendingMultimediaSubmit,
+        queue: &Host1xQueue,
+        (kind, final_class): (MultimediaDeviceKind, u32),
+        ops: Vec<(u32, u32, u32)>,
+        iova_map: BTreeMap<u32, (u32, u64)>,
+    ) -> (NvResult, Vec<u8>) {
+        let mut out_copy = submit.out_template.clone();
+        let fences =
+            self.reserve_multimedia_fences(&submit.syncpt_incrs, submit.fence_off, &mut out_copy);
+        let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&submit.fd) else {
+            return (NvResult::FileNotFound, out_copy);
+        };
+        let method0 = mm.thi_method_0;
+        let last_selected = ops.iter().rev().find(|&&(class, method, _)| {
+            class != HOST1X_CLASS_CONTROL && method == THI_METHOD_SET_METHOD0
+        });
+        mm.thi_method_0 = last_selected.map_or(method0, |&(_, _, arg)| arg);
+        mm.current_class = final_class;
+        mm.submit_count = mm.submit_count.saturating_add(1);
+        let job = Host1xJob {
+            fd: submit.fd,
+            kind,
+            channel_syncpoint: mm.channel_syncpoint,
+            method0,
+            ops,
+            iova_map,
+            fences,
+        };
+        if queue.push(job) {
+            (NvResult::Success, out_copy)
+        } else {
+            (NvResult::InvalidState, out_copy)
+        }
+    }
+
+    fn count_multimedia(&mut self, kind: MultimediaDeviceKind, outcome: &Host1xOutcome) {
+        let failed = u64::from(outcome.failed);
+        if kind.is_nvdec() {
+            // A decode that fails is a submit as well.
+            self.nvdec_submits = (self.nvdec_submits)
+                .saturating_add(outcome.executed)
+                .saturating_add(failed);
+            self.nvdec_errors = self.nvdec_errors.saturating_add(failed);
+        } else {
+            self.vic_submits = self.vic_submits.saturating_add(outcome.executed);
+            self.vic_errors = self.vic_errors.saturating_add(failed);
+        }
+    }
+
+    /// Ends a submit that was executed beside the guest, or left out (`None`). Its fences are
+    /// reached either way, as the console recovers a channel whose commands failed: the guest has
+    /// gone on and waits for them.
+    fn finish_multimedia(&mut self, job: &Host1xJob, outcome: Option<&Host1xOutcome>) {
+        let none = Host1xOutcome::default();
+        let outcome = outcome.unwrap_or(&none);
+        self.count_multimedia(job.kind, outcome);
+        if self.open_fds.contains_key(&job.fd) {
+            self.reach_multimedia_fences(&job.fences, &outcome.inc_syncpts);
+            return;
+        }
+        // The syncpoint of a closed channel belongs to nobody, or to somebody else by now.
+        let is_left = |id: u32| id != job.channel_syncpoint;
+        let fences: Vec<_> = (job.fences.iter().copied())
+            .filter(|&(id, _)| is_left(id))
+            .collect();
+        let inc: Vec<_> = (outcome.inc_syncpts.iter().copied())
+            .filter(|&id| is_left(id))
+            .collect();
+        self.reach_multimedia_fences(&fences, &inc);
+    }
+
+    /// The thread that executes Host1x submits beside the guest, `None` if they run within the
+    /// call. `own` is this state.
+    fn host1x_queue(&mut self, own: &Arc<Mutex<Self>>) -> Option<Host1xQueue> {
+        if self.host1x_ahead.is_none() {
+            let engine = self.host1x_video.as_ref().map(Arc::clone)?;
+            let memory = self.video_frame_sink()?;
+            if !self.gpu_backend_is_async {
+                return None;
+            }
+            self.host1x_ahead = Host1xAhead::start(
+                Arc::downgrade(own),
+                engine,
+                memory,
+                Arc::clone(&self.syncpoint_notify),
+            );
+        }
+        self.host1x_ahead.as_ref()?.queue().cloned()
+    }
+
+    /// Takes the thread that decodes movies beside the guest. To be dropped without the lock of
+    /// this state.
+    pub const fn take_host1x_ahead(&mut self) -> Option<Host1xAhead> {
+        self.host1x_ahead.take()
     }
 
     fn mm_submit_gpfifo(
@@ -8231,6 +8396,16 @@ impl ServiceHandler for NvDrvService {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
+        }
+    }
+
+    fn stand_still(&self, still: bool) {
+        let queue = (self.lock_state().host1x_ahead.as_ref())
+            .and_then(Host1xAhead::queue)
+            .filter(|_| still)
+            .cloned();
+        if let Some(queue) = queue {
+            queue.finish();
         }
     }
 

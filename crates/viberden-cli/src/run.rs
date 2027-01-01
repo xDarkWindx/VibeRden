@@ -17616,11 +17616,26 @@ impl viberden_hos::services::VideoFrameSink for VideoMemory {
             .open_producer_view(VIDEO_WRITER_ID)
             .is_ok_and(|mut view| view.write_bytes(address, VIDEO_WRITER_ID, bytes).is_ok())
     }
+
+    fn read(&self, address: GuestVAddr, bytes: &mut [u8]) -> bool {
+        let _one_view = self
+            .one_view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.host
+            .open_producer_view(VIDEO_WRITER_ID)
+            .is_ok_and(|mut view| view.read_bytes(address, bytes).is_ok())
+    }
 }
 
 /// Detaches the GPU backend from `nvdrv_state` so its `Drop` runs strictly outside
 /// `Mutex<NvDrvState>` (required when `gpu_threading=split` joins the puller thread).
 fn detach_gpu_backend_from_nvdrv(nvdrv_state: &Arc<Mutex<NvDrvState>>) {
+    // It waits for the GPU and for the driver, so it ends before both and without the lock.
+    let video = (nvdrv_state.lock())
+        .ok()
+        .and_then(|mut guard| guard.take_host1x_ahead());
+    drop(video);
     let backend = nvdrv_state
         .lock()
         .ok()

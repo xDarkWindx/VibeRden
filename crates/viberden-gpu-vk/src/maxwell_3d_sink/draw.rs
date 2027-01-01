@@ -2352,20 +2352,28 @@ impl ImageStage {
                 continue;
             }
             tex_loop_mutated_bus = true;
-            // 2-strike admission filter: only capture & allocate a `StageTexBankMemo` entry once a
-            // `(shader_key, stage_handles)` pair has been seen at least twice, while strike-1
-            // misses use the 1..=4-slot delta-patch fast path below.
+            // 4-strike admission filter (2-bit count packed in the low bits of `bank_seen`): only
+            // capture & allocate a full `StageTexBankMemo` entry once a `(shader_key, stage_handles)`
+            // pair has been seen at least 4 times, so transient rotating per-frame descriptors stay
+            // on the fast 1..=4-slot delta-patch path instead of thrashing the 65k-entry memo table.
             let admit_memo = if let Some(mh) = stage_memo_hash {
                 if bank_memo.contains_key(&mh) {
                     true
                 } else {
-                    let tag = mh.max(1);
+                    let tag = ((mh >> 2).max(1)) << 2;
                     let idx = usize::try_from(mh & 65_535).unwrap_or(0);
                     if let Some(slot) = bank_seen.get_mut(idx) {
-                        if *slot == tag {
-                            true
+                        let cur = *slot;
+                        if (cur & !3) == tag {
+                            let count = cur & 3;
+                            if count >= 3 {
+                                true
+                            } else {
+                                *slot = tag | (count + 1);
+                                false
+                            }
                         } else {
-                            *slot = tag;
+                            *slot = tag | 1;
                             false
                         }
                     } else {
@@ -2376,19 +2384,19 @@ impl ImageStage {
                 false
             };
             // 1..=4-slot delta-patch fast path: on non-admitted misses for multi-texture stages
-            // (>= 4 bindings) whose handles differ from one of the shader's 4 most recent valid
+            // (>= 2 bindings) whose handles differ from one of the shader's 4 most recent valid
             // `StageTexBankMemo` entries in <= 4 slots (and <= half the bindings), reuse all
             // unchanged slots in O(1) and fetch ONLY the changed bindings.
             if !admit_memo
                 && !is_verify_mode
-                && bindings.len() >= 4
+                && bindings.len() >= 2
                 && stage_handles.len() == bindings.len()
                 && use_snap_map_tex
                 && let (Some(sk), Some(mapping_counts), Some(cg)) =
                     (shader_key_opt, mapping_counts, cur_global_tex)
                 && let Some(&prev_mhs) = last_memo.get(sk)
             {
-                let max_diff = (bindings.len() / 2).clamp(2, 4);
+                let max_diff = (bindings.len() / 2).clamp(1, 4);
                 let mut delta_patch: Option<([usize; 4], usize)> = None;
                 for prev_mh in prev_mhs {
                     if prev_mh == 0 {

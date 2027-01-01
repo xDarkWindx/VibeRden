@@ -1041,6 +1041,23 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                         rctx.active_write_ranges,
                                     );
                                     if is_feedback || copy_extent.is_some() {
+                                        if let Some((cw, ch)) = *copy_extent
+                                            && let Some(&(fp, _)) = surface_key.phys_ranges.first()
+                                            && (cw < surface_key.width || ch < surface_key.height)
+                                            && super::resident_textures::is_same_block_linear_footprint(
+                                                surface_key,
+                                                cw,
+                                                ch,
+                                            )
+                                        {
+                                            rctx.out_learned_extents.push((
+                                                fp,
+                                                surface_key.width,
+                                                surface_key.height,
+                                                cw,
+                                                ch,
+                                            ));
+                                        }
                                         rctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
                                         ResidentTexSource::FeedbackCopy {
                                             handle: *handle,

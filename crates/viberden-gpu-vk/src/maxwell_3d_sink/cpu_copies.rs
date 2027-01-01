@@ -457,10 +457,7 @@ impl WorkerState {
                     self.cpu_copies.put(image_id, written, None);
                 }
                 if let Some(Err(err)) = failed {
-                    self.async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get_or_insert_with(|| err.to_string());
+                    self.async_error.record(|| err.to_string());
                 }
             }
         }

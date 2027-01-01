@@ -713,6 +713,10 @@ pub(crate) struct ResidentSsboBuffers {
     /// 256-slot direct-mapped L1 cache `(content_id, vk::Buffer, size_bytes)` fronting
     /// `self.buffers` for both resident SSBOs and geometry buffers.
     geom_buf_cache: GeomBufDirectCache,
+    /// 16-slot batch-local memo `(content_id, start_off, end_off, vk::Buffer)` skipping both
+    /// `geom_buf_cache` lookup and `main_buf_usage.mark_range` on repeated VB/IB bindings inside
+    /// the same command buffer batch.
+    geom_batch_memo: [(u64, u64, u64, vk::Buffer); 16],
     /// Reusable `HOST_CACHED` staging buffer for DMA readbacks of `DEVICE_LOCAL` dirty SSBOs.
     readback_staging: Option<VkBufferEntry>,
     /// Non-blocking eager readback copies already submitted on the GPU for history-predicted SSBOs.
@@ -864,6 +868,7 @@ impl ResidentSsboBuffers {
         self.main_buf_usage.clear();
         self.main_buf_writes.clear();
         self.upload_buf_usage.clear();
+        self.geom_batch_memo = [(0, 0, 0, vk::Buffer::null()); 16];
         self.draw_ssbo_dirty = true;
         self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
     }
@@ -1079,6 +1084,11 @@ impl ResidentSsboBuffers {
                     self.draw_ssbo_dirty = true;
                     self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
                     self.geom_buf_cache.invalidate(*content_id);
+                    for m in &mut self.geom_batch_memo {
+                        if m.0 == *content_id {
+                            m.0 = 0;
+                        }
+                    }
                     self.drop_early_copy(*content_id, transient);
                     if let Some(removed) = self.buffers.remove(content_id) {
                         self.total_bytes =
@@ -1094,6 +1104,11 @@ impl ResidentSsboBuffers {
                     self.draw_ssbo_dirty = true;
                     self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
                     self.geom_buf_cache.invalidate(*content_id);
+                    for m in &mut self.geom_batch_memo {
+                        if m.0 == *content_id {
+                            m.0 = 0;
+                        }
+                    }
                     self.drop_early_copy(*content_id, transient);
                     if let Some(prev) = self.buffers.remove(content_id) {
                         self.total_bytes = self.total_bytes.saturating_sub(prev.entry.size_bytes);
@@ -1378,9 +1393,17 @@ impl ResidentSsboBuffers {
         size_bytes: u64,
     ) -> Option<(vk::Buffer, u64, u64)> {
         let end = offset.checked_add(size_bytes)?;
+        let slot_idx = ((content_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (offset >> 10)) >> 60)
+            as usize
+            & 15;
+        let memo = self.geom_batch_memo[slot_idx];
+        if memo.0 == content_id && content_id != 0 && memo.1 <= offset && memo.2 >= end {
+            return Some((memo.3, offset, size_bytes));
+        }
         if let Some((buf, cap)) = self.geom_buf_cache.get(content_id) {
             if cap >= end {
                 self.main_buf_usage.mark_range(buf, offset, end);
+                self.geom_batch_memo[slot_idx] = (content_id, offset, end, buf);
                 return Some((buf, offset, size_bytes));
             }
             return None;
@@ -1393,6 +1416,7 @@ impl ResidentSsboBuffers {
             let cap = buf.entry.size_bytes;
             self.geom_buf_cache.put(content_id, vk_buf, cap);
             self.main_buf_usage.mark_range(vk_buf, offset, end);
+            self.geom_batch_memo[slot_idx] = (content_id, offset, end, vk_buf);
             Some((vk_buf, offset, size_bytes))
         } else {
             None
@@ -1658,6 +1682,7 @@ impl ResidentSsboBuffers {
         self.asked_early.clear();
         self.pending_cb_dirty_ssbos.clear();
         self.geom_buf_cache.clear();
+        self.geom_batch_memo = [(0, 0, 0, vk::Buffer::null()); 16];
         self.draw_resident_bindings.clear();
         self.prev_draw_resident_bindings.clear();
         self.draw_ssbo_dirty = true;

@@ -92,12 +92,11 @@ pub(super) struct RecycledComputeScratch {
     pub(super) early_copies: Option<Vec<EarlyCopy>>,
 }
 
-/// Per-submit 32-byte validated TIC/TSC descriptor word slot used by `StageTexBankMemo`'s
-/// `slow_coh` descriptor validation path.
+/// 32-byte validated TIC/TSC descriptor word slot used by `StageTexBankMemo`'s `slow_coh`
+/// descriptor validation path (2-way set-associative across 2048 sets = 4096 slots, cross-submit).
 #[derive(Clone, Copy)]
 pub(super) struct ValidatedDescWordSlot {
     pub(super) phys: u64,
-    pub(super) submit_seq: u64,
     pub(super) non_inline_epoch: u64,
     pub(super) region_ni_epoch: u64,
     pub(super) inline_seq: u64,
@@ -107,12 +106,47 @@ pub(super) struct ValidatedDescWordSlot {
 impl ValidatedDescWordSlot {
     pub(super) const EMPTY: Self = Self {
         phys: u64::MAX,
-        submit_seq: u64::MAX,
         non_inline_epoch: u64::MAX,
         region_ni_epoch: u64::MAX,
         inline_seq: u64::MAX,
         bytes: [0; 32],
     };
+}
+
+/// Lock-free-checked async worker error slot: avoids a `Mutex::lock()` on every draw on the
+/// error-free fast path while preserving exact delivery of the first worker failure.
+pub(super) struct AsyncErrorSlot {
+    has_err: AtomicBool,
+    msg: Mutex<Option<String>>,
+}
+
+impl AsyncErrorSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            has_err: AtomicBool::new(false),
+            msg: Mutex::new(None),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record(&self, make_msg: impl FnOnce() -> String) {
+        let mut guard = self.msg.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(make_msg());
+            self.has_err.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn take_fast(&self) -> Option<String> {
+        if !self.has_err.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self.msg.lock().unwrap_or_else(PoisonError::into_inner);
+        self.has_err.store(false, Ordering::Release);
+        guard.take()
+    }
 }
 
 /// Image-phase state of [`super::VkMaxwell3dSink`], isolated from `DataStage` caches and stream
@@ -234,7 +268,7 @@ pub(super) struct ImageStage {
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
     pub(super) perf: Arc<Vk3dPerfAtomics>,
-    pub(super) async_error: Arc<Mutex<Option<String>>>,
+    pub(super) async_error: Arc<AsyncErrorSlot>,
     pub(super) draw_req_pool: DrawReqPool,
     #[expect(clippy::vec_box, reason = "the boxes themselves are recycled")]
     pub(super) local_draw_req_pool: Vec<Box<WorkerResidentDrawReq>>,
@@ -629,13 +663,9 @@ impl ImageStage {
         }
     }
 
+    #[inline(always)]
     pub(super) fn check_async_error(&mut self) -> Result<(), GpuExecError> {
-        let err = self
-            .async_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(msg) = err {
+        if let Some(msg) = self.async_error.take_fast() {
             self.on_worker_error(msg);
             return Err(GpuExecError::InvalidSurface("vk_worker_async_error"));
         }

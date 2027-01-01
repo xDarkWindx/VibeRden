@@ -12,7 +12,7 @@ use ash::vk::{
 use viberden_types::ImageHandle;
 
 use super::barriers::{cmd_resident_surface_barrier_layers, graphics_shader_stages};
-use super::batch::{MAX_BATCHED_RESIDENT_OPS, SOFT_BATCHED_RESIDENT_OPS};
+use super::batch::MAX_BATCHED_RESIDENT_OPS;
 use super::copy_images::{MipChainCopy, MipChainRequest, record_mip_chain_copies};
 use super::descriptors::{
     MAX_POOLED_BUFFERS, MAX_POOLED_IMAGES, alloc_transient_buffer, validate_shared_group_bounds,
@@ -541,7 +541,6 @@ impl Maxwell3dVkSession {
             });
         }
         let mut scratch = std::mem::take(&mut self.resident_compute_scratch);
-        scratch.clear();
         let mut objects = DispatchObjects::empty();
         let output = self.run_resident_compute_dispatch(dev, req, &mut objects, &mut scratch);
         scratch.clear();
@@ -2347,16 +2346,10 @@ impl Maxwell3dVkSession {
             let written = (resident_storage_views.iter()).filter(|(.., written)| *written);
             let readers = self.pending_reads.before_writes(
                 resident_writable_ssbos.iter().map(|&(_, id, _, _)| id),
-                written.filter_map(|&(_, _, idx, ..)| {
-                    req.storage_images
-                        .get(idx)
-                        .and_then(|img| img.resident_surface.as_ref())
-                }),
+                written.map(|&(_, handle, ..)| handle),
                 graphics,
             );
             if !readers.is_empty() {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (_, dev) = dev_handles(ctx)?;
                 // SAFETY: `cb` is recording outside any render pass (`end_active_render_pass` ran
                 // above). Order is enough here: nothing was written that the program has to see.
                 unsafe {
@@ -2385,21 +2378,12 @@ impl Maxwell3dVkSession {
                 .chain(
                     (req.sampled_textures.iter()).filter_map(|t| Some(t.texel_window?.content_id)),
                 );
-            let sampled = resident_sampled_views.iter().filter_map(|&(_, _, idx, ..)| {
-                req.sampled_textures
-                    .get(idx)
-                    .and_then(|tex| tex.resident_surface.as_ref())
-            });
-            let images = resident_storage_views.iter().filter_map(|&(_, _, idx, ..)| {
-                req.storage_images
-                    .get(idx)
-                    .and_then(|img| img.resident_surface.as_ref())
-            });
+            let sampled = resident_sampled_views.iter().map(|&(_, handle, ..)| handle);
+            let images = resident_storage_views.iter().map(|&(_, handle, ..)| handle);
             (self.pending_reads).dispatch(buffers, sampled.chain(images), heap_set.is_some());
         }
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
 
             // Snapshot any unaligned or self-aliased resident-SSBO UBOs GPU-to-GPU before dispatch.
             if !ubo_gpu_copies.is_empty() {
@@ -2513,11 +2497,11 @@ impl Maxwell3dVkSession {
                 self.bound_compute_set0 = None;
                 self.bound_compute_heap_set =
                     (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+                self.bound_instance_id_offset = None;
             }
 
             // Upload any newly-cached static read-only compute sampled textures.
             if !cp_static_tex_uploads.is_empty() {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 Self::record_fused_tex_uploads(
                     &mut self.astc_gpu,
                     ctx,
@@ -2526,6 +2510,16 @@ impl Maxwell3dVkSession {
                     &cp_static_tex_uploads,
                     transient,
                 )?;
+                if cp_static_tex_uploads
+                    .iter()
+                    .any(|u| u.astc_gpu_block_dims.is_some())
+                {
+                    self.bound_compute_pipeline = vk::Pipeline::null();
+                    self.bound_compute_set0 = None;
+                    self.bound_compute_heap_set =
+                        (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+                    self.bound_instance_id_offset = None;
+                }
                 unsent_textures.clear();
             }
 
@@ -2954,10 +2948,7 @@ impl Maxwell3dVkSession {
             objects.merge_into(&mut self.pending_transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
             self.resident_ssbos.ask_early_copies(&req.early_copies);
-            if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS
-                || (self.pending_ops >= SOFT_BATCHED_RESIDENT_OPS
-                    && self.active_render_pass.is_none())
-            {
+            if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS {
                 self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::BatchCap)?;
             }
             return Ok(ResidentComputeOutput {

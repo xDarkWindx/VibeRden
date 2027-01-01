@@ -2530,13 +2530,54 @@ impl CachedBindlessHeapState {
         timing_on: bool,
         bus: &mut dyn GpuMemoryBus,
     ) -> HeapCacheOutcome {
+        self.check_cache_with_inline_and_ep(
+            header_pool,
+            sampler_pool,
+            via_header_index,
+            mirror_epoch,
+            topology_epoch,
+            land_epoch,
+            snapshots,
+            active_write_ranges,
+            general_feedback,
+            submit_seq,
+            inline_epochs,
+            timing_on,
+            None,
+            bus,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "checks each dependency of the heap from cheapest to dearest; tic and tsc are the hardware names of the two descriptor pools"
+    )]
+    pub(super) fn check_cache_with_inline_and_ep(
+        &mut self,
+        header_pool: Maxwell3dDescriptorPool,
+        sampler_pool: Maxwell3dDescriptorPool,
+        via_header_index: bool,
+        mirror_epoch: u64,
+        topology_epoch: u64,
+        land_epoch: u64,
+        snapshots: &SurfaceList,
+        active_write_ranges: &[(u64, u64)],
+        general_feedback: bool,
+        submit_seq: u64,
+        inline_epochs: Option<&InlinePageEpochTable>,
+        timing_on: bool,
+        pre_ep: Option<viberden_gpu_core::maxwell::BusEpochSnapshot>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> HeapCacheOutcome {
         if self.header_pool != header_pool
             || self.sampler_pool != sampler_pool
             || self.via_header_index != via_header_index
         {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         }
-        let ep_snap = bus.bus_epoch_snapshot(false);
+        let ep_snap = pre_ep.unwrap_or_else(|| bus.bus_epoch_snapshot(false));
         let cur_raw_gmmu = ep_snap.gmmu_raw;
         let cur_raw_host = ep_snap.host_raw;
         let (mapping_changed, raw_map_changed, cur_gmmu_val, cur_host) =

@@ -1858,7 +1858,7 @@ pub(super) struct WorkerState {
     /// Who asked for a screenshot while a queued frame was still on its way to the screen.
     pub(super) waiting_captures: VecDeque<SyncSender<Result<PresentedScreenshot, VkBackendError>>>,
     pub(super) perf: Arc<Vk3dPerfAtomics>,
-    pub(super) async_error: Arc<Mutex<Option<String>>>,
+    pub(super) async_error: Arc<super::image_stage::AsyncErrorSlot>,
     pub(super) draw_req_pool: DrawReqPool,
     #[expect(clippy::vec_box, reason = "the boxes themselves are recycled")]
     pub(super) local_recycled_reqs: Vec<Box<WorkerResidentDrawReq>>,
@@ -3810,10 +3810,7 @@ impl WorkerState {
             {
                 session.report_lost_device();
             }
-            self.async_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert_with(|| err.to_string());
+            self.async_error.record(|| err.to_string());
         }
     }
 
@@ -4341,10 +4338,7 @@ impl WorkerState {
                     }
                 });
             if let Some(err) = batch_err {
-                self.async_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_or_insert(err);
+                self.async_error.record(|| err);
             }
             // ALWAYS complete every begun entry under one lock, even on error or short vec.
             #[expect(
@@ -4471,13 +4465,7 @@ impl WorkerState {
         self.service_urgent_early_lands(None);
         if let Some(session) = self.session.as_mut() {
             if let Err(err) = session.maybe_submit_idle_batch() {
-                let mut slot = self
-                    .async_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(err.to_string());
-                }
+                self.async_error.record(|| err.to_string());
             }
             if session.has_pending_eager_readbacks() {
                 self.eager_land_armed = true;
@@ -4638,13 +4626,7 @@ impl WorkerState {
                     self.handle_resident_clear(&target, color.as_deref(), zeta.as_deref(), false);
                 let is_err = res.is_err();
                 if let Err(err) = res {
-                    let mut slot = self
-                        .async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_none() {
-                        *slot = Some(err.to_string());
-                    }
+                    self.async_error.record(|| err.to_string());
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -4675,13 +4657,7 @@ impl WorkerState {
                 }
                 let is_err = res.is_err();
                 if let Err(err) = res {
-                    let mut slot = self
-                        .async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_none() {
-                        *slot = Some(err.to_string());
-                    }
+                    self.async_error.record(|| err.to_string());
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -4703,13 +4679,7 @@ impl WorkerState {
                 let res = self.handle_resident_blit_2d(*req);
                 let force_bump = !matches!(res, Ok(Some(_)));
                 if let Err(err) = res {
-                    let mut slot = self
-                        .async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_none() {
-                        *slot = Some(err.to_string());
-                    }
+                    self.async_error.record(|| err.to_string());
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -4735,11 +4705,7 @@ impl WorkerState {
                     .and_then(|session| session.resident_hand_over(&req));
                 let failed = res.is_err();
                 if let Err(err) = res {
-                    let mut slot = self
-                        .async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    slot.get_or_insert_with(|| err.to_string());
+                    self.async_error.record(|| err.to_string());
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -4766,11 +4732,7 @@ impl WorkerState {
                     .and_then(|session| session.resident_trim_and_create_surface(&req));
                 let failed = res.is_err();
                 if let Err(err) = res {
-                    let mut slot = self
-                        .async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    slot.get_or_insert_with(|| err.to_string());
+                    self.async_error.record(|| err.to_string());
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -4847,13 +4809,7 @@ impl WorkerState {
                 }
                 let is_err = res.is_err();
                 if let Err(err) = res {
-                    let mut slot = self
-                        .async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_none() {
-                        *slot = Some(err.to_string());
-                    }
+                    self.async_error.record(|| err.to_string());
                 }
                 self.finish_resident_op(
                     before_rev,
@@ -4908,13 +4864,7 @@ impl WorkerState {
                     )
                 });
                 if let Err(err) = res {
-                    let mut slot = self
-                        .async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_none() {
-                        *slot = Some(err.to_string());
-                    }
+                    self.async_error.record(|| err.to_string());
                 }
             }
             WorkerMsg::ZPass(msg) => {
@@ -5095,13 +5045,7 @@ impl WorkerState {
                 if let Some(session) = self.session.as_mut()
                     && let Err(err) = session.record_graphics_barrier(kind)
                 {
-                    let mut slot = self
-                        .async_error
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_none() {
-                        *slot = Some(err.to_string());
-                    }
+                    self.async_error.record(|| err.to_string());
                 }
             }
             WorkerMsg::FlushPendingBatch { reply } => {
@@ -5287,13 +5231,7 @@ impl WorkerState {
                     if let Err(err) = session
                         .submit_if_eager_ssbo_pending(crate::maxwell_3d::SubmitCause::EagerEnd)
                     {
-                        let mut slot = self
-                            .async_error
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        if slot.is_none() {
-                            *slot = Some(err.to_string());
-                        }
+                        self.async_error.record(|| err.to_string());
                     }
                     if !session.has_active_render_pass() {
                         let done = session.submit_recorded_reports();

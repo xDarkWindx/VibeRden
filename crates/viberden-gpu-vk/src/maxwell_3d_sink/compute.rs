@@ -537,6 +537,9 @@ impl ImageStage {
                     && surfaces.are_current();
                 let formats = &self.local_format_storage_cache;
                 let mut covered = None;
+                let learned_extents = (self.config.residency_mode
+                    != viberden_policy::GpuResidencyMode::Verify)
+                    .then_some(&self.learned_rt_extents);
                 let mut found: Vec<ResidentSurfaceKey> = Vec::new();
                 let mut promoted: Vec<ResidentSurfaceKey> = Vec::new();
                 let mut matcher =
@@ -670,7 +673,7 @@ impl ImageStage {
                                 block_depth_log2: layout.block_depth_log2,
                             }
                         };
-                        let key = ResidentSurfaceKey {
+                        let mut key = ResidentSurfaceKey {
                             phys_ranges: Arc::from(all_phys),
                             width: layout.width,
                             height: layout.height,
@@ -684,6 +687,18 @@ impl ImageStage {
                             canonical_format: canonical_resident_color_format(storage_vk_format),
                             zeta_guest_format: None,
                         };
+                        if let Some(learned) = learned_extents
+                            && !is_3d
+                            && key.depth == 1
+                            && let Some(&(lw, lh)) =
+                                learned.get(&(first_phys, key.width, key.height))
+                            && super::resident_textures::is_same_block_linear_footprint(
+                                &key, lw, lh,
+                            )
+                        {
+                            key.width = lw;
+                            key.height = lh;
+                        }
                         let overlaps_found = found
                             .iter()
                             .any(|other| ranges_overlap(&key.phys_ranges, &other.phys_ranges));
@@ -691,8 +706,8 @@ impl ImageStage {
                             .drawn_on(&key.rows())
                             .any(|s| s.is_partial() || s.key != key);
                         let packing_meta = ResidentSurfacePackingMeta::Layers {
-                            width: layout.width,
-                            height: layout.height,
+                            width: key.width,
+                            height: key.height,
                             depth: layout.depth.max(1),
                             array_layers: layout.array_layers,
                             bpp_bytes: bpp,

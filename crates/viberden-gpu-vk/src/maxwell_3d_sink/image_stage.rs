@@ -306,7 +306,7 @@ pub(super) struct ImageStage {
     pub(super) scratch_raw_watched_desc_words: Vec<(GpuVAddr, [u32; 8])>,
     pub(super) scratch_raw_memory: Vec<(GpuVAddr, ByteLen)>,
     pub(super) scratch_written_ranges: Vec<written_ssbos::WrittenRange>,
-    pub(super) scratch_uploaded_draw_textures: Vec<(u64, bool)>,
+    pub(super) scratch_uploaded_draw_textures: Vec<(u64, Option<u32>)>,
     pub(super) scratch_rt_keys: Vec<Option<DrawnTarget>>,
     pub(super) scratch_active_write_ranges: Vec<(u64, u64)>,
     pub(super) scratch_res_tex_normalized: Vec<bool>,

@@ -3286,6 +3286,9 @@ impl ImageStage {
                         self.bindless_heap_textures
                             .fetch_add(cached.texture_count, Ordering::Relaxed);
                     }
+                    for r in &resident {
+                        self.texture_cache.clear_heap_slot_pin(r.slot);
+                    }
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                     Some(BindlessHeapFetch {
                         resident,
@@ -3712,10 +3715,16 @@ impl ImageStage {
                         for &(slot, _) in &patch.changed_tics {
                             cached.unwatch(slot);
                             cached.covered.remove(&slot);
+                            self.texture_cache.clear_heap_slot_pin(slot);
+                        }
+                        for r in &patch_resident {
+                            self.texture_cache.clear_heap_slot_pin(r.slot);
                         }
                         cached.covered.extend(res_tex_ctx.out_covered.drain(..));
                         let mut all_trackable = true;
                         for tex in &patch_textures {
+                            self.texture_cache
+                                .set_heap_slot_pin(tex.slot, tex.content_id);
                             let Some(r) = tex.guest_range else { continue };
                             let of = (tex.slot, tex.content_id);
                             let Some(texture) = self.texture_cache.heap_watch(of, r, bus) else {
@@ -4980,16 +4989,16 @@ impl ImageStage {
         uploaded_draw_textures.clear();
         for t in &normal_textures {
             if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
-                uploaded_draw_textures.push((t.content_id, false));
+                uploaded_draw_textures.push((t.content_id, None));
             }
         }
         if let Some(ref h) = heap_fetch {
             for t in &h.textures {
                 if t.content_id != 0 && !t.pixels.is_empty() {
-                    uploaded_draw_textures.push((t.content_id, true));
+                    uploaded_draw_textures.push((t.content_id, Some(t.slot)));
                 } else {
                     // It is on the card already, and the heap reads it from now on.
-                    self.texture_cache.pin_content_id(t.content_id);
+                    self.texture_cache.set_heap_slot_pin(t.slot, t.content_id);
                 }
             }
         }
@@ -5447,10 +5456,10 @@ impl ImageStage {
             })?;
             self.heap_unsent &= !sends_heap;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
-            for &(cid, is_heap) in &uploaded_draw_textures {
+            for &(cid, heap_slot) in &uploaded_draw_textures {
                 self.texture_cache.mark_uploaded(cid);
-                if is_heap {
-                    self.texture_cache.pin_content_id(cid);
+                if let Some(slot) = heap_slot {
+                    self.texture_cache.set_heap_slot_pin(slot, cid);
                 }
             }
             self.scratch_uploaded_draw_textures = uploaded_draw_textures;
@@ -5623,10 +5632,10 @@ impl ImageStage {
                 }
                 self.heap_unsent &= !sends_heap;
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
-                for &(cid, is_heap) in &uploaded_draw_textures {
+                for &(cid, heap_slot) in &uploaded_draw_textures {
                     self.texture_cache.mark_uploaded(cid);
-                    if is_heap {
-                        self.texture_cache.pin_content_id(cid);
+                    if let Some(slot) = heap_slot {
+                        self.texture_cache.set_heap_slot_pin(slot, cid);
                     }
                 }
                 self.scratch_uploaded_draw_textures = uploaded_draw_textures;
@@ -5664,10 +5673,10 @@ impl ImageStage {
                 return Err(err);
             }
         };
-        for &(cid, is_heap) in &uploaded_draw_textures {
+        for &(cid, heap_slot) in &uploaded_draw_textures {
             self.texture_cache.mark_uploaded(cid);
-            if is_heap {
-                self.texture_cache.pin_content_id(cid);
+            if let Some(slot) = heap_slot {
+                self.texture_cache.set_heap_slot_pin(slot, cid);
             }
         }
         self.scratch_uploaded_draw_textures = uploaded_draw_textures;

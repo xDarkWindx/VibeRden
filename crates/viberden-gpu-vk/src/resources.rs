@@ -205,16 +205,27 @@ fn checked_host_map(host_coherent: bool, len: usize, cap: u64, reason: &'static 
     Ok(n)
 }
 
-const MEMORY_SLAB_BYTES: u64 = 64 * 1024 * 1024;
-const MEMORY_SUBALLOC_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MEMORY_SUBALLOC_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EMPTY_SLABS_PER_BUCKET: usize = 1;
+
+/// Size-class bucket `(class_id, slab_bytes)` so tiny textures, medium streaming textures, and
+/// large render targets never pin each other's slabs from reaching `live_allocs == 0`.
+const fn slab_class_and_size(size: u64) -> (u8, u64) {
+    if size <= 256 * 1024 {
+        (0, 16 * 1024 * 1024)
+    } else if size <= 4 * 1024 * 1024 {
+        (1, 32 * 1024 * 1024)
+    } else {
+        (2, 32 * 1024 * 1024)
+    }
+}
 
 fn align_up_u64(v: u64, align: u64) -> Option<u64> {
     v.checked_next_multiple_of(align.max(1))
 }
 
-/// Handle to a Vulkan memory allocation (either sub-allocated inside a 64 MiB session slab or
-/// dedicated for >32 MiB resources). Must be freed via [`free_mem_alloc`] before device teardown.
+/// Handle to a Vulkan memory allocation (either sub-allocated inside a size-classed session slab
+/// or dedicated for >16 MiB resources). Must be freed via [`free_mem_alloc`] before device teardown.
 pub(crate) struct VkMemAlloc {
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) offset: u64,
@@ -223,6 +234,7 @@ pub(crate) struct VkMemAlloc {
     pub(crate) mapped_ptr: Option<ptr::NonNull<u8>>,
     mem_type: u32,
     is_image: bool,
+    size_class: u8,
     slab_id: Option<u32>,
 }
 
@@ -232,12 +244,38 @@ struct SlabBlock {
     flags: Mpf,
     mapped_base: Option<usize>,
     free_spans: Vec<(u64, u64)>,
+    free_bytes: u64,
     live_allocs: u32,
 }
 
 impl SlabBlock {
+    fn has_fit(&self, size: u64, align: u64) -> bool {
+        if self.free_bytes < size {
+            return false;
+        }
+        for &(start, len) in &self.free_spans {
+            if len < size {
+                continue;
+            }
+            if let Some(end) = start.checked_add(len)
+                && let Some(aligned) = align_up_u64(start, align)
+                && let Some(alloc_end) = aligned.checked_add(size)
+                && alloc_end <= end
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn try_alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        if self.free_bytes < size {
+            return None;
+        }
         for (idx, &(start, len)) in self.free_spans.iter().enumerate() {
+            if len < size {
+                continue;
+            }
             let end = start.checked_add(len)?;
             let aligned = align_up_u64(start, align)?;
             let alloc_end = aligned.checked_add(size)?;
@@ -250,6 +288,7 @@ impl SlabBlock {
                     self.free_spans
                         .splice(idx..=idx, left.into_iter().chain(right)),
                 );
+                self.free_bytes = self.free_bytes.saturating_sub(size);
                 self.live_allocs = self.live_allocs.saturating_add(1);
                 return Some(aligned);
             }
@@ -259,6 +298,7 @@ impl SlabBlock {
 
     fn free_span(&mut self, offset: u64, size: u64) {
         self.live_allocs = self.live_allocs.saturating_sub(1);
+        self.free_bytes = self.free_bytes.saturating_add(size);
         let pos = self.free_spans.partition_point(|&(s, _)| s < offset);
         let end = offset.saturating_add(size);
         let next_len = self
@@ -280,13 +320,13 @@ impl SlabBlock {
     }
 }
 
-/// Per-session Vulkan slab sub-allocator (`64 MiB` blocks separated by `(memory_type_index, is_image)`
-/// so buffers and optimal images never alias `bufferImageGranularity` pages and WDDM stays far below
-/// its live `vkAllocateMemory` handle limit).
+/// Per-session Vulkan slab sub-allocator separated by `(memory_type_index, is_image, size_class)`
+/// so buffers and optimal images never alias `bufferImageGranularity` pages, tiny textures never
+/// pin large-resource slabs, and WDDM stays far below its live `vkAllocateMemory` handle limit.
 #[derive(Default)]
 pub(crate) struct VkMemoryPool {
     next_slab_id: u32,
-    buckets: HashMap<(u32, bool), Vec<SlabBlock>>,
+    buckets: HashMap<(u32, bool, u8), Vec<SlabBlock>>,
 }
 
 impl VkMemoryPool {
@@ -303,13 +343,36 @@ impl VkMemoryPool {
         }
     }
 
+    /// Releases every cached empty slab (`live_allocs == 0`) across all buckets to reclaim VRAM
+    /// before failing or spilling on `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
+    fn release_all_empty_slabs(&mut self, dev: &ash::Device) -> bool {
+        let mut freed_any = false;
+        for blocks in self.buckets.values_mut() {
+            let mut idx = 0;
+            while idx < blocks.len() {
+                if blocks[idx].live_allocs == 0 {
+                    let removed = blocks.swap_remove(idx);
+                    if removed.mapped_base.is_some() {
+                        // SAFETY: `live_allocs == 0`, so no GPU or host references remain in this slab.
+                        unsafe { dev.unmap_memory(removed.memory) };
+                    }
+                    // SAFETY: `live_allocs == 0`, all child objects in this slab were already destroyed.
+                    unsafe { dev.free_memory(removed.memory, None) };
+                    freed_any = true;
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        freed_any
+    }
+
     /// Bytes of the shared allocations on the card that nobody has.
     pub(crate) fn unused_on_card(&self) -> u64 {
         let blocks = self.buckets.values().flatten();
         blocks
             .filter(|block| block.flags.contains(Mpf::DEVICE_LOCAL))
-            .flat_map(|block| &block.free_spans)
-            .map(|&(_, len)| len)
+            .map(|block| block.free_bytes)
             .sum()
     }
 
@@ -317,37 +380,64 @@ impl VkMemoryPool {
         &mut self,
         mem_type: u32,
         is_image: bool,
+        size_class: u8,
         size: u64,
         align: u64,
     ) -> Option<VkMemAlloc> {
-        let blocks = self.buckets.get_mut(&(mem_type, is_image))?;
-        for block in blocks.iter_mut() {
-            if let Some(offset) = block.try_alloc(size, align) {
-                let mapped_ptr = block.mapped_base.and_then(|base| {
-                    let off_usize = usize::try_from(offset).ok()?;
-                    ptr::NonNull::new(base.checked_add(off_usize)? as *mut u8)
-                });
-                return Some(VkMemAlloc {
-                    memory: block.memory,
-                    offset,
-                    size,
-                    flags: block.flags,
-                    mapped_ptr,
-                    mem_type,
-                    is_image,
-                    slab_id: Some(block.id),
-                });
+        let blocks = self.buckets.get_mut(&(mem_type, is_image, size_class))?;
+        // Prefer the most-occupied non-empty slab that fits (best-fit packing) so sparse slabs
+        // drain to `live_allocs == 0` and call `vkFreeMemory` instead of holding unused VRAM.
+        let mut best_non_empty: Option<(usize, u64)> = None;
+        let mut first_empty: Option<usize> = None;
+        for (idx, block) in blocks.iter().enumerate() {
+            if block.free_bytes < size {
+                continue;
+            }
+            if block.live_allocs == 0 {
+                if first_empty.is_none() && block.has_fit(size, align) {
+                    first_empty = Some(idx);
+                }
+                continue;
+            }
+            if best_non_empty.is_some_and(|(_, best_free)| block.free_bytes >= best_free) {
+                continue;
+            }
+            if block.has_fit(size, align) {
+                best_non_empty = Some((idx, block.free_bytes));
             }
         }
-        None
+        let chosen = best_non_empty.map(|(i, _)| i).or(first_empty)?;
+        let block = blocks.get_mut(chosen)?;
+        let offset = block.try_alloc(size, align)?;
+        let mapped_ptr = block.mapped_base.and_then(|base| {
+            let off_usize = usize::try_from(offset).ok()?;
+            ptr::NonNull::new(base.checked_add(off_usize)? as *mut u8)
+        });
+        Some(VkMemAlloc {
+            memory: block.memory,
+            offset,
+            size,
+            flags: block.flags,
+            mapped_ptr,
+            mem_type,
+            is_image,
+            size_class,
+            slab_id: Some(block.id),
+        })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "slab allocation takes memory type, kind, size class, slab size, and alignment"
+    )]
     fn allocate_new_slab(
         &mut self,
         h: &VkContextHandles,
         dev: &ash::Device,
         mem_type: u32,
         is_image: bool,
+        size_class: u8,
+        slab_size: u64,
         size: u64,
         align: u64,
     ) -> Result<VkMemAlloc, vk::Result> {
@@ -355,7 +445,6 @@ impl VkMemoryPool {
             .ok()
             .and_then(|i| h.memory_properties.memory_types.get(i))
             .map_or(Mpf::empty(), |mt| mt.property_flags);
-        let slab_size = MEMORY_SLAB_BYTES;
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(slab_size)
             .memory_type_index(mem_type);
@@ -383,6 +472,7 @@ impl VkMemoryPool {
             flags,
             mapped_base,
             free_spans: vec![(0, slab_size)],
+            free_bytes: slab_size,
             live_allocs: 0,
         };
         let Some(offset) = block.try_alloc(size, align) else {
@@ -399,7 +489,7 @@ impl VkMemoryPool {
             ptr::NonNull::new(base.checked_add(off_usize)? as *mut u8)
         });
         self.buckets
-            .entry((mem_type, is_image))
+            .entry((mem_type, is_image, size_class))
             .or_default()
             .push(block);
         Ok(VkMemAlloc {
@@ -410,12 +500,16 @@ impl VkMemoryPool {
             mapped_ptr,
             mem_type,
             is_image,
+            size_class,
             slab_id: Some(id),
         })
     }
 
     fn free_slab_alloc(&mut self, dev: &ash::Device, alloc: &VkMemAlloc, slab_id: u32) {
-        let Some(blocks) = self.buckets.get_mut(&(alloc.mem_type, alloc.is_image)) else {
+        let Some(blocks) =
+            self.buckets
+                .get_mut(&(alloc.mem_type, alloc.is_image, alloc.size_class))
+        else {
             return;
         };
         let Some(pos) = blocks.iter().position(|b| b.id == slab_id) else {
@@ -469,11 +563,21 @@ pub(crate) fn alloc_pooled_mem(
     )?;
     if req.size <= MEMORY_SUBALLOC_MAX_BYTES {
         let align = req.alignment.max(1);
+        let (size_class, slab_size) = slab_class_and_size(req.size);
         let mut pool = h.memory_pool.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(a) = pool.try_suballoc_existing(idx, is_image, req.size, align) {
+        if let Some(a) = pool.try_suballoc_existing(idx, is_image, size_class, req.size, align) {
             return Ok(a);
         }
-        match pool.allocate_new_slab(h, dev, idx, is_image, req.size, align) {
+        let mut slab_res =
+            pool.allocate_new_slab(h, dev, idx, is_image, size_class, slab_size, req.size, align);
+        if matches!(slab_res, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+            && pool.release_all_empty_slabs(dev)
+        {
+            slab_res = pool.allocate_new_slab(
+                h, dev, idx, is_image, size_class, slab_size, req.size, align,
+            );
+        }
+        match slab_res {
             Ok(a) => return Ok(a),
             Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) if allow_fallback => {
                 let fb_idx = scan_memory_type_excluding(
@@ -493,10 +597,14 @@ pub(crate) fn alloc_pooled_mem(
                     )
                 });
                 if let Some(fb) = fb_idx {
-                    if let Some(a) = pool.try_suballoc_existing(fb, is_image, req.size, align) {
+                    if let Some(a) =
+                        pool.try_suballoc_existing(fb, is_image, size_class, req.size, align)
+                    {
                         return Ok(a);
                     }
-                    if let Ok(a) = pool.allocate_new_slab(h, dev, fb, is_image, req.size, align) {
+                    if let Ok(a) = pool.allocate_new_slab(
+                        h, dev, fb, is_image, size_class, slab_size, req.size, align,
+                    ) {
                         return Ok(a);
                     }
                 }
@@ -505,7 +613,28 @@ pub(crate) fn alloc_pooled_mem(
         }
         drop(pool);
     }
-    let (memory, flags) = alloc_mem_preferred(h, dev, req, preferred, required, allow_fallback)?;
+    let (memory, flags) = match alloc_mem_preferred(h, dev, req, preferred, required, allow_fallback)
+    {
+        Ok(pair) => pair,
+        Err(E::MemoryAllocation { code, .. })
+            if code == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw() =>
+        {
+            let freed = {
+                let mut pool = h.memory_pool.lock().unwrap_or_else(PoisonError::into_inner);
+                pool.release_all_empty_slabs(dev)
+            };
+            if freed {
+                alloc_mem_preferred(h, dev, req, preferred, required, allow_fallback)?
+            } else {
+                return Err(E::MemoryAllocation {
+                    size_bytes: req.size,
+                    flags: preferred.as_raw(),
+                    code,
+                });
+            }
+        }
+        Err(e) => return Err(e),
+    };
     let mapped_ptr = if want_host_map && is_host_coherent_mapping(required, flags) {
         // SAFETY: `memory` is a freshly allocated dedicated `HOST_VISIBLE | HOST_COHERENT` block.
         let raw = match unsafe { dev.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty()) }
@@ -529,6 +658,7 @@ pub(crate) fn alloc_pooled_mem(
         mapped_ptr,
         mem_type: idx,
         is_image,
+        size_class: 0,
         slab_id: None,
     })
 }

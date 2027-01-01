@@ -1173,7 +1173,7 @@ pub(super) fn fetch_bindless_heap(
                     && !is_sint_vk_format(tex.vk_format) =>
             {
                 if let Some(c) = cache.as_deref_mut() {
-                    c.pin_content_id(tex.content_id);
+                    c.set_heap_slot_pin(slot, tex.content_id);
                 }
                 if let Some((tx, target_key)) = preload_target
                     && !tex.pixels.is_empty()

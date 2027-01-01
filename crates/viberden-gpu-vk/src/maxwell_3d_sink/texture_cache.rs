@@ -1766,6 +1766,11 @@ pub(super) struct TextureDecodeCache {
     pub(super) entries: FxHashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     content_id_to_key: FxHashMap<u64, TextureDecodeCacheKey>,
     pinned_content_ids: FxHashSet<u64>,
+    /// Live bindless heap `slot -> content_id` mapping so overwritten/cleared slots unpin old
+    /// textures instead of leaking them in VRAM indefinitely.
+    heap_slot_pins: FxHashMap<u32, u64>,
+    /// Number of live bindless heap slots currently pinning each `content_id`.
+    heap_pin_counts: FxHashMap<u64, u32>,
     pending_evictions: Vec<u64>,
     /// Content ids whose entry is gone while the draw being built may still name them: pinned ones,
     /// and those that this draw takes to the worker. It is told to drop them only with the message
@@ -1858,6 +1863,8 @@ impl TextureDecodeCache {
             entries: FxHashMap::default(),
             content_id_to_key: FxHashMap::default(),
             pinned_content_ids: FxHashSet::default(),
+            heap_slot_pins: FxHashMap::default(),
+            heap_pin_counts: FxHashMap::default(),
             pending_evictions: Vec::new(),
             evict_after_next_draw: Vec::new(),
             content_stamps: FxHashMap::default(),
@@ -1930,11 +1937,50 @@ impl TextureDecodeCache {
         )
     }
 
+    #[inline]
+    fn is_content_id_pinned(&self, content_id: u64) -> bool {
+        self.pinned_content_ids.contains(&content_id)
+            || self.heap_pin_counts.contains_key(&content_id)
+    }
+
     pub(super) fn clear_pinned_content_ids(&mut self) {
         self.pinned_content_ids.clear();
+        self.heap_slot_pins.clear();
+        self.heap_pin_counts.clear();
         self.ceiling = 0;
         self.pending_evictions
             .append(&mut self.evict_after_next_draw);
+    }
+
+    /// Binds `slot` in the live bindless heap to `content_id` (`0` clears the slot).
+    ///
+    /// When the slot's previous `content_id` drops to zero live heap references, it becomes
+    /// eligible for LRU eviction under the VRAM budget.
+    pub(super) fn set_heap_slot_pin(&mut self, slot: u32, content_id: u64) {
+        let prev = self.heap_slot_pins.get(&slot).copied().unwrap_or(0);
+        if prev == content_id {
+            return;
+        }
+        if prev != 0
+            && let Some(count) = self.heap_pin_counts.get_mut(&prev)
+        {
+            if *count <= 1 {
+                self.heap_pin_counts.remove(&prev);
+                self.ceiling = 0;
+            } else {
+                *count -= 1;
+            }
+        }
+        if content_id != 0 {
+            self.heap_slot_pins.insert(slot, content_id);
+            *self.heap_pin_counts.entry(content_id).or_insert(0) += 1;
+        } else {
+            self.heap_slot_pins.remove(&slot);
+        }
+    }
+
+    pub(super) fn clear_heap_slot_pin(&mut self, slot: u32) {
+        self.set_heap_slot_pin(slot, 0);
     }
 
     /// The textures that go to make room for `incoming` bytes.
@@ -1944,9 +1990,8 @@ impl TextureDecodeCache {
         if total.saturating_add(incoming) <= self.ceiling.max(self.budget.expected) {
             return Vec::new();
         }
-        let is_pinned = |entry: &TextureDecodeCacheEntry| {
-            self.pinned_content_ids.contains(&entry.decoded.content_id)
-        };
+        let is_pinned =
+            |entry: &TextureDecodeCacheEntry| self.is_content_id_pinned(entry.decoded.content_id);
         let pinned = self.entries.values().filter(|entry| is_pinned(entry));
         let pinned = pinned.map(|entry| bytes(entry.decoded_bytes));
         let budget = self.budget.beside(pinned.fold(0, u64::saturating_add));
@@ -1961,7 +2006,7 @@ impl TextureDecodeCache {
     /// evicts these images by itself, so a missed notice keeps the image in VRAM for good.
     fn release_uploaded(&mut self, gone: &TextureDecodeCacheEntry) {
         let content_id = gone.decoded.content_id;
-        let is_pinned = self.pinned_content_ids.contains(&content_id);
+        let is_pinned = self.is_content_id_pinned(content_id);
         if is_pinned {
             // The pinned ones take less now.
             self.ceiling = 0;

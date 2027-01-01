@@ -2489,11 +2489,10 @@ impl DescSetCache {
 
 /// Out-of-line miss/upload helper for [`prepare_descriptors`], keeping the hot `UniformKeepCache`
 /// hit loop tiny so it stays inside the CPU µop cache without register spills.
-#[cold]
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "cold UBO staging helper receives the caller's ring, cache, arena, and transient state"
+    reason = "UBO staging helper receives the caller's ring, cache, arena, and transient state"
 )]
 fn stage_or_alloc_cbuf_miss(
     ctx: &VkHeadlessContext,

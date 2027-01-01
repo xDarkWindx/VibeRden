@@ -505,6 +505,7 @@ impl VkMaxwell3dSink {
             zpass_reports: ZPassReports::default(),
             rdc_capture: None,
             worker_thread_init: None,
+            drop_worker_thread_init: None,
             config,
             #[cfg(test)]
             allow_d24_unorm_s8: true,
@@ -664,6 +665,17 @@ impl VkMaxwell3dSink {
             let _ = worker.tx.send(WorkerMsg::RunInitHook(Arc::clone(&hook)));
         }
         self.image.worker_thread_init = Some(hook);
+    }
+
+    /// Attaches a one-shot initialization hook executed on the `viberden-vk-drop` background
+    /// teardown thread so WDDM handle destruction stays off dedicated GPU pipeline cores.
+    pub fn set_drop_worker_thread_init(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(ref worker) = self.image.worker {
+            let _ = worker
+                .tx
+                .send(WorkerMsg::RunDropInitHook(Arc::clone(&hook)));
+        }
+        self.image.drop_worker_thread_init = Some(hook);
     }
 
     /// Returns cumulative resident GPU-to-GPU 2D blits executed via [`Self::try_resident_blit_2d`].

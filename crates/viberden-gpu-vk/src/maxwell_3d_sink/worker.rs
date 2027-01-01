@@ -1404,6 +1404,8 @@ pub(super) enum WorkerMsg {
     /// Executes a one-shot host initialization callback on the Vulkan worker thread (e.g. thread
     /// placement / affinity) when configured after eager worker startup.
     RunInitHook(Arc<dyn Fn() + Send + Sync>),
+    /// Executes a one-shot host initialization callback on the `viberden-vk-drop` thread.
+    RunDropInitHook(Arc<dyn Fn() + Send + Sync>),
     Batch(Vec<WorkerMsg>, bool),
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
@@ -1461,6 +1463,7 @@ impl WorkerMsg {
             Self::EndSubmitEagerLand { .. } => "EndSubmitEagerLand",
             Self::CopyForCpu { .. } => "CopyForCpu",
             Self::RunInitHook { .. } => "RunInitHook",
+            Self::RunDropInitHook { .. } => "RunDropInitHook",
             Self::Batch { .. } => "Batch",
             Self::Shutdown { .. } => "Shutdown",
         }
@@ -1725,6 +1728,7 @@ enum WorkerDropBatch {
     ComputeReqs(Vec<Box<ResidentComputeReq>>),
     ClearReqs(Vec<DroppedClearReqs>),
     VkDestroy(Box<crate::maxwell_3d::DeferredVkDestroyBatch>),
+    RunInitHook(Arc<dyn Fn() + Send + Sync>),
     Flush(SyncSender<()>),
 }
 
@@ -1741,11 +1745,15 @@ impl WorkerDropHandle {
         compute_req_pool: ComputeReqPool,
         cbuf_arc_pool: CbufArcPool,
         preamble_arc_pool: PreambleArcPool,
+        init_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<Self> {
         let (tx, rx) = mpsc::sync_channel::<WorkerDropBatch>(512);
         let join = std::thread::Builder::new()
             .name(String::from("viberden-vk-drop"))
             .spawn(move || {
+                if let Some(hook) = init_hook {
+                    hook();
+                }
                 let mut local_cbuf_arcs = Vec::with_capacity(64);
                 let mut local_preambles = Vec::with_capacity(16);
                 while let Ok(batch) = rx.recv() {
@@ -1774,6 +1782,9 @@ impl WorkerDropHandle {
                         }
                         WorkerDropBatch::VkDestroy(batch) => {
                             batch.destroy();
+                        }
+                        WorkerDropBatch::RunInitHook(hook) => {
+                            hook();
                         }
                         WorkerDropBatch::Flush(ack) => {
                             let _ = ack.send(());
@@ -1905,6 +1916,7 @@ pub(super) struct WorkerState {
     pub(super) local_recycled_preambles: Vec<Arc<CachedDrawPreamblePayload>>,
     pub(super) local_dropped_clears: Vec<DroppedClearReqs>,
     pub(super) drop_worker: Option<WorkerDropHandle>,
+    pub(super) drop_init_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) pending_async: Arc<PendingAsyncMsgs>,
     pub(super) urgent_early_land: Arc<UrgentEarlyLandQueue>,
     /// Armed at `EndSubmitEagerLand` so completed eager SSBO copies early-land at submit end
@@ -5418,6 +5430,13 @@ impl WorkerState {
             WorkerMsg::RunInitHook(hook) => {
                 hook();
             }
+            WorkerMsg::RunDropInitHook(hook) => {
+                if let Some(ref drop_worker) = self.drop_worker {
+                    let _ = drop_worker.try_send(WorkerDropBatch::RunInitHook(hook));
+                } else {
+                    self.drop_init_hook = Some(hook);
+                }
+            }
             WorkerMsg::Shutdown { reply } => {
                 let _ = reply.send(self.handle_shutdown());
                 return false;
@@ -5448,6 +5467,7 @@ impl WorkerState {
             Arc::clone(&self.compute_req_pool),
             Arc::clone(&self.cbuf_arc_pool),
             Arc::clone(&self.preamble_arc_pool),
+            self.drop_init_hook.take(),
         );
         if self.config.window_present.is_some() {
             const IDLE_REPAINT_POLL: Duration = Duration::from_millis(50);

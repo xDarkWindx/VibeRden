@@ -170,6 +170,7 @@ pub(super) struct ImageStage {
     pub(super) zpass_reports: ZPassReports,
     pub(super) rdc_capture: Option<Arc<RdcCapture>>,
     pub(super) worker_thread_init: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(super) drop_worker_thread_init: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) config: VkMaxwell3dSinkConfig,
     #[cfg(test)]
     pub(super) allow_d24_unorm_s8: bool,
@@ -843,6 +844,7 @@ impl ImageStage {
             let worker_pending_async = Arc::clone(&self.pending_async);
             let worker_urgent_early_land = Arc::clone(&self.cached_land_handle.urgent_early_land);
             let worker_init_hook = self.worker_thread_init.clone();
+            let drop_init_hook = self.drop_worker_thread_init.clone();
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -910,6 +912,7 @@ impl ImageStage {
                         local_recycled_preambles: Vec::with_capacity(16),
                         local_dropped_clears: Vec::with_capacity(16),
                         drop_worker: None,
+                        drop_init_hook,
                         pending_async: worker_pending_async,
                         urgent_early_land: worker_urgent_early_land,
                         eager_land_armed: false,

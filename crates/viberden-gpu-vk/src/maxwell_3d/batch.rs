@@ -48,12 +48,6 @@ const MAX_REUSABLE_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 6144;
 pub(super) const MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 65_536;
 const MIN_PERSISTENT_DESC_POOL_ALLOCS_OF_A_FULL_ONE: u32 = 1024;
 
-pub(super) type PendingCoherenceCommit = (
-    ResidentSurfaceKey,
-    Option<u64>,
-    Arc<[(PageIndex, ContentEpoch)]>,
-);
-
 impl Maxwell3dVkSession {
     fn begin_command_buffer_raw(&self) -> Res<vk::CommandBuffer> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -305,10 +299,17 @@ impl Maxwell3dVkSession {
         }
     }
 
+    #[inline]
+    pub(super) fn clear_pending_coherence(&mut self) {
+        self.pending_coherence_epochs.clear();
+        if !self.pending_coherence_stamps.is_empty() {
+            self.pending_coherence_stamps.clear();
+        }
+    }
+
     pub(super) fn apply_coherence_with_rollback_by_handle(
         &mut self,
         handle: ImageHandle,
-        key: &ResidentSurfaceKey,
         epoch: Option<u64>,
         stamps: &Arc<[(PageIndex, ContentEpoch)]>,
     ) {
@@ -323,18 +324,16 @@ impl Maxwell3dVkSession {
             let stamps_changed = !stamps.is_empty()
                 && !Arc::ptr_eq(&entry.page_stamps, stamps)
                 && entry.page_stamps.as_ref() != stamps.as_ref();
-            if epoch_changed || stamps_changed {
-                self.pending_coherence_commits.push((
-                    key.clone(),
-                    entry.region_write_epoch,
-                    Arc::clone(&entry.page_stamps),
-                ));
-                if epoch_changed {
-                    entry.region_write_epoch = epoch;
-                }
-                if stamps_changed {
-                    entry.page_stamps = Arc::clone(stamps);
-                }
+            if epoch_changed {
+                self.pending_coherence_epochs
+                    .push((handle, entry.region_write_epoch));
+                entry.region_write_epoch = epoch;
+                changed = true;
+            }
+            if stamps_changed {
+                self.pending_coherence_stamps
+                    .push((handle, Arc::clone(&entry.page_stamps)));
+                entry.page_stamps = Arc::clone(stamps);
                 changed = true;
             }
         }
@@ -352,41 +351,26 @@ impl Maxwell3dVkSession {
         if epoch.is_none() && stamps.is_empty() {
             return;
         }
-        let mut changed = false;
-        if let Some(entry) = self.resident_surfaces.get_mut(key) {
-            let has_effective_stamps = !stamps.is_empty() || !entry.page_stamps.is_empty();
-            let epoch_changed =
-                has_effective_stamps && epoch.is_some() && entry.region_write_epoch != epoch;
-            let stamps_changed =
-                !stamps.is_empty() && entry.page_stamps.as_ref() != stamps.as_ref();
-            if epoch_changed || stamps_changed {
-                self.pending_coherence_commits.push((
-                    key.clone(),
-                    entry.region_write_epoch,
-                    Arc::clone(&entry.page_stamps),
-                ));
-                if epoch_changed {
-                    entry.region_write_epoch = epoch;
-                }
-                if stamps_changed {
-                    entry.page_stamps = Arc::clone(stamps);
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            self.resident_surfaces.mark_snapshot_changed();
-        }
+        let Some(handle) = self.resident_surfaces.handle_for_key(key) else {
+            return;
+        };
+        self.apply_coherence_with_rollback_by_handle(handle, epoch, stamps);
     }
 
     pub(super) fn rollback_pending_coherence(&mut self) {
         let mut changed = false;
-        for (key, prev_epoch, prev_stamps) in self.pending_coherence_commits.drain(..).rev() {
-            if let Some(entry) = self.resident_surfaces.get_mut(&key)
-                && (entry.region_write_epoch != prev_epoch
-                    || entry.page_stamps.as_ref() != prev_stamps.as_ref())
+        for (handle, prev_epoch) in self.pending_coherence_epochs.drain(..).rev() {
+            if let Some(entry) = self.resident_surfaces.get_mut_by_handle(handle)
+                && entry.region_write_epoch != prev_epoch
             {
                 entry.region_write_epoch = prev_epoch;
+                changed = true;
+            }
+        }
+        for (handle, prev_stamps) in self.pending_coherence_stamps.drain(..).rev() {
+            if let Some(entry) = self.resident_surfaces.get_mut_by_handle(handle)
+                && entry.page_stamps.as_ref() != prev_stamps.as_ref()
+            {
                 entry.page_stamps = prev_stamps;
                 changed = true;
             }
@@ -954,7 +938,7 @@ impl Maxwell3dVkSession {
                 if let Some(heap) = self.bindless_heap.as_mut() {
                     heap.on_batch_submitted(f.get());
                 }
-                self.pending_coherence_commits.clear();
+                self.clear_pending_coherence();
                 for (cid, mut early) in staged_eager {
                     early.fence = f.get();
                     if let Some(old) = self.resident_ssbos.eager_readbacks.insert(cid, early) {

@@ -690,6 +690,18 @@ impl DirtySsboIndex {
     }
 }
 
+/// Classification of a physical range query against [`DirtySsboIndex`] for non-blocking render
+/// condition reads, computed under at most one `records()` mutex acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportPhysOverlap {
+    /// Neither an in-flight landing nor any exact written SSBO/report span overlaps the range.
+    None,
+    /// Only one or more active GPU `ZPass` report spans (with no undelivered CPU overlays) overlap.
+    ReportOnly,
+    /// An in-flight landing, a non-report dirty SSBO, or a report page with undelivered overlays overlaps.
+    NonReportOrInFlight,
+}
+
 impl DirtySsboIndex {
     pub(super) fn land_gen(&self) -> u64 {
         self.land_gen.load(Ordering::Acquire)
@@ -2790,6 +2802,45 @@ impl DirtySsboIndex {
             })
         } else {
             guard.pages().any_on(phys_ranges)
+        }
+    }
+
+    /// Classifies `phys_ranges` in a single lock-free pre-check and at most one `records()` lock,
+    /// fusing [`Self::overlaps_non_report_exact_phys_or_in_flight`] and
+    /// [`Self::overlaps_report_exact_phys`] for `try_read_reports_nonblocking`.
+    pub(super) fn classify_report_phys_overlap(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> ReportPhysOverlap {
+        if self.in_flight.overlaps_other_thread(phys_ranges, true) {
+            return ReportPhysOverlap::NonReportOrInFlight;
+        }
+        if !self.may_overlap_phys(phys_ranges) {
+            return ReportPhysOverlap::None;
+        }
+        let guard = self.records();
+        let mut saw_report = false;
+        let non_report = guard.pages().any_id_on(phys_ranges, |id| {
+            guard.get(id).is_some_and(|rec| {
+                if is_report_page_id(id) {
+                    if rec.exact_phys_overlaps(phys_ranges) {
+                        if rec.has_undelivered_overlays() {
+                            return true;
+                        }
+                        saw_report = true;
+                    }
+                    false
+                } else {
+                    rec.exact_phys_overlaps(phys_ranges)
+                }
+            })
+        });
+        if non_report {
+            ReportPhysOverlap::NonReportOrInFlight
+        } else if saw_report {
+            ReportPhysOverlap::ReportOnly
+        } else {
+            ReportPhysOverlap::None
         }
     }
 

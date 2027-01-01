@@ -77,7 +77,8 @@ pub use maxwell_3d::{
     global_desc_ubo_np_split, global_driver_times, global_gpu_cond_diag,
     global_fb_top_shapes, global_outside_break_diag, global_render_pass_diag,
     load_pipeline_cache_from_disk, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
-    record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast, save_pipeline_cache_to_disk,
+    record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast, record_gpu_cond_cpu_fast_n,
+    save_pipeline_cache_to_disk,
 };
 pub use maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, ShaderBuildCounters,
@@ -100,7 +101,8 @@ pub use maxwell_3d_sink::{
     global_image_write_wait_causes, global_rt_miss_diag, global_tex_memo_abs_diag,
     global_ssbo_patch_diag,
     global_ssbo_no_stamps_samples, global_ssbo_probe_diag, global_unknown_write_src_counts,
-    ZPassNarrowReason, enter_data_op_seq, enter_image_op_seq, fetch_maxwell_shader_bytecode,
+    ReportPhysOverlap, ZPassNarrowReason, enter_data_op_seq, enter_image_op_seq,
+    fetch_maxwell_shader_bytecode,
     fetch_maxwell_textures_2d, map_maxwell_blend_factor, map_maxwell_blend_op,
     map_maxwell_compare_op, map_maxwell_cull_face, map_maxwell_front_face, map_maxwell_rt_format,
     map_maxwell_stencil_op, map_maxwell_topology, map_maxwell_vertex_format,

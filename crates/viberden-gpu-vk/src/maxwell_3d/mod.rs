@@ -54,7 +54,7 @@ use viberden_session::ResolutionScale;
 use viberden_shader::{
     DeviceCaps as ShaderDeviceCaps, ShaderBytecodeDigest, ShaderStage, TranslateConfig,
 };
-use viberden_types::{GpuFenceSeq, ImageHandle};
+use viberden_types::{ContentEpoch, GpuFenceSeq, ImageHandle, PageIndex};
 
 use crate::bindless_heap::BindlessHeap;
 use crate::cmd_ops::{WaitOutcome, classify_wait_result};
@@ -80,7 +80,7 @@ use crate::upload_arena::{UboRingBuffer, UploadArena};
 use crate::window_presenter::WindowSwapchainCore;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
-use batch::{InFlightBatch, PendingCoherenceCommit};
+use batch::InFlightBatch;
 pub(crate) use blit::resident_blit_is_raw_alias_copy;
 use compute::{ResidentComputeScratch, ResidentComputeState};
 use copy_cache::CopyCache;
@@ -94,6 +94,7 @@ pub use resident_draw::{
 };
 pub use zpass_counter::{
     global_gpu_cond_diag, record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast,
+    record_gpu_cond_cpu_fast_n,
 };
 pub(crate) use zpass_counter::record_gpu_cond_deferred;
 use descriptors::{
@@ -774,7 +775,8 @@ pub struct Maxwell3dVkSession {
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
     cached_surface_snapshots: Option<(u64, SurfaceList)>,
-    pending_coherence_commits: Vec<PendingCoherenceCommit>,
+    pending_coherence_epochs: Vec<(ImageHandle, Option<u64>)>,
+    pending_coherence_stamps: Vec<(ImageHandle, Arc<[(PageIndex, ContentEpoch)]>)>,
     gpu_profiler: GpuProfiler,
     crash_trail: CrashTrail,
     pass_step: Option<Begun>,
@@ -1079,7 +1081,8 @@ impl Maxwell3dVkSession {
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
             cached_surface_snapshots: None,
-            pending_coherence_commits: Vec::new(),
+            pending_coherence_epochs: Vec::new(),
+            pending_coherence_stamps: Vec::new(),
             gpu_profiler: GpuProfiler::new(config.gpu_profile.clone()),
             crash_trail,
             pass_step: None,

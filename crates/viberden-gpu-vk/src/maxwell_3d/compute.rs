@@ -2922,7 +2922,7 @@ impl Maxwell3dVkSession {
             Ok(())
         };
         if submit_res.is_ok() {
-            self.pending_coherence_commits.clear();
+            self.clear_pending_coherence();
         } else {
             self.rollback_pending_coherence();
         }

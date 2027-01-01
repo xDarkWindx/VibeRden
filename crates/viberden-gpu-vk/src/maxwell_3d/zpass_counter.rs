@@ -40,6 +40,13 @@ pub fn record_gpu_cond_cpu_fast() {
 }
 
 #[inline]
+pub fn record_gpu_cond_cpu_fast_n(count: u64) {
+    if count != 0 {
+        GPU_COND_CPU_FAST.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline]
 pub fn record_gpu_cond_cpu_fallback() {
     GPU_COND_CPU_FALLBACK.fetch_add(1, Ordering::Relaxed);
 }

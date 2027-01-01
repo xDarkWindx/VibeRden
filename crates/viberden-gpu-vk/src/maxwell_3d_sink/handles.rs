@@ -740,6 +740,17 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.overlaps_phys(phys_ranges)
     }
 
+    /// Classifies `phys_ranges` against dirty SSBOs/reports and in-flight landings under at most
+    /// one mutex acquisition for non-blocking render condition reads.
+    #[inline]
+    #[must_use]
+    pub fn classify_dirty_ssbo_report_overlap(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> super::dirty_ssbo::ReportPhysOverlap {
+        self.dirty_ssbos.classify_report_phys_overlap(phys_ranges)
+    }
+
     /// Returns `true` if `phys_ranges` overlaps an in-flight landing, any non-report GPU-dirty
     /// SSBO's exact written bytes, or a report record with pending CPU write overlays.
     #[must_use]

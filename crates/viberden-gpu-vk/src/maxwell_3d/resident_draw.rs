@@ -2885,7 +2885,6 @@ impl Maxwell3dVkSession {
             if let Some(h) = rt_handles.get(i).copied().flatten() {
                 self.apply_coherence_with_rollback_by_handle(
                     h,
-                    &rt.key,
                     rt.region_write_epoch,
                     &rt.page_stamps,
                 );
@@ -2899,7 +2898,6 @@ impl Maxwell3dVkSession {
             if let Some(h) = zeta_handle {
                 self.apply_coherence_with_rollback_by_handle(
                     h,
-                    &z.key,
                     z.region_write_epoch,
                     &z.page_stamps,
                 );
@@ -2913,7 +2911,6 @@ impl Maxwell3dVkSession {
             }
             self.apply_coherence_with_rollback_by_handle(
                 h,
-                &rsi.key,
                 rsi.region_write_epoch,
                 &rsi.page_stamps,
             );
@@ -2947,7 +2944,7 @@ impl Maxwell3dVkSession {
                 Ok(())
             };
             if submit_res.is_ok() {
-                self.pending_coherence_commits.clear();
+                self.clear_pending_coherence();
             } else {
                 self.rollback_pending_coherence();
             }

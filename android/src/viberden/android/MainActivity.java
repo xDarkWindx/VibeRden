@@ -63,7 +63,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences settings;
     private Button keys;
     private Button driver;
-    private CheckBox fps;
+    private Button fps;
     private TextView message;
 
     @Override
@@ -81,9 +81,7 @@ public final class MainActivity extends Activity {
         docked.setChecked(settings.getBoolean(DOCKED, false));
         docked.setOnCheckedChangeListener((view, isChecked) ->
             settings.edit().putBoolean(DOCKED, isChecked).apply());
-        fps = new CheckBox(this);
-        fps.setText(R.string.show_fps);
-        fps.setOnCheckedChangeListener((view, isChecked) -> FpsView.setWanted(this, isChecked));
+        fps = button("", () -> FpsView.choose(this, this::showFpsPlace));
         LinearLayout top = row(name, button(getString(R.string.save_log), this::saveLog));
         LinearLayout options = row(docked, fps);
 
@@ -134,7 +132,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         // The player may have changed it in a game.
-        fps.setChecked(FpsView.isWanted(this));
+        showFpsPlace();
         refresh();
     }
 
@@ -189,6 +187,10 @@ public final class MainActivity extends Activity {
 
     private void showSetup(Button button, int name, boolean isThere) {
         button.setText(isThere ? getString(name) : getString(R.string.missing, getString(name)));
+    }
+
+    private void showFpsPlace() {
+        fps.setText(FpsView.describe(this));
     }
 
     private void play(Library.Game game) {

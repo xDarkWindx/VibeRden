@@ -104,14 +104,11 @@ public final class GameActivity extends Activity implements Session.Listener {
             finish();
             return;
         }
-        boolean isShown = FpsView.isWanted(this);
         new AlertDialog.Builder(this)
             .setTitle(R.string.leave_title)
             .setMessage(R.string.leave_text)
-            .setNeutralButton(isShown ? R.string.hide_fps : R.string.show_fps, (dialog, which) -> {
-                FpsView.setWanted(this, !isShown);
-                fps.setVisibility(isShown ? View.GONE : View.VISIBLE);
-            })
+            .setNeutralButton(R.string.fps_title, (dialog, which) ->
+                FpsView.choose(this, fps::place))
             .setNegativeButton(R.string.stay, null)
             .setPositiveButton(R.string.leave, (dialog, which) -> {
                 status.setText(R.string.closing);

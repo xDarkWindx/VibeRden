@@ -47,7 +47,8 @@ import java.util.concurrent.TimeUnit;
  * off too.
  * Without `game` it only draws the list of games; with `-e keys <file> -e driver <file> -e folder
  * <path>` it first adds the files and picks the folder through the buttons, as on a new phone.
- * `-e press <text>` presses whatever starts with this text before the list is drawn.
+ * `-e press <text>` presses whatever starts with this text before the list is drawn, and with
+ * `<text>><text>` one after the other.
  */
 public final class SessionCheck extends Instrumentation implements Session.Listener {
     private static final int SCREEN_WIDTH = 2340;
@@ -237,7 +238,9 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
             press(getTargetContext().getString(R.string.save_log));
         }
         if (press != null) {
-            press(press);
+            for (String text : press.split(">")) {
+                press(text);
+            }
         }
         Thread.sleep(LIST_MS);
         Bitmap screen = Bitmap.createBitmap(SCREEN_HEIGHT, SCREEN_WIDTH, Bitmap.Config.ARGB_8888);

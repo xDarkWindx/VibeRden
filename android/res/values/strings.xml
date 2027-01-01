@@ -8,8 +8,14 @@
     <string name="driver_of_file">Another one (.zip or .so)…</string>
     <string name="missing">%s: missing</string>
     <string name="docked">TV mode</string>
-    <string name="show_fps">Show FPS</string>
-    <string name="hide_fps">Hide FPS</string>
+    <string name="fps_title">Frames per second</string>
+    <string name="fps_where">FPS: %s</string>
+    <string name="fps_hidden">hidden</string>
+    <string name="fps_top_left">top left</string>
+    <string name="fps_top_middle">top middle</string>
+    <string name="fps_top_right">top right</string>
+    <string name="fps_bottom_left">bottom left</string>
+    <string name="fps_bottom_right">bottom right</string>
     <string name="fps">%1$d FPS</string>
     <string name="fps_of_both">%1$d FPS (game: %2$d)</string>
     <string name="save_log">Save log</string>

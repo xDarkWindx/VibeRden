@@ -731,7 +731,7 @@ impl ImageStage {
                 .unwrap_or(0)
                 .saturating_add(rect.height);
             let mut shrunk_dim: Option<(u32, u32)> = None;
-            let mut color_conflict: Option<(u64, u32, u32)> = None;
+            let mut color_conflict: Option<(u64, u32, u32, Option<(u32, u32)>)> = None;
             if let Some(csurf) = pre_color_key.as_ref()
                 && let Some(&(fp, _)) = csurf.key.phys_ranges.first()
                 && let Some(&(lw, lh)) = self
@@ -740,17 +740,37 @@ impl ImageStage {
                 && !is_full_rect
                 && (rect_end_x > lw || rect_end_y > lh)
             {
-                color_conflict = Some((fp, csurf.key.width, csurf.key.height));
+                let adapt = (rect.x == 0
+                    && rect.y == 0
+                    && rect.width <= csurf.key.width
+                    && rect.height <= csurf.key.height
+                    && super::resident_textures::is_same_block_linear_footprint(
+                        &csurf.key,
+                        rect.width,
+                        rect.height,
+                    ))
+                .then_some((rect.width, rect.height));
+                color_conflict = Some((fp, csurf.key.width, csurf.key.height, adapt));
             }
-            if let Some((fp, ow, oh)) = color_conflict {
-                self.mark_learned_rt_unsafe(fp, ow, oh);
+            if let Some((fp, ow, oh, adapt)) = color_conflict {
+                if let Some((nw, nh)) = adapt {
+                    self.record_learned_rt_extent(fp, ow, oh, nw, nh);
+                    if let Some(csurf) = pre_color_key.as_mut()
+                        && let Some((lw, lh)) =
+                            self.apply_learned_rt_extent(csurf, rt_opt.as_mut(), None)
+                    {
+                        shrunk_dim = Some((lw, lh));
+                    }
+                } else {
+                    self.mark_learned_rt_unsafe(fp, ow, oh);
+                }
             } else if let Some(csurf) = pre_color_key.as_mut()
                 && let Some((lw, lh)) =
                     self.apply_learned_rt_extent(csurf, rt_opt.as_mut(), None)
             {
                 shrunk_dim = Some((lw, lh));
             }
-            let mut zeta_conflict: Option<(u64, u32, u32)> = None;
+            let mut zeta_conflict: Option<(u64, u32, u32, Option<(u32, u32)>)> = None;
             if let Some(zsurf) = pre_zeta_key.as_ref()
                 && let Some(&(fp, _)) = zsurf.key.phys_ranges.first()
                 && let Some(&(lw, lh)) = self
@@ -759,10 +779,33 @@ impl ImageStage {
                 && !is_full_rect
                 && (rect_end_x > lw || rect_end_y > lh)
             {
-                zeta_conflict = Some((fp, zsurf.key.width, zsurf.key.height));
+                let adapt = (rect.x == 0
+                    && rect.y == 0
+                    && rect.width <= zsurf.key.width
+                    && rect.height <= zsurf.key.height
+                    && super::resident_textures::is_same_block_linear_footprint(
+                        &zsurf.key,
+                        rect.width,
+                        rect.height,
+                    ))
+                .then_some((rect.width, rect.height));
+                zeta_conflict = Some((fp, zsurf.key.width, zsurf.key.height, adapt));
             }
-            if let Some((fp, ow, oh)) = zeta_conflict {
-                self.mark_learned_rt_unsafe(fp, ow, oh);
+            if let Some((fp, ow, oh, adapt)) = zeta_conflict {
+                if let Some((nw, nh)) = adapt {
+                    self.record_learned_rt_extent(fp, ow, oh, nw, nh);
+                    if let Some(zsurf) = pre_zeta_key.as_mut()
+                        && let Some((lw, lh)) =
+                            self.apply_learned_rt_extent(zsurf, None, zeta_opt.as_mut())
+                    {
+                        shrunk_dim = match shrunk_dim {
+                            Some((w, h)) => Some((w.min(lw), h.min(lh))),
+                            None => Some((lw, lh)),
+                        };
+                    }
+                } else {
+                    self.mark_learned_rt_unsafe(fp, ow, oh);
+                }
             } else if let Some(zsurf) = pre_zeta_key.as_mut()
                 && let Some((lw, lh)) =
                     self.apply_learned_rt_extent(zsurf, None, zeta_opt.as_mut())

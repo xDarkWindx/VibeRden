@@ -27,6 +27,7 @@ mod session_log;
 mod shader_cmd;
 mod submit_gate;
 mod title_profile;
+mod unmapped_access;
 mod user_config;
 mod window_report;
 

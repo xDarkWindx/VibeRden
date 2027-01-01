@@ -222,6 +222,25 @@ const VIDEO_DECODE_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+const UNMAPPED_ACCESS_EXACT: PolicyModeSpec = PolicyModeSpec::exact("stop");
+const UNMAPPED_ACCESS_SPEC: PolicySpec = PolicySpec {
+    name: "unmapped_access",
+    modes: &[
+        UNMAPPED_ACCESS_EXACT,
+        PolicyModeSpec::relaxed(
+            "zero",
+            "a game that reads memory it never mapped gets zeros and goes on where a console ends it, so a fault of the emulator can show up later than where it happened",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "stop",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 const GPU_CLOCK_EXACT: PolicyModeSpec = PolicyModeSpec::exact("driver");
 const GPU_CLOCK_SPEC: PolicySpec = PolicySpec {
     name: "gpu_clock",
@@ -1961,6 +1980,8 @@ define_policy_ids! {
     ConstantsAhead => (constants_ahead, CONSTANTS_AHEAD_SPEC, CONSTANTS_AHEAD_EXACT),
     /// When the host backs the memory of the guest with pages (`ahead | on_touch`).
     GuestMemory => (guest_memory, GUEST_MEMORY_SPEC, GUEST_MEMORY_EXACT),
+    /// What becomes of a game that uses memory it never mapped (`stop | zero`, §6.3).
+    UnmappedAccess => (unmapped_access, UNMAPPED_ACCESS_SPEC, UNMAPPED_ACCESS_EXACT),
     /// How an image gets what a game drew to another one in the same memory (`land | gpu`).
     ImageAlias => (image_alias, IMAGE_ALIAS_SPEC, IMAGE_ALIAS_EXACT),
     /// What a buffer sees where the GPU drew an image (`land | forget`).

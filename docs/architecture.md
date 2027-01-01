@@ -840,6 +840,13 @@ de reserva + `MappingEpoch`, e `STXR` rejeitado sem mutação), `clear_exclusive
 `instruction_cache_op(InstructionCacheOp, GuestVAddr)`, `add_ticks`, `ticks_remaining`,
 `cntpct_el0`, `cntfrq_el0() -> u32` (§14.1 item 5) e `is_read_only_memory` (padrão conservador `false`).
 
+**Dado em endereço que o jogo nunca mapeou** (`unmapped_access=stop|zero`, `viberden-host-mem/src/unmapped_access.rs`): no
+console o jogo acaba ali, e é o que `stop` faz. `zero`, no conjunto rápido, lê zeros, descarta a escrita e segue, como o
+`Vibeden` com o dynarmic (`cpuopt_ignore_memory_aborts`, ligado de fábrica, `settings.h:312`). Fica no `CpuEnv`, então vale igual
+para interpretador, JIT e NCE. Cada acesso vira `[Error][unmapped_access]` no log, na hora, e conta em `unmapped_faults`, que
+invalida a medição. Código sem mapa, permissão negada e alinhamento continuam encerrando. Para achar o `pc` de um desses
+acessos, rode com `stop`.
+
 ### 6.2 Oráculo diferencial (`cpu_backend=verify-base|verify-fast`) e fuzzer (`viberden-cpu-oracle`)
 - **Execução diferencial (`verify-base` / `verify-fast`):** em testes unitários, homebrew e
   depuração de bugs de JIT, o modo `verify-base` (Fase 1) ou `verify-fast` (validação da Fase 2)
@@ -2904,14 +2911,14 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
 - **Som:** `AAudio` (`viberden-audio-host/src/aaudio.rs`), uma thread que mistura e escreve no ritmo do aparelho.
 - **Leitura de arquivo ocupa o núcleo do guest:** o pedido é atendido na thread do núcleo, e as outras threads do jogo nele esperam
   (no console a que lê dorme).
-- ***Kirby's Dream Buffet* fecha no OnePlus 7** (`memory_fault` em `0x8`, `pc=main+0x7f23ec`): a corrida é do jogo. Ele roda
-  `InitializeBaseSystem`, que cria a pausa, e `InitializeInfo`, que copia o ponteiro dela, ao mesmo tempo em dois núcleos. Medido: a
-  pausa nasce 97 a 111 ms depois do início e é lida aos 28 a 31 ms. A primeira é quase só memória: o alocador do jogo enche cada
-  bloco novo com `0x7FBFFFFF`, com a trava dele segurada (`main+0x885c68`), o que custa cerca de 30 ms e mais 15 mil faltas de
-  página; a segunda é só cálculo, e o telefone calcula bem mais rápido que o console (hipótese: lá a ordem sai certa por isso). No PC
-  sai certa porque o JIT ainda traduz a segunda (43 contra 110 ms). Não bastou: liberar a trava do kernel, um processador por
-  núcleo, páginas sempre residentes (67 contra 30 ms), núcleos pequenos com páginas residentes (2 boas de 5). Pular o
-  preenchimento, com um *patch* de 4 bytes na pasta de mods, bastou em 7 de 7 rodadas (0 de 3 sem ele, alternadas); falta decidir se ele é distribuído.
+- ***Kirby's Dream Buffet* lê um objeto que ainda não existe** (endereço `0x8`, `pc=main+0x7f23ec`): a corrida é do jogo, e quem o
+  mantém de pé é `unmapped_access=zero` (§6.1). Ele roda `InitializeBaseSystem`, que cria a pausa, e `InitializeInfo`, que lê dela,
+  ao mesmo tempo em dois núcleos. Medido no OnePlus 7: a pausa nasce 97 a 111 ms depois do início e é lida aos 28 a 31 ms. A
+  primeira é quase só memória (o alocador do jogo enche cada bloco novo com `0x7FBFFFFF`, `main+0x885c68`); a segunda é só cálculo, e
+  o telefone calcula bem mais rápido que o console (hipótese: lá a ordem sai certa por isso). No PC sai certa porque o JIT ainda
+  traduz a segunda. Mudar a ordem pelo emulador não bastou: liberar a trava do kernel, um processador por núcleo, páginas sempre
+  residentes, núcleos pequenos. O Eden abre o jogo no mesmo telefone porque o NCE dele pula a instrução que falhou, sem avisar
+  (`arm_nce.cpp:124`).
 - **O Android devolve memória preparada:** página só lida é a primeira que o kernel descarta (no OnePlus 7, 3,4 GB residentes viram
   3,2 em 25 s), e com um quarto da RAM reservado sobram de 1 a 2,5 GB sem preparo.
 - **Falta:** jogos de 32 bits (recusados com `nce`), atualizações, DLC e configurações no app, *swapchain* direto (hoje cada

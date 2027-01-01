@@ -201,9 +201,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L
             .guard
             .host()
             .classify_fastmem_callback(addr, size, false);
-        self.guard
-            .read_bytes(addr, &mut buf)
-            .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Read))?;
+        if let Err(err) = self.guard.read_bytes(addr, &mut buf) {
+            return self.settle(err, addr, size, MemoryAccessKind::Read, [0; N]);
+        }
         if let Some(cause) = cause {
             self.guard.host().record_fastmem_callback(cause);
         }
@@ -221,9 +221,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L
             .host()
             .classify_fastmem_callback(addr, size, true);
         let writer = self.guard.writer();
-        self.guard
-            .write_bytes(addr, writer, &bytes)
-            .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Write))?;
+        if let Err(err) = self.guard.write_bytes(addr, writer, &bytes) {
+            return self.settle(err, addr, size, MemoryAccessKind::Write, ());
+        }
         if let Some(cause) = cause {
             self.guard.host().record_fastmem_callback(cause);
         }
@@ -237,12 +237,13 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L
         let mut buf = [0_u8; N];
         let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
         let core_id = self.core_id;
-        self.guard
-            .with_segment_scratch(|host, _writer, segs| {
-                host.read_exclusive_with_scratch(core_id, addr, &mut buf, segs)
-            })
-            .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Read))?;
-        Ok(buf)
+        let read = self.guard.with_segment_scratch(|host, _writer, segs| {
+            host.read_exclusive_with_scratch(core_id, addr, &mut buf, segs)
+        });
+        match read {
+            Ok(()) => Ok(buf),
+            Err(err) => self.settle(err, addr, size, MemoryAccessKind::Read, [0; N]),
+        }
     }
 
     fn write_exclusive_fixed<const N: usize>(
@@ -257,7 +258,21 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L
             .with_segment_scratch(|host, writer, segs| {
                 host.write_exclusive_with_scratch(core_id, writer, addr, &value, &expected, segs)
             })
-            .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Write))
+            // One that failed would have the game try again for ever.
+            .or_else(|err| self.settle(err, addr, size, MemoryAccessKind::Write, true))
+    }
+
+    /// What the guest gets for an access that failed.
+    fn settle<V>(
+        &self,
+        err: GuestAccessError,
+        addr: GuestVAddr,
+        size: ByteLen,
+        access: MemoryAccessKind,
+        instead: V,
+    ) -> Result<V, CpuMemoryFault> {
+        let fault = map_access_err(err, addr, size, access);
+        self.guard.host().unmapped_accesses.settle(fault, instead)
     }
 }
 
@@ -393,9 +408,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> CpuEnv for HostCpuMemoryAdapt
             let aligned = GuestVAddr::new(addr.get() & DC_ZVA_MASK);
             let len = ByteLen::new(EXCLUSIVE_GRANULE_BYTES);
             let writer = self.guard.writer();
-            self.guard
-                .zero_range(aligned, len, writer)
-                .map_err(|err| map_access_err(err, aligned, len, MemoryAccessKind::Write))?;
+            if let Err(err) = self.guard.zero_range(aligned, len, writer) {
+                return self.settle(err, aligned, len, MemoryAccessKind::Write, ());
+            }
         }
         Ok(())
     }

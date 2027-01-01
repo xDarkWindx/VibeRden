@@ -142,6 +142,7 @@ use crate::page_windows::{PageWindow, PageWindows};
 use crate::prepare::MemoryPreparer;
 use crate::run_map::{RunMap, RunValue};
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
+use crate::unmapped_access::{UnmappedAccessSink, UnmappedAccesses};
 
 const DEFAULT_EXCLUSIVE_PROCESSORS: u32 = 8;
 
@@ -1397,6 +1398,7 @@ pub struct HostMemory<T, L> {
     fastmem_cb_protected: AtomicU64,
     fastmem_cb_marked: AtomicU64,
     preparer: OnceLock<MemoryPreparer>,
+    pub(crate) unmapped_accesses: UnmappedAccesses,
     producer_cpu_write_overlay: AtomicBool,
     /// When `true` (single-host non-verify runs), skips enqueuing `CpuWriteLogBank` entries while
     /// preserving writer registration validation and all coherence/epoch updates.
@@ -1718,6 +1720,7 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_protected: AtomicU64::new(0),
             fastmem_cb_marked: AtomicU64::new(0),
             preparer: OnceLock::new(),
+            unmapped_accesses: UnmappedAccesses::default(),
             producer_cpu_write_overlay: AtomicBool::new(false),
             write_log_discard: AtomicBool::new(false),
             write_log_non_empty: AtomicBool::new(false),
@@ -1794,6 +1797,12 @@ impl<T, L> HostMemory<T, L> {
             FastmemAccessCause::Marked => &self.fastmem_cb_marked,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// From now on the guest CPU reads zeros from an address that the game never mapped, and its
+    /// writes there go nowhere, instead of ending the game. `sink` hears of each one.
+    pub fn pass_unmapped_accesses(&self, sink: UnmappedAccessSink) {
+        self.unmapped_accesses.pass_to(sink);
     }
 
     /// Enables or disables the relaxed CPU-write overlay path over live GPU `Producer` pages.

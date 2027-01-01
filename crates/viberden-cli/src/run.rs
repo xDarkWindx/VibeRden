@@ -22244,6 +22244,17 @@ impl SingleCpuRuntimeOptions<'_> {
     fn live_control(&self) -> Option<Arc<LiveControlMetrics>> {
         self.control.map(|(live, _)| Arc::clone(live))
     }
+
+    fn pass_unmapped_accesses(&self, host: &CliHostMemory, policies: &PolicySet) {
+        if passes_unmapped_accesses(policies) {
+            let sink = crate::unmapped_access::sink(self.session_log.as_ref(), self.live_control());
+            host.pass_unmapped_accesses(sink);
+        }
+    }
+}
+
+fn passes_unmapped_accesses(policies: &PolicySet) -> bool {
+    policies.mode_name(PolicyId::UnmappedAccess) == "zero"
 }
 
 #[cfg(test)]
@@ -22451,6 +22462,7 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
+    opts.pass_unmapped_accesses(host, policies);
     attach_session_to_live_input(
         opts.live_input.as_ref(),
         present_handle.as_ref(),
@@ -22700,6 +22712,7 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
+    opts.pass_unmapped_accesses(host, policies);
     attach_session_to_live_input(
         opts.live_input.as_ref(),
         present_handle.as_ref(),
@@ -22995,6 +23008,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a, C: CpuCore<HostMultiCoreCpuE
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
+    opts.pass_unmapped_accesses(host, policies);
     if policies.mode_name(PolicyId::VideoDecode) == "ahead" {
         booted
             .nvdrv_state
@@ -24476,6 +24490,11 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
+    opts.pass_unmapped_accesses(host_a, policies);
+    if passes_unmapped_accesses(policies) {
+        // The other host runs the same guest: heard once is enough.
+        host_b.pass_unmapped_accesses(crate::unmapped_access::sink(None, None));
+    }
     attach_session_to_live_input(
         opts.live_input.as_ref(),
         present_handle.as_ref(),
@@ -25037,6 +25056,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::ConstantsAhead
             | PolicyId::GuestMemory
             | PolicyId::CpuColdCode
+            | PolicyId::UnmappedAccess
             | PolicyId::ImageAlias
             | PolicyId::ImageToBuffer
             | PolicyId::GpuPointerRead
@@ -28614,6 +28634,7 @@ fn finish_run_session_artifacts(
             summary.build_benchmark_clean,
         );
         apply_frame_stream_benchmark_gate(&mut health, args.log.frame_tcp.is_some());
+        crate::unmapped_access::count_in_health(&mut health, &writer);
         crate::frame_trace::gate_benchmark(&mut health, viberden_frame_trace::armed().is_some());
         if health.exit_marker == Some(ExitMarker::Unclean) {
             writer.record_critical_error("stop", &stop_reason_label(summary.report.stop_reason))?;
@@ -39626,6 +39647,103 @@ mod tests {
         .unwrap();
         assert_eq!(live_f2.unmapped_faults.load(Ordering::Relaxed), 1);
         assert!(!live_f2.benchmark_valid.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn a_game_goes_on_with_zeros_from_memory_it_never_mapped_and_the_log_says_so() {
+        // Only with a zero from address 0 does it get past the third step, write there and exit.
+        let code: [u32; 6] = [
+            0xD280_0021, // mov x1, #1
+            0xD280_0000, // mov x0, #0
+            0xF940_0001, // ldr x1, [x0]
+            0xB500_0001, // cbnz x1, .
+            0xF900_0001, // str x1, [x0]
+            0xD400_00E1, // svcExitProcess
+        ];
+        let (nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &code,
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x5F; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let image = GuestImage::Nro(&nro);
+        let run = |mode: &str, path: &str| {
+            let given = format!("unmapped_access={mode}");
+            let policies = PolicySet::default().overridden(Some(&given)).effective;
+            let live = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
+            live.benchmark_valid.store(true, Ordering::Release);
+            let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let log = viberden_policy::LogSelection::off();
+            let log = crate::session_log::SessionLogWriter::create(log, None, None).unwrap();
+            let log = std::sync::Arc::new(std::sync::Mutex::new(log));
+            let opts = super::SingleCpuRuntimeOptions {
+                session_log: Some(std::sync::Arc::clone(&log)),
+                ..super::SingleCpuRuntimeOptions::test_with_control(Some((&live, &quit)))
+            };
+            let sd = Box::new(MemorySdFs::new());
+            let (platform, dram) = (Platform::Switch1, DramLayout::Gb4);
+            let bytes = super::DEFAULT_CLI_DRAM_BYTES;
+            let none = super::BootHostResources::default();
+            let stop = match path {
+                "one core" => run_with_single_host(bytes, |host| {
+                    super::execute_single_cpu_on_host_with_control(
+                        host, &image, platform, dram, &policies, None, 100, 0, sd, opts,
+                        |_facts| Ok(InterpA64::new()),
+                    )
+                })
+                .map(|(report, _, _)| report.stop_reason),
+                "two hosts" => super::run_with_dual_hosts(bytes, |host_a, host_b| {
+                    super::execute_verify_dual_cpu_on_hosts_with_options(
+                        host_a, host_b, &image, platform, dram, &policies, None, 100, sd, none,
+                        opts, |_facts| Ok((InterpA64::new(), InterpA64::new())),
+                    )
+                })
+                .map(|(outcome, _, _)| match outcome {
+                    VerifyOutcome::Matched(report) => report.stop_reason,
+                    VerifyOutcome::Diverged(at) => panic!("{at:?}"),
+                }),
+                _ => super::run_with_multicore_host_fastmem(
+                    bytes,
+                    viberden_memory_model::PageRewatchConfig::Always,
+                    4,
+                    |host| {
+                        super::execute_multicore_cpu_on_host_with_resources(
+                            host, &image, platform, dram, &policies, None, 100, 0, sd, none, opts,
+                            |_facts, cores| Ok((0..cores).map(|_| InterpA64::new()).collect()),
+                        )
+                    },
+                )
+                .map(|((report, _, _), _, _)| report.stop_reason),
+            };
+            let faults = live.unmapped_faults.load(Ordering::Relaxed);
+            assert!(!live.benchmark_valid.load(Ordering::Acquire), "{mode} {path}");
+            let log = log.lock().unwrap();
+            let mut health = crate::session_log::HealthSummary {
+                benchmark_valid: true,
+                ..Default::default()
+            };
+            crate::unmapped_access::count_in_health(&mut health, &log);
+            assert_eq!(health.benchmark_valid, health.unmapped_faults == 0);
+            (stop.unwrap(), faults, health.unmapped_faults, log.tail_lines(64))
+        };
+        for path in ["one core", "two hosts", "four cores"] {
+            let (stop, faults, told, _) = run("stop", path);
+            assert!(matches!(stop, StopReason::MemoryFault { .. }), "{path}: {stop:?}");
+            assert_eq!((faults, told), (1, 0), "{path}");
+
+            let (stop, faults, told, lines) = run("zero", path);
+            assert_eq!(stop, StopReason::ProcessExited, "{path}");
+            assert_eq!((faults, told), (2, 2), "{path}");
+            let lines: Vec<_> = (lines.iter())
+                .filter(|line| line.contains("[unmapped_access]"))
+                .collect();
+            assert!(lines[0].contains("count=1 Read of 8 B at 0x0 passed"), "{lines:?}");
+            assert!(lines[1].contains("count=2 Write of 8 B at 0x0 passed"), "{lines:?}");
+        }
     }
 
     #[cfg(all(windows, feature = "dynarmic"))]

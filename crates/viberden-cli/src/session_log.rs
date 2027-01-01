@@ -306,6 +306,11 @@ impl SessionLogWriter {
         self.push_line(&line)
     }
 
+    /// How many errors of `category` the session had so far.
+    pub(crate) fn errors_of(&self, category: &str) -> u64 {
+        self.budgets.get(category).map_or(0, |budget| budget.total())
+    }
+
     pub(crate) fn record_critical_error_count(
         &mut self,
         category: &str,

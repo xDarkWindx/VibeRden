@@ -27,6 +27,7 @@ pub const FAST_PRESET: &[(&str, &str)] = &[
     ("heap_texture_read", "known"),
     ("video_decode", "ahead"),
     ("gpu_clock", "held"),
+    ("unmapped_access", "zero"),
 ];
 
 #[cfg(test)]

@@ -20977,13 +20977,25 @@ enum PresentFramePayload {
         height: u32,
         rgba: Vec<u8>,
     },
+    /// A picture that the GPU still draws.
+    OnItsWay {
+        copy: viberden_gpu_vk::maxwell_3d::PresentCopy,
+        place: crate::present_places::PresentPlace,
+    },
 }
 
 impl PresentFramePayload {
+    /// The memory of a frame that nobody will see. Waits for one that the GPU still draws, so that
+    /// the game does not run away from the GPU while nobody takes its frames.
     fn into_buf(self) -> Vec<u8> {
         match self {
             Self::Tiled { tiled, .. } => tiled,
             Self::Rgba { rgba, .. } => rgba,
+            Self::OnItsWay { copy, place } => {
+                copy.skip();
+                drop(place);
+                Vec::new()
+            }
         }
     }
 }
@@ -21050,6 +21062,9 @@ impl PresentBufferRecycler {
     }
 
     fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
         buf.clear();
         let mut overflow = None;
         if let Ok(mut guard) = self.pool.lock() {
@@ -21068,6 +21083,19 @@ impl PresentBufferRecycler {
         self.pool
             .lock()
             .is_ok_and(|g| g.iter().any(|buf| buf.capacity() > 0))
+    }
+}
+
+/// A frame that nobody will see.
+struct DisplacedFrame {
+    frame: PendingPresentFrame,
+    recycler: Arc<PresentBufferRecycler>,
+}
+
+impl DisplacedFrame {
+    /// May wait for the GPU, so no lock that the game needs may be held.
+    fn put_away(self) {
+        self.recycler.recycle(self.frame.payload.into_buf());
     }
 }
 
@@ -21113,6 +21141,11 @@ fn decode_present_frame(
             height,
             rgba,
         } => Some((width, height, Some(rgba))),
+        PresentFramePayload::OnItsWay { copy, place } => {
+            let (width, height, rgba) = copy.read(recycler.take()).ok()?;
+            drop(place);
+            Some((width, height, Some(rgba)))
+        }
     }
 }
 
@@ -21399,6 +21432,7 @@ fn request_presenter_screenshot(
 struct AsyncFramePresenter {
     mailbox: Arc<(Mutex<PresentMailboxState>, Condvar)>,
     recycler: Arc<PresentBufferRecycler>,
+    places: crate::present_places::PresentPlaces,
     join: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     present_pipeline_worker_alive: Option<Arc<AtomicBool>>,
@@ -21426,6 +21460,7 @@ impl AsyncFramePresenter {
         Ok(Self {
             mailbox,
             recycler,
+            places: crate::present_places::PresentPlaces::default(),
             join: Some(join),
             #[cfg(test)]
             present_pipeline_worker_alive,
@@ -21448,12 +21483,18 @@ impl AsyncFramePresenter {
     }
 
     fn post(&self, frame: PendingPresentFrame) {
+        // Return any displaced buffer to the recycler strictly OUTSIDE the mailbox lock.
+        if let Some(displaced) = self.swap_in(frame) {
+            displaced.put_away();
+        }
+    }
+
+    /// Posts `frame` and gives the one that nobody took before it, or `frame` if nobody will.
+    #[must_use]
+    fn swap_in(&self, frame: PendingPresentFrame) -> Option<DisplacedFrame> {
         let (lock, cvar) = &*self.mailbox;
         let displaced = {
-            let Ok(mut state) = lock.lock() else {
-                drop(frame);
-                return;
-            };
+            let mut state = lock.lock().ok()?;
             if state.closed {
                 Some(frame)
             } else {
@@ -21465,10 +21506,10 @@ impl AsyncFramePresenter {
                 prev
             }
         };
-        // Return any displaced buffer to the recycler strictly OUTSIDE the mailbox lock.
-        if let Some(old) = displaced {
-            self.recycler.recycle(old.payload.into_buf());
-        }
+        displaced.map(|frame| DisplacedFrame {
+            frame,
+            recycler: Arc::clone(&self.recycler),
+        })
     }
 
     fn post_rate(&self, rate: crate::frame_stream::DisplayRatePacket) {
@@ -21922,6 +21963,10 @@ impl LiveInputHub {
             .is_none_or(crate::frame_stream::FrameStreamInputReader::is_disconnected)
     }
 
+    fn present_places(&self) -> Option<crate::present_places::PresentPlaces> {
+        (self.frame_presenter.as_ref()).map(|presenter| presenter.places.clone())
+    }
+
     fn should_capture_present_frames(&self) -> bool {
         self.frame_presenter.is_some() && !self.is_frame_stream_disconnected()
     }
@@ -22256,32 +22301,24 @@ impl LiveInputHub {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "posts already-normalized RGBA8 framebuffer and frame telemetry to async presenter mailbox"
+        reason = "posts a picture on its way from the GPU and frame telemetry to async presenter mailbox"
     )]
-    fn submit_owned_rgba8_present_frame(
+    fn submit_present_copy(
         &self,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
+        copy: viberden_gpu_vk::maxwell_3d::PresentCopy,
+        place: crate::present_places::PresentPlace,
         frame_index: u64,
         steps: u64,
         draws_3d: u64,
         clears_3d: u64,
-    ) {
-        let Some(presenter) = self.frame_presenter.as_ref() else {
-            return;
-        };
-        presenter.post(PendingPresentFrame {
-            payload: PresentFramePayload::Rgba {
-                width,
-                height,
-                rgba,
-            },
+    ) -> Option<DisplacedFrame> {
+        self.frame_presenter.as_ref()?.swap_in(PendingPresentFrame {
+            payload: PresentFramePayload::OnItsWay { copy, place },
             frame_index,
             steps,
             draws_3d: u32::try_from(draws_3d).unwrap_or(u32::MAX),
             clears_3d: u32::try_from(clears_3d).unwrap_or(u32::MAX),
-        });
+        })
     }
 
     #[cfg(test)]
@@ -28064,14 +28101,18 @@ fn execute_vi_present_job(
             // Switch VI primary display scanout is opaque (hardware ignores framebuffer alpha
             // even on RGBA8888 swapchains, e.g. Shovel Knight Dig clearing sky alpha to 0).
             let force_opaque_alpha = true;
-            let resident_rgba = if supported_direct_transform
+            let on_its_way = if supported_direct_transform
                 && let Some((crop_opt, _out_w, _out_h)) = resolve_direct_crop(info)
                 && let Some(land_handle) = host_cb.lander().land_handle()
                 && let Some((_guest_va, _tiled_size, phys_ranges)) =
                     resolve_presented_phys_ranges(host_cb, nvdrv_cb, info)
             {
+                let places = input_cb
+                    .and_then(|arc| arc.lock().ok()?.present_places())
+                    .unwrap_or_default();
+                let place = places.take();
                 land_handle
-                    .try_readback_resident_rgba8(
+                    .copy_resident_for_present(
                         phys_ranges,
                         info.width,
                         info.height,
@@ -28081,23 +28122,27 @@ fn execute_vi_present_job(
                     )
                     .ok()
                     .flatten()
+                    .map(|copy| (copy, place))
             } else {
                 None
             };
-            if let Some((out_w, out_h, rgba8)) = resident_rgba {
+            if let Some((copy, place)) = on_its_way {
+                let mut displaced = None;
                 if let Some(input_arc) = input_cb
                     && let Ok(mut hub) = input_arc.lock()
                 {
-                    hub.submit_owned_rgba8_present_frame(
-                        out_w,
-                        out_h,
-                        rgba8,
+                    displaced = hub.submit_present_copy(
+                        copy,
+                        place,
                         info.frame_number,
                         steps,
                         total_draws,
                         total_clears,
                     );
                     disconnect_warning = hub.take_unlogged_disconnect_reason();
+                }
+                if let Some(displaced) = displaced {
+                    displaced.put_away();
                 }
             } else {
                 let maybe_buf = input_cb.and_then(|arc| {

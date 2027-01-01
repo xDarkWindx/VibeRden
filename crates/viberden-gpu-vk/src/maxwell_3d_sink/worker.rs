@@ -56,7 +56,7 @@ use crate::maxwell_3d::{
     ZPassLedger, ZPassReportTarget, is_report_page_id, load_pipeline_cache_from_disk,
     save_pipeline_cache_to_disk,
 };
-use crate::maxwell_3d::{EarlyCopy, SsboPart};
+use crate::maxwell_3d::{EarlyCopy, PresentCopy, SsboPart};
 use crate::maxwell_3d_state::{
     BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount, Maxwell3dTextureUpload,
     MaxwellDepthFormat, RasterizerState, StencilState,
@@ -66,9 +66,6 @@ use crate::renderdoc_api::RenderDocApi;
 use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, ResidentSurfacePackingMeta};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
-
-/// Width, height and RGBA8 pixels read back for a present.
-pub(super) type PresentPixels = (u32, u32, Vec<u8>);
 
 /// Bytecode digests of the TCS, TES and GS stages in use.
 type OptionalStageDigests = (
@@ -1251,14 +1248,14 @@ pub(super) struct ReadbackResidentSurfaceMsg {
     pub(super) reply: SyncSender<Result<Option<ResidentSurfaceReadbackBytes>, VkBackendError>>,
 }
 
-pub(super) struct ReadbackResidentRgba8Msg {
+pub(super) struct CopyForPresentMsg {
     pub(super) phys_ranges: Vec<(u64, u64)>,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) crop: Option<[u32; 4]>,
     pub(super) flip_v: bool,
     pub(super) force_opaque_alpha: bool,
-    pub(super) reply: SyncSender<Result<Option<PresentPixels>, VkBackendError>>,
+    pub(super) reply: SyncSender<Result<Option<PresentCopy>, VkBackendError>>,
 }
 
 pub(super) struct EvictResidentSurfacesMsg {
@@ -1379,7 +1376,7 @@ pub(super) enum WorkerMsg {
     },
     MarkSurfaceClean(Box<MarkSurfaceCleanMsg>),
     ReadbackResidentSurface(Box<ReadbackResidentSurfaceMsg>),
-    ReadbackResidentRgba8(Box<ReadbackResidentRgba8Msg>),
+    CopyForPresent(Box<CopyForPresentMsg>),
     EvictResidentSurfaces(Box<EvictResidentSurfacesMsg>),
     /// Answers with the images that owe nothing (or fewer bytes) any more.
     ForgetLeftovers(Box<ForgetLeftoversMsg>),
@@ -1450,7 +1447,7 @@ impl WorkerMsg {
             Self::CheckProducerGen { .. } => "CheckProducerGen",
             Self::MarkSurfaceClean { .. } => "MarkSurfaceClean",
             Self::ReadbackResidentSurface { .. } => "ReadbackResidentSurface",
-            Self::ReadbackResidentRgba8 { .. } => "ReadbackResidentRgba8",
+            Self::CopyForPresent { .. } => "CopyForPresent",
             Self::EvictResidentSurfaces { .. } => "EvictResidentSurfaces",
             Self::ForgetLeftovers { .. } => "ForgetLeftovers",
             Self::ForgetLeftoversAsync { .. } => "ForgetLeftoversAsync",
@@ -5174,8 +5171,8 @@ impl WorkerState {
                 };
                 let _ = reply.send(res);
             }
-            WorkerMsg::ReadbackResidentRgba8(b) => {
-                let ReadbackResidentRgba8Msg {
+            WorkerMsg::CopyForPresent(b) => {
+                let CopyForPresentMsg {
                     phys_ranges,
                     width,
                     height,
@@ -5188,10 +5185,9 @@ impl WorkerState {
                 let mut presented = false;
                 let res = match self.session.as_mut() {
                     Some(s) => {
-                        let out = s.try_readback_resident_rgba8(
+                        let out = s.copy_resident_for_present(
                             &phys_ranges,
-                            width,
-                            height,
+                            (width, height),
                             crop,
                             flip_v,
                             force_opaque_alpha,

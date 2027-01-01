@@ -19,6 +19,7 @@ mod inspect;
 mod library_scan;
 mod mods;
 mod nup_romfs;
+mod present_places;
 mod replay;
 mod run;
 mod save_state;

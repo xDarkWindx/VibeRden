@@ -25,6 +25,7 @@ mod pipeline;
 mod pipeline_cache_saver;
 mod pipeline_disk_cache;
 mod present;
+mod present_copies;
 mod recent_pool;
 mod requests;
 mod resident_draw;
@@ -123,6 +124,7 @@ pub(crate) use list_slots::ListSnapshotSrc;
 use pending_reads::PendingReads;
 pub use perf::Vk3dPerfSnapshot;
 pub(crate) use perf::{SubmitCause, Vk3dPerfAtomics};
+pub use present_copies::PresentCopy;
 use pipeline::create_vk_pipeline_cache;
 pub use pipeline::{
     AsyncPipelineCompileMode, Maxwell3dPipelineKey, Maxwell3dTessellationStages,
@@ -685,6 +687,7 @@ pub struct Maxwell3dVkSession {
     resident_keys_by_content_id: FxHashMap<u64, ResidentTexKeyList>,
     pub(crate) resident_ssbos: ResidentSsboBuffers,
     cpu_copies: cpu_copies::CpuCopiesInFlight,
+    present_copies: present_copies::PresentCopies,
     ready_rest_copies: FxHashMap<u64, hand_over::ReadyRestCopy>,
     ready_rest_staging_pool: Vec<VkBufferEntry>,
     hand_over_rest_history: FxHashMap<u64, u64>,
@@ -1002,6 +1005,7 @@ impl Maxwell3dVkSession {
             resident_keys_by_content_id: FxHashMap::default(),
             resident_ssbos: ResidentSsboBuffers::default(),
             cpu_copies: cpu_copies::CpuCopiesInFlight::default(),
+            present_copies: present_copies::PresentCopies::default(),
             ready_rest_copies: FxHashMap::default(),
             ready_rest_staging_pool: Vec::new(),
             hand_over_rest_history: FxHashMap::default(),
@@ -1517,6 +1521,7 @@ impl Maxwell3dVkSession {
         self.resident_ssbos.destroy(ctx);
         self.list_slots.destroy(ctx);
         self.cpu_copies.destroy(ctx);
+        self.present_copies.destroy(ctx);
         for (_, ready) in std::mem::take(&mut self.ready_rest_copies) {
             ready.staging.destroy(ctx);
         }

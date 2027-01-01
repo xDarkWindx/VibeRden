@@ -21,7 +21,8 @@ use super::surface_mirror::Surfaces;
 use super::target_layers::PackedSurface;
 use super::textures::ResidentTexLookupCtx;
 use super::vk_err_to_exec_err;
-use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
+use super::worker::{PendingAsyncMsgs, WorkerMsg};
+use crate::maxwell_3d::PresentCopy;
 use crate::VkBackendError;
 use crate::maxwell_3d::{Vk3dPerfAtomics, is_report_page_id};
 use crate::maxwell_3d_pool::{
@@ -1251,9 +1252,10 @@ impl VkMaxwell3dLandHandle {
         self.dirty_surfaces.overlaps(phys_ranges)
     }
 
-    /// Non-destructively reads back a live resident Color RT matching `phys_ranges` directly
-    /// into linear `RGBA8888` pixels without clearing `dirty_on_gpu` or landing to guest RAM.
-    pub fn try_readback_resident_rgba8(
+    /// Puts a copy of the live resident Color RT matching `phys_ranges` in the queue of the GPU,
+    /// without clearing `dirty_on_gpu` or landing to guest RAM. Whoever shows the picture waits for
+    /// it; the guest may draw over its image right away.
+    pub fn copy_resident_for_present(
         &self,
         mut phys_ranges: Vec<(u64, u64)>,
         width: u32,
@@ -1261,7 +1263,7 @@ impl VkMaxwell3dLandHandle {
         crop: Option<[u32; 4]>,
         flip_v: bool,
         force_opaque_alpha: bool,
-    ) -> Result<Option<PresentPixels>, VkBackendError> {
+    ) -> Result<Option<PresentCopy>, VkBackendError> {
         join_phys_ranges(&mut phys_ranges);
         if phys_ranges.is_empty() || width == 0 || height == 0 {
             return Ok(None);
@@ -1278,8 +1280,8 @@ impl VkMaxwell3dLandHandle {
             return Ok(None);
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerMsg::ReadbackResidentRgba8(Box::new(
-            super::worker::ReadbackResidentRgba8Msg {
+        tx.send(WorkerMsg::CopyForPresent(Box::new(
+            super::worker::CopyForPresentMsg {
                 phys_ranges,
                 width,
                 height,

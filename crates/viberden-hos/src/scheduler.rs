@@ -17,7 +17,7 @@ use crate::placement::{Candidate, MOST_URGENT_THAT_LETS_OTHERS_MOVE, place};
 use crate::result::ResultCode;
 
 /// Most application cores a scheduler plays; the consoles have 4 and 6.
-const MAX_CORES: u8 = 16;
+pub(crate) const MAX_CORES: u8 = 16;
 
 /// The core of the Switch that is mostly for the system. The Switch 2 has others for it, which are
 /// not among those of applications.
@@ -118,6 +118,11 @@ pub struct KernelScheduler {
     /// priority/affinity state change (enables lock-free no-op `SleepThread(<=0)` bypass).
     #[state(skip, reason = "monotonic scheduler mutation counter")]
     sched_gen: u64,
+    /// Per-core monotonic counters bumped only when scheduling state that can affect `core`
+    /// (`running[core]`, `ready_queue` entries with `active_core == Some(core)`, or priority/pin/
+    /// pause/loan changes) mutates, so `SleepThread(0)` bypass survives unrelated cross-core SVCs.
+    #[state(skip, reason = "per-core monotonic scheduler mutation counters")]
+    core_sched_gen: [u64; MAX_CORES as usize],
 }
 
 impl KernelScheduler {
@@ -151,6 +156,7 @@ impl KernelScheduler {
             core_loans: 0,
             core_loan_max_ticks: 0,
             sched_gen: 1,
+            core_sched_gen: [1; MAX_CORES as usize],
         }
     }
 
@@ -160,6 +166,15 @@ impl KernelScheduler {
         self.sched_gen
     }
 
+    /// Per-core monotonic scheduler mutation generation (bumped only on changes affecting `core`).
+    #[must_use]
+    pub fn core_sched_gen(&self, core: u8) -> u64 {
+        self.core_sched_gen
+            .get(usize::from(core))
+            .copied()
+            .unwrap_or(self.sched_gen)
+    }
+
     /// Returns `true` when any core currently holds an active IPC core loan.
     #[must_use]
     pub const fn has_active_loans(&self) -> bool {
@@ -167,11 +182,72 @@ impl KernelScheduler {
     }
 
     #[inline]
-    fn bump_sched_gen(&mut self) {
+    fn bump_global_sched_gen(&mut self) {
         self.sched_gen = self.sched_gen.wrapping_add(1);
         if self.sched_gen == 0 {
             self.sched_gen = 1;
         }
+    }
+
+    #[inline]
+    fn bump_core_gen_slot(slot: &mut u64) {
+        *slot = slot.wrapping_add(1);
+        if *slot == 0 {
+            *slot = 1;
+        }
+    }
+
+    #[inline]
+    fn bump_sched_gen_all(&mut self) {
+        self.bump_global_sched_gen();
+        for slot in self
+            .core_sched_gen
+            .iter_mut()
+            .take(usize::from(self.core_count))
+        {
+            Self::bump_core_gen_slot(slot);
+        }
+    }
+
+    #[inline]
+    fn bump_sched_gen_mask(&mut self, core_mask: u64) {
+        self.bump_global_sched_gen();
+        let count = usize::from(self.core_count);
+        let limit = if count >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << count).wrapping_sub(1)
+        };
+        let mut m = core_mask & limit;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            if let Some(slot) = self.core_sched_gen.get_mut(c) {
+                Self::bump_core_gen_slot(slot);
+            }
+            m &= m - 1;
+        }
+    }
+
+    #[inline]
+    fn thread_core_mask(t: &KThread) -> u64 {
+        let mut m = 0u64;
+        if let Some(c) = t.active_core {
+            m |= 1u64 << c;
+        }
+        if let Some(c) = t.current_core {
+            m |= 1u64 << c;
+        }
+        m
+    }
+
+    #[inline]
+    fn bump_sched_gen_for_thread(
+        &mut self,
+        objects: &KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) {
+        let mask = get_thread(objects, handle).map_or(u64::MAX, Self::thread_core_mask);
+        self.bump_sched_gen_mask(mask);
     }
 
     /// Returns the number of application CPU cores managed by this scheduler.
@@ -209,7 +285,7 @@ impl KernelScheduler {
             }
         }
         self.active_loans = 0;
-        self.bump_sched_gen();
+        self.bump_sched_gen_all();
     }
 
     #[inline]
@@ -317,8 +393,10 @@ impl KernelScheduler {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
         thread.state = ThreadState::Runnable;
+        let core_mask = Self::thread_core_mask(thread);
         if !self.is_held_back(handle) {
             self.ready_queue.push_back(handle);
+            self.bump_sched_gen_mask(core_mask);
             self.reschedule(objects);
         }
         Ok(())
@@ -348,6 +426,7 @@ impl KernelScheduler {
         target: KernelObjectHandle,
     ) {
         self.stop_waits.insert(caller, target);
+        self.bump_sched_gen_all();
         if self.is_pinned(target) {
             self.give_up_core_to_stop(objects, caller);
             self.reschedule(objects);
@@ -361,16 +440,22 @@ impl KernelScheduler {
 
     /// Ends [`Self::wait_for_stop`].
     pub(crate) fn end_stop_wait(&mut self, caller: KernelObjectHandle) {
-        self.stop_waits.remove(&caller);
+        if self.stop_waits.remove(&caller).is_some() {
+            self.bump_sched_gen_all();
+        }
     }
 
     /// Ends every wait for a thread that is not pinned: with all cores on one host thread, it stopped
     /// when it lost its core.
     pub(crate) fn end_settled_stop_waits(&mut self) {
+        let before = self.stop_waits.len();
         let Self {
             stop_waits, pinned, ..
         } = self;
         stop_waits.retain(|_, target| pinned.contains(&Some(*target)));
+        if self.stop_waits.len() != before {
+            self.bump_sched_gen_all();
+        }
     }
 
     fn waits_for_pinned(&self, handle: KernelObjectHandle) -> bool {
@@ -415,6 +500,7 @@ impl KernelScheduler {
             return false;
         };
         *slot = Some(handle);
+        self.bump_sched_gen_all();
         self.detach_from_running_and_ready(objects, handle);
         if let Some(other) = self.running_thread(core) {
             self.back_to_ready(objects, other);
@@ -443,6 +529,7 @@ impl KernelScheduler {
             return;
         };
         *slot = None;
+        self.bump_sched_gen_all();
         let paused = self.paused_threads.contains(&handle);
         // It may have been paused meanwhile, and its core mask may have changed.
         if let Ok(t) = get_thread_mut(objects, handle)
@@ -477,6 +564,7 @@ impl KernelScheduler {
         if !self.paused_threads.insert(handle) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
+        self.bump_sched_gen_all();
         if self.is_pinned(handle) {
             return Ok(());
         }
@@ -503,6 +591,7 @@ impl KernelScheduler {
         if !self.paused_threads.remove(&handle) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
+        self.bump_sched_gen_all();
         if state == ThreadState::Runnable {
             if !self.ready_queue.contains(&handle) {
                 self.ready_queue.push_back(handle);
@@ -628,6 +717,7 @@ impl KernelScheduler {
             self.next_wake_tick = next_min;
 
             for handle in expired {
+                let mut woke_mask = 0u64;
                 if let Ok(thread) = get_thread_mut(objects, handle) {
                     match thread.state {
                         ThreadState::Sleeping => {
@@ -636,6 +726,7 @@ impl KernelScheduler {
                             thread.wait_result = ResultCode::SUCCESS;
                             if !self.is_held_back(handle) {
                                 self.ready_queue.push_back(handle);
+                                woke_mask = Self::thread_core_mask(thread);
                             }
                             woken = woken.saturating_add(1);
                         }
@@ -648,6 +739,7 @@ impl KernelScheduler {
                             self.sync_waiters.retain(|&h| h != handle);
                             if !self.is_held_back(handle) {
                                 self.ready_queue.push_back(handle);
+                                woke_mask = Self::thread_core_mask(thread);
                             }
                             woken = woken.saturating_add(1);
                         }
@@ -661,11 +753,15 @@ impl KernelScheduler {
                             self.address_arbiter_waiters.retain(|&h| h != handle);
                             if !self.is_held_back(handle) {
                                 self.ready_queue.push_back(handle);
+                                woke_mask = Self::thread_core_mask(thread);
                             }
                             woken = woken.saturating_add(1);
                         }
                         _ => {}
                     }
+                }
+                if woke_mask != 0 {
+                    self.bump_sched_gen_mask(woke_mask);
                 }
             }
         }
@@ -831,6 +927,7 @@ impl KernelScheduler {
             self.untrack_timed_waiter(target);
             if !self.is_held_back(target) {
                 self.ready_queue.push_back(target);
+                self.bump_sched_gen_for_thread(objects, target);
             }
             self.reschedule(objects);
         } else {
@@ -851,6 +948,7 @@ impl KernelScheduler {
         let thread = get_thread_mut(objects, target)?;
         thread.base_priority = valid;
         self.propagate_priority_inheritance(objects, target);
+        self.bump_sched_gen_for_thread(objects, target);
         self.reschedule(objects);
         Ok(())
     }
@@ -864,9 +962,13 @@ impl KernelScheduler {
         ideal_core: i32,
         affinity_mask: u64,
     ) -> Result<(), ResultCode> {
-        let (cur_ideal, cur_core) = {
+        let (cur_ideal, cur_core, old_mask) = {
             let thread = get_thread(objects, target)?;
-            (thread.ideal_core, thread.current_core)
+            (
+                thread.ideal_core,
+                thread.current_core,
+                Self::thread_core_mask(thread),
+            )
         };
         let (new_ideal, new_mask) = if ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
             (Some(self.process_core), 1u64 << self.process_core)
@@ -883,6 +985,8 @@ impl KernelScheduler {
         {
             thread.active_core = new_ideal.or_else(|| highest_core(new_mask));
         }
+        let updated_mask = old_mask | Self::thread_core_mask(thread);
+        self.bump_sched_gen_mask(updated_mask);
 
         if let Some(core) = cur_core
             && (new_mask & (1u64 << core)) == 0
@@ -894,6 +998,7 @@ impl KernelScheduler {
                 t.current_core = None;
             }
             self.ready_queue.push_back(target);
+            self.bump_sched_gen_for_thread(objects, target);
         }
         self.reschedule(objects);
         Ok(())
@@ -1023,7 +1128,7 @@ impl KernelScheduler {
     /// `waiting_mutex_owner` chain, bounded by `mutex_waiters.len() + 1` to guarantee termination
     /// even under adversarial/cyclic guest lock graphs.
     pub(crate) fn propagate_priority_inheritance(
-        &self,
+        &mut self,
         objects: &mut KernelObjectStore,
         start: KernelObjectHandle,
     ) {
@@ -1046,9 +1151,12 @@ impl KernelScheduler {
             if effective == cur_prio {
                 break;
             }
+            let mut core_mask = 0u64;
             if let Ok(t) = get_thread_mut(objects, cur) {
                 t.priority = effective;
+                core_mask = Self::thread_core_mask(t);
             }
+            self.bump_sched_gen_mask(core_mask);
             let Some(next) = next_owner else {
                 break;
             };
@@ -1110,8 +1218,10 @@ impl KernelScheduler {
         t.waiting_condvar_addr = None;
         t.wait_objects.clear();
         t.wait_result = result;
+        let core_mask = Self::thread_core_mask(t);
         if !self.is_held_back(thread) {
             self.ready_queue.push_back(thread);
+            self.bump_sched_gen_mask(core_mask);
         }
         Ok(())
     }
@@ -1215,7 +1325,6 @@ impl KernelScheduler {
         if self.ready_queue.is_empty() {
             return;
         }
-        self.bump_sched_gen();
         let mut runnable = std::mem::take(&mut self.runnable);
         let mut candidates = std::mem::take(&mut self.candidates);
         runnable.clear();
@@ -1279,6 +1388,7 @@ impl KernelScheduler {
             self.back_to_ready(objects, before);
             // It goes on ahead of the threads that already waited, here or at its new core.
             self.ready_queue.push_front(before);
+            self.bump_sched_gen_for_thread(objects, before);
         }
         for (core, top) in (0u8..).zip(tops) {
             if let Some(next) = chosen(top)
@@ -1305,16 +1415,20 @@ impl KernelScheduler {
         core: u8,
         handle: KernelObjectHandle,
     ) {
-        self.bump_sched_gen();
         if let Some(slot) = self.running.get_mut(usize::from(core)) {
             *slot = Some(handle);
         }
+        let mut mask = 1u64 << core;
         if let Ok(t) = get_thread_mut(objects, handle) {
+            if let Some(prev) = t.active_core {
+                mask |= 1u64 << prev;
+            }
             t.state = ThreadState::Running;
             t.current_core = Some(core);
             t.last_core = Some(core);
             t.active_core = Some(core);
         }
+        self.bump_sched_gen_mask(mask);
     }
 
     /// Rotates threads of the preemption priority on every core, as the kernel does every 10 ms.
@@ -1491,11 +1605,16 @@ impl KernelScheduler {
 
     fn send_to_back(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
         self.detach_from_running_and_ready(objects, handle);
+        let mut core_mask = 0u64;
         if let Ok(thread) = get_thread_mut(objects, handle) {
             thread.state = ThreadState::Runnable;
             thread.current_core = None;
+            core_mask = Self::thread_core_mask(thread);
         }
         self.ready_queue.push_back(handle);
+        if core_mask != 0 {
+            self.bump_sched_gen_mask(core_mask);
+        }
     }
 
     /// Lets a ready thread of another core wait at `core`, first in line.
@@ -1507,9 +1626,14 @@ impl KernelScheduler {
     ) {
         self.ready_queue.retain(|&h| h != handle);
         self.ready_queue.push_front(handle);
+        let mut mask = 1u64 << core;
         if let Ok(thread) = get_thread_mut(objects, handle) {
+            if let Some(prev) = thread.active_core {
+                mask |= 1u64 << prev;
+            }
             thread.active_core = Some(core);
         }
+        self.bump_sched_gen_mask(mask);
     }
 
     /// The most urgent thread that waits at `core` and that `wanted` accepts.
@@ -1615,6 +1739,7 @@ impl KernelScheduler {
 
         for (waiter, idx) in woken {
             self.untrack_timed_waiter(waiter);
+            let mut woke_mask = 0u64;
             if let Ok(t) = get_thread_mut(objects, waiter) {
                 t.state = ThreadState::Runnable;
                 t.wake_tick = None;
@@ -1623,7 +1748,11 @@ impl KernelScheduler {
                 t.wait_index = Some(idx);
                 if !self.is_held_back(waiter) {
                     self.ready_queue.push_back(waiter);
+                    woke_mask = Self::thread_core_mask(t);
                 }
+            }
+            if woke_mask != 0 {
+                self.bump_sched_gen_mask(woke_mask);
             }
         }
     }
@@ -1633,18 +1762,23 @@ impl KernelScheduler {
         objects: &mut KernelObjectStore,
         handle: KernelObjectHandle,
     ) {
-        self.bump_sched_gen();
-        let mut ran = false;
-        for slot in &mut self.running {
+        let mut running_mask = 0u64;
+        for (core_idx, slot) in self.running.iter_mut().enumerate() {
             if *slot == Some(handle) {
                 *slot = None;
-                ran = true;
+                running_mask |= 1u64 << core_idx;
             }
         }
-        if ran {
+        if running_mask != 0 {
             self.note_lost_core(objects, handle);
         }
+        let before_ready = self.ready_queue.len();
         self.ready_queue.retain(|&h| h != handle);
+        if running_mask != 0 {
+            self.bump_sched_gen_mask(running_mask);
+        } else if self.ready_queue.len() != before_ready {
+            self.bump_global_sched_gen();
+        }
     }
 
     fn note_lost_core(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
@@ -1671,10 +1805,15 @@ impl KernelScheduler {
     }
 
     fn forget_pin(&mut self, handle: KernelObjectHandle) {
+        let mut cleared = false;
         for slot in &mut self.pinned {
             if *slot == Some(handle) {
                 *slot = None;
+                cleared = true;
             }
+        }
+        if cleared {
+            self.bump_sched_gen_all();
         }
     }
 }

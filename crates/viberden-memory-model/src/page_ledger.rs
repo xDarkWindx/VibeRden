@@ -3015,18 +3015,36 @@ impl PageLedger {
                             && rec.host_access == HostPageAccess::NoAccess
                             && !rec.left_closed
                         {
-                            rec.rearmed_by_land = false;
-                            rec.reset_volatile_streaks();
-                            rec.buffer_producer = ProducerSlotSnapshot::default();
-                            rec.image_producer = ProducerSlotSnapshot::default();
-                            rec.query_producer = ProducerSlotSnapshot::default();
-                            match domain {
-                                ProducerDomain::BufferProducer => rec.buffer_producer = fast_slot,
-                                ProducerDomain::ImageProducer => rec.image_producer = fast_slot,
-                                ProducerDomain::QueryProducer => rec.query_producer = fast_slot,
+                            if domain == ProducerDomain::ImageProducer
+                                && rec.buffer_producer.active_count == 0
+                                && rec.query_producer.active_count == 0
+                                && !rec.rearmed_by_land
+                                && rec.volatile_write_streak == 0
+                                && rec.volatile_clean_streak == 0
+                                && !rec.producers_in_ram
+                                && rec.visibility == VisibilityState::DeviceDirty
+                            {
+                                rec.image_producer = fast_slot;
+                            } else {
+                                rec.rearmed_by_land = false;
+                                rec.reset_volatile_streaks();
+                                rec.buffer_producer = ProducerSlotSnapshot::default();
+                                rec.image_producer = ProducerSlotSnapshot::default();
+                                rec.query_producer = ProducerSlotSnapshot::default();
+                                match domain {
+                                    ProducerDomain::BufferProducer => {
+                                        rec.buffer_producer = fast_slot;
+                                    }
+                                    ProducerDomain::ImageProducer => {
+                                        rec.image_producer = fast_slot;
+                                    }
+                                    ProducerDomain::QueryProducer => {
+                                        rec.query_producer = fast_slot;
+                                    }
+                                }
+                                rec.producers_in_ram = false;
+                                rec.visibility = VisibilityState::DeviceDirty;
                             }
-                            rec.producers_in_ram = false;
-                            rec.visibility = VisibilityState::DeviceDirty;
                         } else if status == 0 || status == 1 {
                             let was_producer = rec.protection_state == PageProtectionState::Producer;
                             let was_armed = rec.protection_state == PageProtectionState::Armed;

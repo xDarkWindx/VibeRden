@@ -2924,6 +2924,520 @@ impl PageLedger {
         })
     }
 
+    /// Shared single-pass chunk walk replacing `old_owner -> new_owner` across exact page-aligned
+    /// `ranges` with zero `Empty`/`left_closed` intermediate state or `PageStampMirror` churn when
+    /// pages were already `One(old_owner)` in `Producer` / `NoAccess` state.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper sharing the single-pass chunk replacement walk"
+    )]
+    fn replace_owner_ranges_chunked(
+        &mut self,
+        old_owner: ProducerOwner,
+        new_owner: ProducerOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+        write_pos: WritePos,
+        fence_seq: GpuFenceSeq,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        let Some(arm_gen) = self.next_arm_gen.checked_add(1) else {
+            return Err(PageLedgerError::EpochExhausted);
+        };
+        self.next_arm_gen = arm_gen;
+        self.max_producer_write_pos = self.max_producer_write_pos.max(write_pos);
+        let mut new_exts = Vec::with_capacity(ranges.len());
+        for &(paddr, len) in ranges {
+            new_exts.push(ProducerExtent {
+                owner: new_owner,
+                paddr,
+                len,
+                write_pos,
+                fence_seq,
+                arm_gen,
+            });
+        }
+        self.producer_extents.insert(new_owner, new_exts);
+
+        let domain = new_owner.domain();
+        let fast_slot = ProducerSlotSnapshot {
+            active_count: 1,
+            arm_gen,
+            latest_work_seq: write_pos.work_seq,
+            latest_fence_seq: fence_seq,
+        };
+        let mut slots = None;
+        let mut statuses = [0_u8; 256];
+        let mut volatile_to_remove: Vec<PageIndex> = Vec::new();
+        let mut armed_to_bump: Vec<PageIndex> = Vec::new();
+        let mut fallback_pages: Vec<PageIndex> = Vec::new();
+        let mut all_transitions = Vec::new();
+        let mut total_skipped = 0_u64;
+
+        for &(paddr, len) in ranges {
+            let start_page = PageIndex::from_paddr(paddr);
+            let end_page = PageIndex::new(
+                paddr
+                    .get()
+                    .saturating_add(len.get())
+                    .div_ceil(GUEST_PAGE_SIZE),
+            );
+            let range_start = paddr.get();
+            let range_end = range_start.saturating_add(len.get());
+            self.end_stamps_reached_by_producer(
+                new_owner,
+                start_page,
+                end_page,
+                range_start,
+                range_end,
+            );
+            let mut any_prot_change = false;
+            let mut cur_idx = start_page.get();
+            let end_idx = end_page.get();
+            while cur_idx < end_idx {
+                let n = self.page_producers.replace_owner_chunk_statuses(
+                    cur_idx,
+                    end_idx,
+                    old_owner,
+                    new_owner,
+                    &mut statuses,
+                );
+                if n == 0 {
+                    break;
+                }
+                if let Some(rec_slice) = self.ensure_chunk_slice_mut(cur_idx, n) {
+                    let mut any_mirror_dirty = false;
+                    volatile_to_remove.clear();
+                    armed_to_bump.clear();
+                    fallback_pages.clear();
+                    let st_slice = statuses.get(..n).unwrap_or(&[]);
+                    for (rel, (rec, &status)) in rec_slice.iter_mut().zip(st_slice.iter()).enumerate() {
+                        if status == 0
+                            && rec.protection_state == PageProtectionState::Producer
+                            && rec.host_access == HostPageAccess::NoAccess
+                            && !rec.left_closed
+                        {
+                            rec.rearmed_by_land = false;
+                            rec.reset_volatile_streaks();
+                            rec.buffer_producer = ProducerSlotSnapshot::default();
+                            rec.image_producer = ProducerSlotSnapshot::default();
+                            rec.query_producer = ProducerSlotSnapshot::default();
+                            match domain {
+                                ProducerDomain::BufferProducer => rec.buffer_producer = fast_slot,
+                                ProducerDomain::ImageProducer => rec.image_producer = fast_slot,
+                                ProducerDomain::QueryProducer => rec.query_producer = fast_slot,
+                            }
+                            rec.producers_in_ram = false;
+                            rec.visibility = VisibilityState::DeviceDirty;
+                        } else if status == 0 || status == 1 {
+                            let was_producer = rec.protection_state == PageProtectionState::Producer;
+                            let was_armed = rec.protection_state == PageProtectionState::Armed;
+                            let was_volatile = rec.protection_state == PageProtectionState::Volatile;
+                            if was_armed && rec.rearmed_by_land {
+                                rec.land_write_streak = rec.land_write_streak.saturating_sub(1);
+                            }
+                            rec.rearmed_by_land = false;
+                            if rec.host_access != HostPageAccess::NoAccess {
+                                any_prot_change = true;
+                            }
+                            rec.reset_volatile_streaks();
+                            rec.buffer_producer = ProducerSlotSnapshot::default();
+                            rec.image_producer = ProducerSlotSnapshot::default();
+                            rec.query_producer = ProducerSlotSnapshot::default();
+                            match domain {
+                                ProducerDomain::BufferProducer => rec.buffer_producer = fast_slot,
+                                ProducerDomain::ImageProducer => rec.image_producer = fast_slot,
+                                ProducerDomain::QueryProducer => rec.query_producer = fast_slot,
+                            }
+                            rec.producers_in_ram = false;
+                            let was_left_closed = rec.left_closed;
+                            rec.left_closed = false;
+                            rec.protection_state = PageProtectionState::Producer;
+                            rec.visibility = VisibilityState::DeviceDirty;
+                            if !was_producer || was_left_closed {
+                                any_mirror_dirty = true;
+                            }
+                            if was_volatile {
+                                volatile_to_remove
+                                    .push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
+                            }
+                            if was_armed {
+                                armed_to_bump
+                                    .push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
+                            }
+                        } else {
+                            fallback_pages.push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
+                        }
+                    }
+                    if any_mirror_dirty {
+                        self.mark_stamp_mirror_dirty_range(
+                            cur_idx,
+                            cur_idx.saturating_add(n as u64),
+                        );
+                    }
+                    for &p in &volatile_to_remove {
+                        let _ = self.volatile_pages.remove(&p);
+                    }
+                    for &p in &armed_to_bump {
+                        self.bump_armed_invalidation_for_page(p);
+                    }
+                    for &p in &fallback_pages {
+                        let stayed = self.sync_page_after_opt(p, &mut slots, false, true);
+                        any_prot_change |= !stayed;
+                    }
+                } else {
+                    for rel in 0..n {
+                        let page = PageIndex::new(cur_idx.saturating_add(rel as u64));
+                        let stayed = self.sync_page_after_opt(page, &mut slots, false, true);
+                        any_prot_change |= !stayed;
+                    }
+                }
+                cur_idx = cur_idx.saturating_add(n as u64);
+            }
+            if !any_prot_change {
+                let skipped = end_page.get().saturating_sub(start_page.get());
+                self.counters.noop_protection_skips =
+                    self.counters.noop_protection_skips.saturating_add(skipped);
+                total_skipped = total_skipped.saturating_add(skipped);
+            } else {
+                let batch = self.recompute_host_page_range(start_page, end_page);
+                total_skipped = total_skipped.saturating_add(batch.skipped_noop_host_pages);
+                if !batch.transitions.is_empty() {
+                    all_transitions.extend(batch.transitions);
+                }
+            }
+        }
+        Ok(ProtectionBatch {
+            transitions: all_transitions,
+            skipped_noop_host_pages: total_skipped,
+        })
+    }
+
+    /// Returns `true` iff every `(start, end)` interval in `sub` is completely covered by
+    /// sorted/merged `ranges`.
+    fn intervals_covered_by_ranges(
+        sub: &[(u64, u64)],
+        ranges: &[(GuestPAddr, ByteLen)],
+    ) -> bool {
+        sub.iter().all(|&(s, e)| {
+            ranges.iter().any(|&(paddr, len)| {
+                let rs = paddr.get();
+                let re = rs.saturating_add(len.get());
+                rs <= s && e <= re
+            })
+        })
+    }
+
+    /// Checks write-order conflicts for `new_owner` over `ranges` at `write_pos`, ignoring
+    /// `replaced_owner` (which is being removed from those pages in the same atomic step).
+    fn check_write_order_conflicts_except(
+        &self,
+        new_owner: ProducerOwner,
+        replaced_owner: ProducerOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+        write_pos: WritePos,
+    ) -> Result<(), PageLedgerError> {
+        if write_pos > self.max_producer_write_pos && write_pos > self.max_landed_write_pos {
+            return Ok(());
+        }
+        for &(paddr, len) in ranges {
+            let range_start = paddr.get();
+            let range_end = range_start.saturating_add(len.get());
+            if write_pos <= self.max_producer_write_pos {
+                if self.producer_extents.len() <= 256 {
+                    for (&other, exts) in &self.producer_extents {
+                        if other == replaced_owner {
+                            continue;
+                        }
+                        for ext in extents_on(exts, range_start, range_end) {
+                            let paddr = GuestPAddr::new(ext.paddr.get().max(range_start));
+                            match ext.write_pos.cmp(&write_pos) {
+                                std::cmp::Ordering::Equal => {
+                                    return Err(PageLedgerError::AmbiguousWriteOrder {
+                                        owner: new_owner,
+                                        conflicting_owner: Some(other),
+                                        write_pos,
+                                        paddr,
+                                    });
+                                }
+                                std::cmp::Ordering::Greater if other == new_owner => {
+                                    return Err(PageLedgerError::RegressedWritePos {
+                                        owner: new_owner,
+                                        existing_pos: ext.write_pos,
+                                        attempted_pos: write_pos,
+                                        paddr,
+                                    });
+                                }
+                                std::cmp::Ordering::Greater | std::cmp::Ordering::Less => {}
+                            }
+                        }
+                    }
+                } else {
+                    let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+                    let mut stack_owners = [new_owner; 8];
+                    let mut heap_owners = Vec::new();
+                    let n = self.page_producers.collect_distinct_owners_in_range(
+                        start_page,
+                        end_page,
+                        &mut stack_owners,
+                        &mut heap_owners,
+                    );
+                    for &other in stack_owners
+                        .get(..n)
+                        .unwrap_or(&[])
+                        .iter()
+                        .chain(heap_owners.iter())
+                    {
+                        if other != replaced_owner {
+                            self.check_write_order_after(
+                                other,
+                                new_owner,
+                                (range_start, range_end),
+                                write_pos,
+                            )?;
+                        }
+                    }
+                }
+            }
+            if write_pos <= self.max_landed_write_pos {
+                for (&start, &(end, landed_pos)) in self.landed_work_seq.range(..range_end).rev() {
+                    if end <= range_start {
+                        break;
+                    }
+                    if landed_pos == write_pos {
+                        return Err(PageLedgerError::AmbiguousWriteOrder {
+                            owner: new_owner,
+                            conflicting_owner: None,
+                            write_pos,
+                            paddr: GuestPAddr::new(start.max(range_start)),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Single-pass atomic RT hand-over: when `old_owner` is being discarded (full extent removal)
+    /// and all of `old_owner`'s extents are covered by `new_owner`'s page-aligned physical byte
+    /// `ranges` with no in-flight landings or write-order conflicts, replaces
+    /// `One(old_owner) -> One(new_owner)` (and marks any extra uncovered pages) in one chunk walk
+    /// without `Empty`/`left_closed` intermediate state or `PageStampMirror` churn.
+    ///
+    /// Returns `None` when preconditions do not hold so the caller falls back to the general
+    /// two-step discard + mark path with zero state mutated.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-pass owner replacement fuses discard and mark under one chunk walk"
+    )]
+    pub fn try_replace_discarded_producer_owner_batch_only(
+        &mut self,
+        old_owner: ProducerOwner,
+        reason: ProducerDiscardReason,
+        new_owner: ProducerOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+        work_seq: WorkSeq,
+        fence_seq: GpuFenceSeq,
+    ) -> Option<Result<ProtectionBatch, PageLedgerError>> {
+        if old_owner == new_owner
+            || old_owner.domain() != new_owner.domain()
+            || ranges.is_empty()
+            || self.host_page_size.get() != GUEST_PAGE_SIZE
+            || self.producer_extents.contains_key(&new_owner)
+        {
+            return None;
+        }
+        let write_pos = WritePos::new(work_seq, 0);
+        if write_pos == WritePos::ZERO {
+            return None;
+        }
+        let old_extents = self.producer_extents.get(&old_owner)?;
+        if old_extents.is_empty() {
+            return None;
+        }
+        for &(paddr, len) in ranges {
+            let start = paddr.get();
+            let byte_len = len.get();
+            if byte_len == 0
+                || (start & (GUEST_PAGE_SIZE - 1)) != 0
+                || (byte_len & (GUEST_PAGE_SIZE - 1)) != 0
+            {
+                return None;
+            }
+            let Ok((sp, ep)) = self.validate_byte_range(paddr, len) else {
+                return None;
+            };
+            if !self.page_landings.is_empty()
+                && self.page_landings.range(sp..ep).next().is_some()
+            {
+                return None;
+            }
+        }
+        let mut discarded_bytes = 0_u64;
+        for ext in old_extents {
+            let es = ext.paddr.get();
+            let el = ext.len.get();
+            let ee = es.saturating_add(el);
+            let covered = ranges.iter().any(|&(paddr, len)| {
+                let rs = paddr.get();
+                let re = rs.saturating_add(len.get());
+                rs <= es && ee <= re
+            });
+            if !covered {
+                return None;
+            }
+            discarded_bytes = discarded_bytes.saturating_add(el);
+        }
+        if self
+            .check_write_order_conflicts_except(new_owner, old_owner, ranges, write_pos)
+            .is_err()
+        {
+            return None;
+        }
+        if self.next_arm_gen.checked_add(1).is_none() {
+            return Some(Err(PageLedgerError::EpochExhausted));
+        }
+        let _ = self.producer_extents.remove(&old_owner);
+        let res = self.replace_owner_ranges_chunked(old_owner, new_owner, ranges, write_pos, fence_seq);
+        if res.is_ok() {
+            self.counters.recovery_producer_discards =
+                self.counters.recovery_producer_discards.saturating_add(1);
+            self.counters.recovery_discarded_bytes = self
+                .counters
+                .recovery_discarded_bytes
+                .saturating_add(discarded_bytes);
+            if self.recovery_discards.len() < MAX_RECOVERY_DISCARD_RECORDS {
+                self.recovery_discards.push(ProducerDiscardRecord {
+                    owner: old_owner,
+                    reason,
+                    discarded_bytes: ByteLen::new(discarded_bytes),
+                });
+            }
+        }
+        Some(res)
+    }
+
+    /// Single-pass atomic trim + mark hand-over when `old_owner` is trimmed by `cut_ranges`
+    /// whose removed page intervals are covered by `new_owner`'s page-aligned `ranges`.
+    ///
+    /// Returns `None` without mutating state when preconditions do not hold.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-pass trim + mark hand-over avoids two full-surface walks under the gate"
+    )]
+    pub fn try_replace_trimmed_producer_owner_batch_only(
+        &mut self,
+        old_owner: ProducerOwner,
+        cut_ranges: &[(GuestPAddr, ByteLen)],
+        new_owner: ProducerOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+        work_seq: WorkSeq,
+        fence_seq: GpuFenceSeq,
+    ) -> Option<Result<ProtectionBatch, PageLedgerError>> {
+        if old_owner == new_owner
+            || old_owner.domain() != new_owner.domain()
+            || cut_ranges.is_empty()
+            || ranges.is_empty()
+            || self.host_page_size.get() != GUEST_PAGE_SIZE
+            || self.producer_extents.contains_key(&new_owner)
+        {
+            return None;
+        }
+        let write_pos = WritePos::new(work_seq, 0);
+        if write_pos == WritePos::ZERO {
+            return None;
+        }
+        let old_extents = self.producer_extents.get(&old_owner)?;
+        for &(paddr, len) in ranges {
+            let start = paddr.get();
+            let byte_len = len.get();
+            if byte_len == 0
+                || (start & (GUEST_PAGE_SIZE - 1)) != 0
+                || (byte_len & (GUEST_PAGE_SIZE - 1)) != 0
+            {
+                return None;
+            }
+            let Ok((sp, ep)) = self.validate_byte_range(paddr, len) else {
+                return None;
+            };
+            if !self.page_landings.is_empty()
+                && self.page_landings.range(sp..ep).next().is_some()
+            {
+                return None;
+            }
+        }
+        let mut cuts: Vec<(u64, u64)> = Vec::with_capacity(cut_ranges.len());
+        for &(paddr, len) in cut_ranges {
+            if !len.is_zero() {
+                let start = paddr.get();
+                cuts.push((start, start.saturating_add(len.get())));
+            }
+        }
+        if cuts.is_empty() {
+            return None;
+        }
+        merge_u64_intervals(&mut cuts);
+        if !Self::intervals_covered_by_ranges(&cuts, ranges) {
+            return None;
+        }
+        let (updated, mut removed_page_intervals, discarded_bytes) =
+            trim_extents_by_cuts(old_extents.clone(), &cuts);
+        if discarded_bytes == 0 || removed_page_intervals.is_empty() {
+            return None;
+        }
+        merge_u64_intervals(&mut removed_page_intervals);
+        // Every page where `old_owner` is being removed must lie inside `ranges`, and no remaining
+        // extent of `old_owner` may still touch any page inside `ranges` (so replacing `old_owner`
+        // across all of `ranges` removes `old_owner` from the exact `removed_page_intervals`).
+        let removed_covered = removed_page_intervals.iter().all(|&(ps, pe)| {
+            ranges.iter().any(|&(paddr, len)| {
+                let s = PageIndex::from_paddr(paddr).get();
+                let e = paddr
+                    .get()
+                    .saturating_add(len.get())
+                    .div_ceil(GUEST_PAGE_SIZE);
+                s <= ps && pe <= e
+            })
+        });
+        if !removed_covered {
+            return None;
+        }
+        let updated_disjoint_from_ranges = updated.iter().all(|ext| {
+            let es = PageIndex::from_paddr(ext.paddr).get();
+            let ee = ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
+            ranges.iter().all(|&(paddr, len)| {
+                let rs = PageIndex::from_paddr(paddr).get();
+                let re = paddr
+                    .get()
+                    .saturating_add(len.get())
+                    .div_ceil(GUEST_PAGE_SIZE);
+                ee <= rs || es >= re
+            })
+        });
+        if !updated_disjoint_from_ranges {
+            return None;
+        }
+        if self
+            .check_write_order_conflicts_except(new_owner, old_owner, ranges, write_pos)
+            .is_err()
+        {
+            return None;
+        }
+        if self.next_arm_gen.checked_add(1).is_none() {
+            return Some(Err(PageLedgerError::EpochExhausted));
+        }
+        if updated.is_empty() {
+            let _ = self.producer_extents.remove(&old_owner);
+        } else {
+            self.producer_extents.insert(old_owner, updated);
+        }
+        Some(self.replace_owner_ranges_chunked(
+            old_owner,
+            new_owner,
+            ranges,
+            write_pos,
+            fence_seq,
+        ))
+    }
+
     fn mark_gpu_producer_batch_only_with_arm_gen(
         &mut self,
         owner: ProducerOwner,
@@ -3148,39 +3662,69 @@ impl PageLedger {
             return Ok(());
         }
         let range = (range_start, range_end);
-        if end_page.get().saturating_sub(start_page.get()) == 1 {
-            for &other in self.page_producers.of(start_page) {
-                self.check_write_order_after(other, owner, range, write_pos)?;
-            }
-        } else {
-            let mut stack_owners = [owner; 8];
-            let mut heap_owners = Vec::new();
-            let n = self.page_producers.collect_distinct_owners_in_range(
-                start_page,
-                end_page,
-                &mut stack_owners,
-                &mut heap_owners,
-            );
-            for &other in stack_owners
-                .get(..n)
-                .unwrap_or(&[])
-                .iter()
-                .chain(heap_owners.iter())
-            {
-                self.check_write_order_after(other, owner, range, write_pos)?;
+        let page_count = end_page.get().saturating_sub(start_page.get());
+        if write_pos <= self.max_producer_write_pos {
+            if page_count == 1 {
+                for &other in self.page_producers.of(start_page) {
+                    self.check_write_order_after(other, owner, range, write_pos)?;
+                }
+            } else if page_count > 16 && self.producer_extents.len() <= 256 {
+                for (&other, exts) in &self.producer_extents {
+                    for ext in extents_on(exts, range_start, range_end) {
+                        let paddr = GuestPAddr::new(ext.paddr.get().max(range_start));
+                        match ext.write_pos.cmp(&write_pos) {
+                            std::cmp::Ordering::Equal => {
+                                return Err(PageLedgerError::AmbiguousWriteOrder {
+                                    owner,
+                                    conflicting_owner: Some(other),
+                                    write_pos,
+                                    paddr,
+                                });
+                            }
+                            std::cmp::Ordering::Greater if other == owner => {
+                                return Err(PageLedgerError::RegressedWritePos {
+                                    owner,
+                                    existing_pos: ext.write_pos,
+                                    attempted_pos: write_pos,
+                                    paddr,
+                                });
+                            }
+                            std::cmp::Ordering::Greater | std::cmp::Ordering::Less => {}
+                        }
+                    }
+                }
+            } else {
+                let mut stack_owners = [owner; 8];
+                let mut heap_owners = Vec::new();
+                let n = self.page_producers.collect_distinct_owners_in_range(
+                    start_page,
+                    end_page,
+                    &mut stack_owners,
+                    &mut heap_owners,
+                );
+                for &other in stack_owners
+                    .get(..n)
+                    .unwrap_or(&[])
+                    .iter()
+                    .chain(heap_owners.iter())
+                {
+                    self.check_write_order_after(other, owner, range, write_pos)?;
+                }
             }
         }
-        for (&start, &(end, landed_pos)) in self.landed_work_seq.range(..range_end).rev() {
-            if end <= range_start {
-                break;
-            }
-            if landed_pos == write_pos {
-                return Err(PageLedgerError::AmbiguousWriteOrder {
-                    owner,
-                    conflicting_owner: None,
-                    write_pos,
-                    paddr: GuestPAddr::new(start.max(range_start)),
-                });
+        if write_pos <= self.max_landed_write_pos {
+            for (&start, &(end, landed_pos)) in self.landed_work_seq.range(..range_end).rev() {
+                if end <= range_start {
+                    break;
+                }
+                if landed_pos == write_pos {
+                    return Err(PageLedgerError::AmbiguousWriteOrder {
+                        owner,
+                        conflicting_owner: None,
+                        write_pos,
+                        paddr: GuestPAddr::new(start.max(range_start)),
+                    });
+                }
             }
         }
         Ok(())

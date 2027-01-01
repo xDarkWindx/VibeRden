@@ -3709,12 +3709,136 @@ impl<T, L> HostMemory<T, L> {
 
         let mut stack_ranges = [(GuestPAddr::ZERO, ByteLen::ZERO); 16];
         let mut heap_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+        // Fast single-pass atomic hand-over for the dominant RT replacement case (1 mark + >=1
+        // disjoint discard or trim): replaces `One(primary_old) -> One(new)` in one chunk walk
+        // with zero `left_closed` or `PageStampMirror` churn, halving global gate hold time.
+        let mut handled_single_pass = false;
+        let single_mark_disjoint = prepared_marks.len() == 1
+            && (!validated_trims.is_empty() || !discards.is_empty())
+            && validated_trims
+                .iter()
+                .all(|&(trim_owner, _)| trim_owner != prepared_marks[0].0)
+            && discards
+                .iter()
+                .all(|&img_id| ProducerOwner::Image(img_id) != prepared_marks[0].0);
+        if single_mark_disjoint
+            && let [(new_owner, merged, bump_if_unchanged, needs_bump)] =
+                prepared_marks.as_mut_slice()
+        {
+            let range_slice: &[(GuestPAddr, ByteLen)] = if merged.len() <= stack_ranges.len() {
+                for (slot, &(start, end)) in stack_ranges.iter_mut().zip(merged.iter()) {
+                    *slot = (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)));
+                }
+                stack_ranges.get(..merged.len()).unwrap_or(&[])
+            } else {
+                heap_ranges.clear();
+                heap_ranges.extend(merged.iter().map(|&(start, end)| {
+                    (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)))
+                }));
+                heap_ranges.as_slice()
+            };
+            // Pick one primary discard or trim to fuse with `new_owner`'s mark, applying any
+            // secondary discards/trims first under the same gate.
+            let fused_discard_idx = (!discards.is_empty()).then_some(0_usize);
+            let fused_trim_idx =
+                (fused_discard_idx.is_none() && !validated_trims.is_empty()).then_some(0_usize);
+            for (ti, &(owner, ranges)) in validated_trims.iter().enumerate() {
+                if fused_trim_idx == Some(ti) {
+                    continue;
+                }
+                let outcome = state.ledger.trim_producer_owner_ranges(owner, ranges);
+                collect_transition_pages(
+                    &outcome.protection_batch,
+                    guest_per_host,
+                    &mut changed_pages,
+                );
+            }
+            for (di, &image_handle) in discards.iter().enumerate() {
+                if fused_discard_idx == Some(di) {
+                    continue;
+                }
+                let outcome = state.ledger.discard_producer_owner_for_recovery(
+                    ProducerOwner::Image(image_handle),
+                    ProducerDiscardReason::PolicyEvictionRecovery,
+                );
+                collect_transition_pages(
+                    &outcome.protection_batch,
+                    guest_per_host,
+                    &mut changed_pages,
+                );
+            }
+            let stamps_before = state.ledger.armed_invalidation_epoch();
+            let item_pages_before = changed_pages.len();
+            let replaced = if let Some(di) = fused_discard_idx {
+                state.ledger.try_replace_discarded_producer_owner_batch_only(
+                    ProducerOwner::Image(discards[di]),
+                    ProducerDiscardReason::PolicyEvictionRecovery,
+                    *new_owner,
+                    range_slice,
+                    work_seq,
+                    fence_seq,
+                )
+            } else if let Some(ti) = fused_trim_idx {
+                let (trim_owner, trim_ranges) = validated_trims[ti];
+                state.ledger.try_replace_trimmed_producer_owner_batch_only(
+                    trim_owner,
+                    trim_ranges,
+                    *new_owner,
+                    range_slice,
+                    work_seq,
+                    fence_seq,
+                )
+            } else {
+                None
+            };
+            if let Some(res) = replaced {
+                handled_single_pass = true;
+                match res {
+                    Ok(batch) => {
+                        collect_transition_pages(&batch, guest_per_host, &mut changed_pages);
+                    }
+                    Err(err) => {
+                        batch_err = Some(err.into());
+                    }
+                }
+                let stamps_ended = state.ledger.armed_invalidation_epoch() != stamps_before;
+                let item_had_prot_change = changed_pages.len() != item_pages_before;
+                if *bump_if_unchanged || stamps_ended || item_had_prot_change {
+                    *needs_bump = true;
+                    any_epoch_bump = true;
+                }
+            } else {
+                // Single-pass preconditions did not match: apply the primary discard/trim now
+                // and let the normal mark loop run (with all other trims/discards already applied).
+                if let Some(di) = fused_discard_idx {
+                    let outcome = state.ledger.discard_producer_owner_for_recovery(
+                        ProducerOwner::Image(discards[di]),
+                        ProducerDiscardReason::PolicyEvictionRecovery,
+                    );
+                    collect_transition_pages(
+                        &outcome.protection_batch,
+                        guest_per_host,
+                        &mut changed_pages,
+                    );
+                } else if let Some(ti) = fused_trim_idx {
+                    let (owner, ranges) = validated_trims[ti];
+                    let outcome = state.ledger.trim_producer_owner_ranges(owner, ranges);
+                    collect_transition_pages(
+                        &outcome.protection_batch,
+                        guest_per_host,
+                        &mut changed_pages,
+                    );
+                }
+            }
+        }
         // When trimmed/discarded owners are disjoint from newly marked owners (the dominant RT
         // hand-over / superseded-clear case), apply trims and discards FIRST under the same gate
         // lock so old `One(old)` pages become `Empty` (`left_closed`, keeping `NoAccess` with 0
         // syscalls) and `mark_gpu_producer_ranges_batch_only` hits the sole-owner chunk fast path
         // instead of upgrading `One -> Two -> One` across three full-surface walks.
-        let trims_disjoint_from_marks = (!validated_trims.is_empty() || !discards.is_empty())
+        let trims_disjoint_from_marks = !handled_single_pass
+            && !single_mark_disjoint
+            && (!validated_trims.is_empty() || !discards.is_empty())
             && validated_trims
                 .iter()
                 .all(|&(trim_owner, _)| !prepared_marks.iter().any(|(mo, ..)| *mo == trim_owner))
@@ -3743,45 +3867,47 @@ impl<T, L> HostMemory<T, L> {
                 );
             }
         }
-        for (owner, merged, bump_if_unchanged, needs_bump) in &mut prepared_marks {
-            let stamps_before = state.ledger.armed_invalidation_epoch();
-            let item_pages_before = changed_pages.len();
-            let range_slice: &[(GuestPAddr, ByteLen)] = if merged.len() <= stack_ranges.len() {
-                for (slot, &(start, end)) in stack_ranges.iter_mut().zip(merged.iter()) {
-                    *slot = (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)));
+        if !handled_single_pass {
+            for (owner, merged, bump_if_unchanged, needs_bump) in &mut prepared_marks {
+                let stamps_before = state.ledger.armed_invalidation_epoch();
+                let item_pages_before = changed_pages.len();
+                let range_slice: &[(GuestPAddr, ByteLen)] = if merged.len() <= stack_ranges.len() {
+                    for (slot, &(start, end)) in stack_ranges.iter_mut().zip(merged.iter()) {
+                        *slot = (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)));
+                    }
+                    stack_ranges.get(..merged.len()).unwrap_or(&[])
+                } else {
+                    heap_ranges.clear();
+                    heap_ranges.extend(merged.iter().map(|&(start, end)| {
+                        (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)))
+                    }));
+                    heap_ranges.as_slice()
+                };
+                match state.ledger.mark_gpu_producer_ranges_batch_only(
+                    *owner,
+                    range_slice,
+                    work_seq,
+                    fence_seq,
+                ) {
+                    Ok(batch) => {
+                        collect_transition_pages(&batch, guest_per_host, &mut changed_pages);
+                    }
+                    Err(err) => {
+                        batch_err = Some(err.into());
+                    }
                 }
-                stack_ranges.get(..merged.len()).unwrap_or(&[])
-            } else {
-                heap_ranges.clear();
-                heap_ranges.extend(merged.iter().map(|&(start, end)| {
-                    (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)))
-                }));
-                heap_ranges.as_slice()
-            };
-            match state.ledger.mark_gpu_producer_ranges_batch_only(
-                *owner,
-                range_slice,
-                work_seq,
-                fence_seq,
-            ) {
-                Ok(batch) => {
-                    collect_transition_pages(&batch, guest_per_host, &mut changed_pages);
+                let stamps_ended = state.ledger.armed_invalidation_epoch() != stamps_before;
+                let item_had_prot_change = changed_pages.len() != item_pages_before;
+                if *bump_if_unchanged || stamps_ended || item_had_prot_change {
+                    *needs_bump = true;
+                    any_epoch_bump = true;
                 }
-                Err(err) => {
-                    batch_err = Some(err.into());
+                if batch_err.is_some() {
+                    break;
                 }
-            }
-            let stamps_ended = state.ledger.armed_invalidation_epoch() != stamps_before;
-            let item_had_prot_change = changed_pages.len() != item_pages_before;
-            if *bump_if_unchanged || stamps_ended || item_had_prot_change {
-                *needs_bump = true;
-                any_epoch_bump = true;
-            }
-            if batch_err.is_some() {
-                break;
             }
         }
-        if batch_err.is_none() && !trims_disjoint_from_marks {
+        if !handled_single_pass && !single_mark_disjoint && batch_err.is_none() && !trims_disjoint_from_marks {
             for &(owner, ranges) in &validated_trims {
                 let outcome = state.ledger.trim_producer_owner_ranges(owner, ranges);
                 collect_transition_pages(

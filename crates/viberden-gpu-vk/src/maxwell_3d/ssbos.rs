@@ -376,25 +376,41 @@ pub(super) enum ResolvedResidentSsbo {
 }
 
 const MAX_INLINE_BUF_RANGES: usize = 8;
+const MAX_OVERFLOW_BUF_RANGES: usize = 1024;
 
-/// Compact per-`vk::Buffer` touched byte-range set (up to 8 sorted merged spans, overflowing
-/// conservatively to `whole = true`) for zero-alloc upload-reordering dependency tracking.
-#[derive(Clone, Copy, Default)]
+/// Compact per-`vk::Buffer` touched byte-range set (up to 8 inline sorted merged spans, spilling
+/// into a pooled sorted `Vec` up to 1024 spans before conservatively overflowing to `whole = true`)
+/// for zero-alloc upload-reordering dependency tracking.
+#[derive(Default)]
 struct BufRangeEntry {
     whole: bool,
     len: u8,
     spans: [(u64, u64); MAX_INLINE_BUF_RANGES],
+    overflow: Option<Vec<(u64, u64)>>,
 }
 
 impl BufRangeEntry {
     #[inline]
-    fn mark_whole(&mut self) {
+    fn mark_whole(&mut self, pool: &mut Vec<Vec<(u64, u64)>>) {
         self.whole = true;
+        if let Some(mut v) = self.overflow.take() {
+            v.clear();
+            if pool.len() < 32 {
+                pool.push(v);
+            }
+        }
     }
 
     #[inline]
-    fn mark_range(&mut self, start: u64, end: u64) {
+    fn mark_range(&mut self, start: u64, end: u64, pool: &mut Vec<Vec<(u64, u64)>>) {
         if self.whole || start >= end {
+            return;
+        }
+        if let Some(ref mut v) = self.overflow {
+            Self::mark_range_vec(v, start, end);
+            if v.len() > MAX_OVERFLOW_BUF_RANGES {
+                self.mark_whole(pool);
+            }
             return;
         }
         let n = usize::from(self.len);
@@ -417,33 +433,34 @@ impl BufRangeEntry {
             self.len = 1;
             return;
         }
-        // General sorted insert/merge into small fixed array.
+        // General sorted insert/merge into small fixed array; spill to pooled Vec if > 8 spans.
         let mut cur_s = start;
         let mut cur_e = end;
         let mut out = [(0u64, 0u64); MAX_INLINE_BUF_RANGES];
         let mut out_n = 0usize;
         let mut inserted = false;
+        let mut spilled = false;
         for &(s, e) in &self.spans[..n] {
             if e < cur_s {
                 if out_n >= MAX_INLINE_BUF_RANGES {
-                    self.whole = true;
-                    return;
+                    spilled = true;
+                    break;
                 }
                 out[out_n] = (s, e);
                 out_n += 1;
             } else if cur_e < s {
                 if !inserted {
                     if out_n >= MAX_INLINE_BUF_RANGES {
-                        self.whole = true;
-                        return;
+                        spilled = true;
+                        break;
                     }
                     out[out_n] = (cur_s, cur_e);
                     out_n += 1;
                     inserted = true;
                 }
                 if out_n >= MAX_INLINE_BUF_RANGES {
-                    self.whole = true;
-                    return;
+                    spilled = true;
+                    break;
                 }
                 out[out_n] = (s, e);
                 out_n += 1;
@@ -452,16 +469,63 @@ impl BufRangeEntry {
                 cur_e = cur_e.max(e);
             }
         }
-        if !inserted {
+        if !spilled && !inserted {
             if out_n >= MAX_INLINE_BUF_RANGES {
-                self.whole = true;
-                return;
+                spilled = true;
+            } else {
+                out[out_n] = (cur_s, cur_e);
+                out_n += 1;
             }
-            out[out_n] = (cur_s, cur_e);
-            out_n += 1;
+        }
+        if spilled {
+            let mut v = pool.pop().unwrap_or_else(|| Vec::with_capacity(32));
+            v.clear();
+            v.extend_from_slice(&self.spans[..n]);
+            Self::mark_range_vec(&mut v, start, end);
+            self.overflow = Some(v);
+            self.len = 0;
+            return;
         }
         self.spans = out;
         self.len = out_n as u8;
+    }
+
+    fn mark_range_vec(v: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+        if let Some(&mut (ls, ref mut le)) = v.last_mut() {
+            if start >= ls && start <= *le {
+                if end > *le {
+                    *le = end;
+                }
+                return;
+            }
+            if start > *le {
+                v.push((start, end));
+                return;
+            }
+        } else {
+            v.push((start, end));
+            return;
+        }
+        let first = v.partition_point(|&(_, e)| e < start);
+        let mut last = first;
+        let mut merged_s = start;
+        let mut merged_e = end;
+        while let Some(&(s, e)) = v.get(last) {
+            if s > merged_e {
+                break;
+            }
+            merged_s = merged_s.min(s);
+            merged_e = merged_e.max(e);
+            last += 1;
+        }
+        if first == last {
+            v.insert(first, (merged_s, merged_e));
+        } else {
+            v[first] = (merged_s, merged_e);
+            if last > first + 1 {
+                v.drain(first + 1..last);
+            }
+        }
     }
 
     #[inline]
@@ -471,6 +535,10 @@ impl BufRangeEntry {
         }
         if self.whole {
             return true;
+        }
+        if let Some(ref v) = self.overflow {
+            let idx = v.partition_point(|&(_, e)| e <= start);
+            return v.get(idx).is_some_and(|&(s, _)| s < end);
         }
         for &(s, e) in &self.spans[..usize::from(self.len)] {
             if e <= start {
@@ -492,6 +560,7 @@ pub(super) struct BatchBufUsage {
     l0: [(u64, u64, u64); 8],
     l0_next: u8,
     by_buf: FxHashMap<u64, BufRangeEntry>,
+    vec_pool: Vec<Vec<(u64, u64)>>,
 }
 
 impl BatchBufUsage {
@@ -500,7 +569,14 @@ impl BatchBufUsage {
         self.l0 = [(0, 0, 0); 8];
         self.l0_next = 0;
         if !self.by_buf.is_empty() {
-            self.by_buf.clear();
+            for (_, mut entry) in self.by_buf.drain() {
+                if let Some(mut v) = entry.overflow.take() {
+                    v.clear();
+                    if self.vec_pool.len() < 32 {
+                        self.vec_pool.push(v);
+                    }
+                }
+            }
         }
     }
 
@@ -520,7 +596,7 @@ impl BatchBufUsage {
             }
         }
         let entry = self.by_buf.entry(raw).or_default();
-        entry.mark_range(start, end);
+        entry.mark_range(start, end, &mut self.vec_pool);
         let slot_idx = match_idx.unwrap_or_else(|| {
             let idx = usize::from(self.l0_next) & 7;
             self.l0_next = self.l0_next.wrapping_add(1);
@@ -548,7 +624,10 @@ impl BatchBufUsage {
                 return;
             }
         }
-        self.by_buf.entry(raw).or_default().mark_whole();
+        self.by_buf
+            .entry(raw)
+            .or_default()
+            .mark_whole(&mut self.vec_pool);
         for slot in &mut self.l0 {
             if slot.0 == raw {
                 *slot = (raw, 0, u64::MAX);
@@ -1242,32 +1321,33 @@ impl ResidentSsboBuffers {
         }
     }
 
-    pub(super) fn buffer_by_content_id(
+    pub(super) fn buffer_range_by_content_id(
         &mut self,
         ctx: &VkHeadlessContext,
         content_id: u64,
-        len_u64: u64,
+        start_u64: u64,
+        end_u64: u64,
         host_flags: Mpf,
     ) -> Res<Option<vk::Buffer>> {
         if let Some((buf, cap)) = self.geom_buf_cache.get(content_id)
-            && cap >= len_u64
+            && cap >= end_u64
         {
-            self.main_buf_usage.mark_whole(buf);
+            self.main_buf_usage.mark_range(buf, start_u64, end_u64);
             return Ok(Some(buf));
         }
         let seq = self.seq;
         if let Some(buf) = self.buffers.get_mut(&content_id)
-            && buf.entry.size_bytes >= len_u64
+            && buf.entry.size_bytes >= end_u64
         {
             buf.last_used = seq;
             let vk_buf = buf.entry.buffer;
             let cap = buf.entry.size_bytes;
             self.geom_buf_cache.put(content_id, vk_buf, cap);
-            self.main_buf_usage.mark_whole(vk_buf);
+            self.main_buf_usage.mark_range(vk_buf, start_u64, end_u64);
             return Ok(Some(vk_buf));
         }
         if content_id == NULL_SSBO_CONTENT_ID {
-            let alloc_len = len_u64.max(4096);
+            let alloc_len = end_u64.max(4096);
             let ssbo_usage = BufUse::STORAGE_BUFFER
                 .bitor(BufUse::TRANSFER_DST)
                 .bitor(BufUse::VERTEX_BUFFER)
@@ -1294,7 +1374,7 @@ impl ResidentSsboBuffers {
                     last_used: seq,
                 },
             );
-            self.main_buf_usage.mark_whole(buffer);
+            self.main_buf_usage.mark_range(buffer, start_u64, end_u64);
             return Ok(Some(buffer));
         }
         Ok(None)

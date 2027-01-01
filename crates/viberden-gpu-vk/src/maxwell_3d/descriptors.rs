@@ -3375,7 +3375,7 @@ pub(super) fn prepare_descriptors(
                     .checked_add(upload_u64)
                     .ok_or(E::RecorderStateViolation("ubo_range_overflow"))?;
                 let src_buf = resident_ssbos
-                    .buffer_by_content_id(ctx, cid, req_end, host_flags)?
+                    .buffer_range_by_content_id(ctx, cid, buf_offset, req_end, host_flags)?
                     .ok_or(E::RecorderStateViolation("missing_resident_3d_ubo"))?;
                 let direct_ok = buf_offset.is_multiple_of(cbuf_align)
                     && (!use_dynamic_ubos || u32::try_from(buf_offset).is_ok());

@@ -860,8 +860,8 @@ impl ShadowPage {
 /// Inline constants on their way to memory, coalesced per 4 KiB shadow page.
 #[derive(Debug)]
 struct PendingWrites {
-    /// 256-bit bloom filter over 4 KiB pages present in `shadow_pages` for O(1) miss rejection.
-    page_bloom: [u64; 4],
+    /// 1024-bit bloom filter over 4 KiB pages present in `shadow_pages` for O(1) miss rejection.
+    page_bloom: [u64; 16],
     /// Direct-mapped 16-entry L1 `(page, arena_idx)` fronting `shadow_pages` so consecutive
     /// inline cbuf batches hitting hot pages avoid `FastMap` hashing.
     shadow_l1: [(u64, u32); 16],
@@ -887,7 +887,7 @@ struct PendingWrites {
 impl Default for PendingWrites {
     fn default() -> Self {
         Self {
-            page_bloom: [0; 4],
+            page_bloom: [0; 16],
             shadow_l1: [(u64::MAX, u32::MAX); 16],
             shadow_arena: Vec::new(),
             shadow_free_slots: Vec::new(),
@@ -902,7 +902,7 @@ impl Default for PendingWrites {
 }
 
 impl PendingWrites {
-    const MAX_FREE_SHADOW_PAGES: usize = 128;
+    const MAX_FREE_SHADOW_PAGES: usize = Self::MAX_SHADOW_PAGES;
     const MAX_SHADOW_PAGES: usize = 4096;
     const SWEEP_INTERVAL_PUSHES: u32 = 1024;
     const SWEEP_MIN_PAGES: usize = 128;
@@ -934,8 +934,8 @@ impl PendingWrites {
     }
 
     #[inline]
-    fn bloom_mark(bloom: &mut [u64; 4], page: u64) {
-        let bit = usize::try_from((page ^ (page >> 8)) & 255).unwrap_or(0);
+    fn bloom_mark(bloom: &mut [u64; 16], page: u64) {
+        let bit = usize::try_from((page ^ (page >> 10)) & 1023).unwrap_or(0);
         if let Some(word) = bloom.get_mut(bit >> 6) {
             *word |= 1_u64 << (bit & 63);
         }
@@ -943,14 +943,14 @@ impl PendingWrites {
 
     #[inline]
     fn bloom_may_contain(&self, page: u64) -> bool {
-        let bit = usize::try_from((page ^ (page >> 8)) & 255).unwrap_or(0);
+        let bit = usize::try_from((page ^ (page >> 10)) & 1023).unwrap_or(0);
         self.page_bloom
             .get(bit >> 6)
             .is_some_and(|&word| (word & (1_u64 << (bit & 63))) != 0)
     }
 
     fn sweep_done(&mut self, done: u64) {
-        let mut bloom = [0_u64; 4];
+        let mut bloom = [0_u64; 16];
         for (idx, slot) in self.shadow_arena.iter_mut().enumerate() {
             let Some((page, sp)) = slot.as_ref() else {
                 continue;
@@ -992,7 +992,7 @@ impl PendingWrites {
             self.shadow_free_slots.clear();
             self.shadow_pages.clear();
             self.shadow_l1 = [(u64::MAX, u32::MAX); 16];
-            self.page_bloom = [0; 4];
+            self.page_bloom = [0; 16];
             self.pushes_since_sweep = 0;
         } else if self.shadow_pages.len() >= Self::SWEEP_MIN_PAGES
             && self.pushes_since_sweep >= Self::SWEEP_INTERVAL_PUSHES
@@ -1480,6 +1480,16 @@ struct LastDraw {
     programs: Option<u32>,
     /// Which copy each window had.
     copies: Vec<u32>,
+    /// Whole-draw L0 cache for repeated consecutive draws sharing the same program, cbuf bindings,
+    /// submit, mapping, and untouched 2 MiB regions (`l0_bound_gen == 0` means invalid).
+    l0_bound_gen: u64,
+    l0_programs: u32,
+    l0_submit: u64,
+    l0_overlay_gen: u64,
+    l0_mapping: (u64, u64),
+    l0_needs: Option<Arc<DrawConstantNeeds>>,
+    l0_regions: [(u64, u64); 2],
+    l0_found: Vec<Option<Arc<FoundConstants>>>,
 }
 
 /// Plain thread-local front-end counters flushed to [`ConstantsCounters`] per submit and on drop.
@@ -1537,10 +1547,13 @@ struct TrackerState {
     space: Option<u64>,
     /// Mapping generation `(gmmu, host)` that `copies` and negative `by_key` entries belong to.
     copies_mapping: (u64, u64),
-    /// Persistent 64-entry direct-mapped `(va_page, phys_page)` TLB for `note_inline` single-page
+    /// Persistent 256-entry direct-mapped `(va_page, phys_page)` TLB for `note_inline` single-page
     /// runs, invalidated whenever `inline_tlb_mapping` diverges from `memory.constants_mapping()`.
-    inline_va_tlb: [(u64, u64); 64],
+    inline_va_tlb: Box<[(u64, u64); 256]>,
     inline_tlb_mapping: (u64, u64),
+    /// Bumped whenever `note_inline` overlays any `KeptWindow` or `forget_copies` runs so
+    /// per-channel `LastDraw` whole-draw L0 caches invalidate in O(1).
+    overlay_gen: u64,
     /// Throttled snapshot of `ConstantsShared::done` for `note_inline` (reloaded every 32 calls).
     cached_done: u64,
     note_inline_calls: u32,
@@ -1560,9 +1573,9 @@ struct TrackerState {
     /// Physical page -> dense `(copy_idx, page_start_off, page_end_off)` entries so `note_inline`
     /// filters non-overlapping cbuf windows in registers without touching `self.copies`.
     by_page: FastMap<u64, Vec<(u32, u16, u16)>>,
-    /// 256-bit bloom filter over `by_page` keys so `note_inline` skips `FxHashMap::get` in O(1)
+    /// 1024-bit bloom filter over `by_page` keys so `note_inline` skips `FxHashMap::get` in O(1)
     /// for inline writes targeting pages without cached `KeptWindow`s.
-    by_page_bloom: [u64; 4],
+    by_page_bloom: [u64; 16],
     /// 4 KiB physical pages for which `ConstantsTracker` already emitted a one-shot RO-arm hint
     /// to `gpu-back` (persists across `forget_copies()` so dynamic/shared pages never thrash).
     armed_pages_requested: FastMap<u64, ()>,
@@ -1576,8 +1589,9 @@ impl Default for TrackerState {
         Self {
             space: None,
             copies_mapping: (0, 0),
-            inline_va_tlb: [(u64::MAX, 0); 64],
+            inline_va_tlb: Box::new([(u64::MAX, 0); 256]),
             inline_tlb_mapping: (u64::MAX, u64::MAX),
+            overlay_gen: 1,
             cached_done: 0,
             note_inline_calls: 0,
             submit: 0,
@@ -1591,7 +1605,7 @@ impl Default for TrackerState {
             copied_bytes: 0,
             by_key: FastMap::default(),
             by_page: FastMap::default(),
-            by_page_bloom: [0; 4],
+            by_page_bloom: [0; 16],
             armed_pages_requested: FastMap::default(),
             pending: PendingWrites::default(),
             scratch: Vec::new(),
@@ -1718,6 +1732,14 @@ impl ConstantsTracker {
                 program_region: 0,
                 programs: None,
                 copies: Vec::new(),
+                l0_bound_gen: 0,
+                l0_programs: 0,
+                l0_submit: 0,
+                l0_overlay_gen: 0,
+                l0_mapping: (0, 0),
+                l0_needs: None,
+                l0_regions: [(u64::MAX, 0); 2],
+                l0_found: Vec::new(),
             });
             let idx = self.draws.len().saturating_sub(1);
             self.last_draw = Some((executor, idx));
@@ -1730,8 +1752,12 @@ impl ConstantsTracker {
         if const_buffers_gen == 0 || draw.bound_gen != const_buffers_gen {
             *draw.bound = *base.state.const_buffers;
             draw.bound_gen = const_buffers_gen;
+            draw.l0_bound_gen = 0;
         }
         draw.program_region = base.state.program_region.get();
+        if draw.programs != programs {
+            draw.l0_bound_gen = 0;
+        }
         draw.programs = programs;
         if skip_lookup {
             base.ahead = None;
@@ -1786,6 +1812,7 @@ impl ConstantsTracker {
         if delta.shaders_changed {
             let known = Programs::of_delta(delta, draw.program_region);
             draw.programs = self.state.resolve_program(known);
+            draw.l0_bound_gen = 0;
         }
         if !delta.const_buffer_updates.is_empty() {
             for &(stage, slot, binding) in &delta.const_buffer_updates {
@@ -1796,6 +1823,7 @@ impl ConstantsTracker {
                 }
             }
             draw.bound_gen = delta.gens.const_buffers_gen;
+            draw.l0_bound_gen = 0;
         }
         if skip_lookup {
             delta.ahead = None;
@@ -1812,14 +1840,15 @@ impl TrackerState {
         self.copied_bytes = 0;
         self.by_key.clear();
         self.by_page.clear();
-        self.by_page_bloom = [0; 4];
+        self.by_page_bloom = [0; 16];
         self.inline_va_tlb.fill((u64::MAX, 0));
         self.inline_tlb_mapping = (u64::MAX, u64::MAX);
+        self.overlay_gen = self.overlay_gen.wrapping_add(1).max(1);
     }
 
     #[inline]
     fn by_page_bloom_mark(&mut self, page: u64) {
-        let bit = usize::try_from((page ^ (page >> 8)) & 255).unwrap_or(0);
+        let bit = usize::try_from((page ^ (page >> 10)) & 1023).unwrap_or(0);
         if let Some(word) = self.by_page_bloom.get_mut(bit >> 6) {
             *word |= 1_u64 << (bit & 63);
         }
@@ -1827,7 +1856,7 @@ impl TrackerState {
 
     #[inline]
     fn by_page_bloom_may_contain(&self, page: u64) -> bool {
-        let bit = usize::try_from((page ^ (page >> 8)) & 255).unwrap_or(0);
+        let bit = usize::try_from((page ^ (page >> 10)) & 1023).unwrap_or(0);
         self.by_page_bloom
             .get(bit >> 6)
             .is_some_and(|&word| (word & (1_u64 << (bit & 63))) != 0)
@@ -1872,7 +1901,7 @@ impl TrackerState {
             let va_page = va >> PAGE_SHIFT;
             let va_off = usize::try_from(va & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
             let single_va_page = va_off.saturating_add(bytes.len()) <= 4096;
-            let tlb_slot = ((va_page ^ (va_page >> 6)) & 63) as usize;
+            let tlb_slot = ((va_page ^ (va_page >> 8)) & 255) as usize;
             let mut phys = if single_va_page {
                 let (tv, tp) = self.inline_va_tlb[tlb_slot];
                 if tv == va_page {
@@ -1943,6 +1972,7 @@ impl TrackerState {
                                 copy.changed = true;
                                 copy.clean_rereads = 0;
                                 copy.handed_found = None;
+                                self.overlay_gen = self.overlay_gen.wrapping_add(1).max(1);
                             }
                         }
                     }
@@ -2004,6 +2034,7 @@ impl TrackerState {
                             copy.changed = true;
                             copy.clean_rereads = 0;
                             copy.handed_found = None;
+                            self.overlay_gen = self.overlay_gen.wrapping_add(1).max(1);
                         }
                     }
                 }
@@ -2071,13 +2102,34 @@ impl TrackerState {
             (dst, Some(want)) => *dst = Some(Arc::clone(want)),
             (dst, None) => *dst = None,
         }
-        let Some(needs) = ahead.needs.as_deref() else {
+        let Some(needs) = ahead.needs.as_ref() else {
             self.front_counters.needs_unknown =
                 self.front_counters.needs_unknown.saturating_add(1);
             return;
         };
         let win_len = needs.windows.len();
         ahead.found.reserve(win_len);
+        if draw.bound_gen != 0
+            && draw.l0_bound_gen == draw.bound_gen
+            && draw.l0_programs == programs
+            && draw.l0_submit == self.submit
+            && draw.l0_overlay_gen == self.overlay_gen
+            && draw.l0_mapping == ahead.mapping
+            && draw.l0_found.len() == win_len
+            && draw.l0_needs.as_ref().is_some_and(|n| Arc::ptr_eq(n, needs))
+        {
+            let r0 = draw.l0_regions[0];
+            let r1 = draw.l0_regions[1];
+            let regs_ok = (r0.0 == u64::MAX || memory.writes_around(r0.0) == Some(r0.1))
+                && (r1.0 == u64::MAX || memory.writes_around(r1.0) == Some(r1.1));
+            if regs_ok {
+                ahead.found.extend(draw.l0_found.iter().cloned());
+                self.front_counters.looked =
+                    self.front_counters.looked.saturating_add(win_len as u64);
+                self.front_counters.kept = self.front_counters.kept.saturating_add(win_len as u64);
+                return;
+            }
+        }
         if draw.copies.len() != win_len {
             draw.copies.resize(win_len, u32::MAX);
         }
@@ -2092,6 +2144,8 @@ impl TrackerState {
         self.front_counters.looked = self.front_counters.looked.saturating_add(win_len as u64);
         let bound_ref = &*draw.bound;
         let zero_past = needs.is_zero_past_range;
+        let mut can_cache_l0 = draw.bound_gen != 0 && win_len > 0;
+        let mut l0_regions = [(u64::MAX, 0_u64); 2];
         for (window, copy) in needs.windows.iter().zip(&mut draw.copies) {
             let found = if let Some(b) = bound_ref
                 .get(usize::from(window.group))
@@ -2118,7 +2172,48 @@ impl TrackerState {
                     self.front_counters.not_in_one_piece.saturating_add(1);
                 None
             };
+            if can_cache_l0 {
+                if let Some(ref f) = found
+                    && !f.request_arm_ro
+                {
+                    let reg = f.phys >> PART_SHIFT;
+                    if l0_regions[0].0 == u64::MAX {
+                        l0_regions[0] = (f.phys, f.writes);
+                    } else if (l0_regions[0].0 >> PART_SHIFT) == reg {
+                        if l0_regions[0].1 != f.writes {
+                            can_cache_l0 = false;
+                        }
+                    } else if l0_regions[1].0 == u64::MAX {
+                        l0_regions[1] = (f.phys, f.writes);
+                    } else if (l0_regions[1].0 >> PART_SHIFT) == reg {
+                        if l0_regions[1].1 != f.writes {
+                            can_cache_l0 = false;
+                        }
+                    } else {
+                        can_cache_l0 = false;
+                    }
+                } else {
+                    can_cache_l0 = false;
+                }
+            }
             ahead.found.push(found);
+        }
+        if can_cache_l0 {
+            draw.l0_bound_gen = draw.bound_gen;
+            draw.l0_programs = programs;
+            draw.l0_submit = self.submit;
+            draw.l0_overlay_gen = self.overlay_gen;
+            draw.l0_mapping = ahead.mapping;
+            match (&mut draw.l0_needs, ahead.needs.as_ref()) {
+                (Some(dst), Some(src)) if Arc::ptr_eq(dst, src) => {}
+                (dst, Some(src)) => *dst = Some(Arc::clone(src)),
+                (dst, None) => *dst = None,
+            }
+            draw.l0_regions = l0_regions;
+            draw.l0_found.clear();
+            draw.l0_found.extend(ahead.found.iter().cloned());
+        } else {
+            draw.l0_bound_gen = 0;
         }
     }
 

@@ -877,6 +877,7 @@ impl ImageStage {
                         dirty_publish_deferred_ops: 0,
                         draw_diag_tick: 0,
                         last_synced_batch_flushes: std::cell::Cell::new(0),
+                        last_noted_timeline: std::cell::Cell::new(0),
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);

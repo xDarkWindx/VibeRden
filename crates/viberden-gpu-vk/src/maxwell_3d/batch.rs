@@ -811,6 +811,11 @@ impl Maxwell3dVkSession {
         self.last_completed_timeline
     }
 
+    /// Fence of the last batch that went to the GPU.
+    pub(crate) const fn last_sent_fence(&self) -> u64 {
+        self.fence_seq.get()
+    }
+
     /// Queries the Vulkan timeline semaphore counter once and updates `last_completed_timeline`.
     pub(crate) fn query_completed_timeline(&mut self) -> Res<u64> {
         let Some(ctx) = self.context.as_ref() else {

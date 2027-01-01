@@ -1,6 +1,7 @@
 //! Storage buffers the GPU wrote and the guest has not received yet.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -592,6 +593,10 @@ pub(crate) struct DirtySsboIndex {
     last_present_submit_seq: AtomicU64,
     observed_submits_per_frame: AtomicU64,
     frame_seq: AtomicU64,
+    /// Shown frames that the GPU still draws: `frame_seq` after each, and the fence that ends it.
+    frames_on_gpu: Mutex<VecDeque<(u64, u64)>>,
+    /// The GPU is done with everything written before `frame_seq` became this.
+    frames_done: AtomicU64,
     next_probe_submit: AtomicU64,
     overlay_hits: AtomicU64,
     pub(super) overlay_fallbacks: AtomicU64,
@@ -673,6 +678,8 @@ impl Default for DirtySsboIndex {
             last_present_submit_seq: AtomicU64::new(0),
             observed_submits_per_frame: AtomicU64::new(8),
             frame_seq: AtomicU64::new(0),
+            frames_on_gpu: Mutex::new(VecDeque::new()),
+            frames_done: AtomicU64::new(0),
             next_probe_submit: AtomicU64::new(u64::MAX),
             overlay_hits: AtomicU64::new(0),
             overlay_fallbacks: AtomicU64::new(0),
@@ -1014,6 +1021,30 @@ impl DirtySsboIndex {
         self.frame_seq.load(Ordering::Relaxed)
     }
 
+    /// The frame that was just presented is drawn once the GPU reaches `fence`.
+    pub(super) fn note_frame_fence(&self, fence: u64) {
+        let mut frames = (self.frames_on_gpu.lock()).unwrap_or_else(PoisonError::into_inner);
+        // A new session counts its fences from the start, and the GPU was idle before it.
+        if frames.back().is_some_and(|&(_, last)| last > fence) {
+            frames.clear();
+        }
+        frames.push_back((self.frame_seq(), fence));
+    }
+
+    /// The GPU has reached `completed`.
+    pub(super) fn note_gpu_reached(&self, completed: u64) {
+        let mut frames = (self.frames_on_gpu.lock()).unwrap_or_else(PoisonError::into_inner);
+        while let Some((frame, _)) = frames.pop_front_if(|&mut (_, fence)| fence <= completed) {
+            self.frames_done.store(frame, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the CPU can have what was written in `written_frame` without waiting for the GPU.
+    /// Nothing relies on it: a landing that comes too early waits.
+    fn is_drawn(&self, written_frame: u64) -> bool {
+        written_frame < self.frames_done.load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub(super) fn observed_submits_per_frame(&self) -> u64 {
         self.observed_submits_per_frame.load(Ordering::Relaxed)
@@ -1176,7 +1207,6 @@ impl DirtySsboIndex {
             self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let cur_frame = self.frame_seq();
         let start_op = current_data_op_seq();
         let mut history_piece: Option<u64> = None;
         let mut guard = self.records();
@@ -1226,9 +1256,8 @@ impl DirtySsboIndex {
                         {
                             let piece = rec.entry_base.saturating_add(rel_off) / PIECE_BYTES;
                             history_piece = Some(piece);
-                            if cur_frame > 0
-                                && rec.written_frame() < cur_frame
-                                && hits >= OVERLAY_STALE_FRAME_LAND_HITS
+                            if hits >= OVERLAY_STALE_FRAME_LAND_HITS
+                                && self.is_drawn(rec.written_frame())
                             {
                                 stale_piece = Some(piece);
                             }
@@ -1343,9 +1372,8 @@ impl DirtySsboIndex {
                 if hits == OVERLAY_HISTORY_TRIGGER_HITS || hits >= OVERLAY_STALE_FRAME_LAND_HITS {
                     let piece = record.entry_base.saturating_add(rel_off) / PIECE_BYTES;
                     history_piece = Some(piece);
-                    if cur_frame > 0
-                        && record.written_frame() < cur_frame
-                        && hits >= OVERLAY_STALE_FRAME_LAND_HITS
+                    if hits >= OVERLAY_STALE_FRAME_LAND_HITS
+                        && self.is_drawn(record.written_frame())
                     {
                         stale_piece = Some(piece);
                         break;
@@ -5546,8 +5574,17 @@ mod tests {
         }
         assert!(idx.is_in_read_history(piece));
 
-        // Next frame: stale-frame record at >= 16 hits falls back so HostMemory lands this piece.
+        // Next frame: the write goes on beside the GPU while that still draws the frame before.
         idx.on_frame_presented();
+        idx.note_frame_fence(7);
+        idx.note_gpu_reached(6);
+        assert!(idx.try_record_overlays(&[(PA + 0x180, &[0x22; 4])]));
+        let two_writes: [(u64, &[u8]); 2] = [(PA + 0x190, &[0x22; 4]), (PA + 0x1a0, &[0x22; 4])];
+        assert!(idx.try_record_overlays(&two_writes));
+
+        // Drawn: at >= 16 hits it falls back so HostMemory lands this piece, which waits for nothing.
+        idx.note_gpu_reached(7);
+        assert!(!idx.try_record_overlays(&two_writes));
         let fb_before = idx.overlay_fallbacks.load(Ordering::Relaxed);
         assert!(!idx.try_record_overlays(&[(PA + 0x200, &[0x22; 4])]));
         assert_eq!(idx.overlay_fallbacks.load(Ordering::Relaxed), fb_before + 1);

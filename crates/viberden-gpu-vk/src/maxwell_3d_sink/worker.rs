@@ -1895,6 +1895,8 @@ pub(super) struct WorkerState {
     /// Last value stored into `resident_batch_flushes` so `finish_resident_op` skips redundant
     /// cross-core cache-line-dirtying atomic stores on every draw.
     pub(super) last_synced_batch_flushes: std::cell::Cell<u64>,
+    /// What `dirty_ssbos` was last told that the GPU reached.
+    pub(super) last_noted_timeline: std::cell::Cell<u64>,
 }
 
 pub(super) fn session_needs_recreate_for_samples(
@@ -3377,6 +3379,21 @@ impl WorkerState {
                 self.last_synced_batch_flushes.set(cur);
                 self.resident_batch_flushes.store(cur, Ordering::Relaxed);
             }
+            self.note_gpu_reached(s);
+        }
+    }
+
+    fn note_frame_presented(&self) {
+        self.dirty_ssbos.on_frame_presented();
+        if let Some(s) = self.session.as_ref() {
+            self.dirty_ssbos.note_frame_fence(s.last_sent_fence());
+        }
+    }
+
+    fn note_gpu_reached(&self, session: &Maxwell3dVkSession) {
+        let completed = session.last_completed_timeline();
+        if completed != self.last_noted_timeline.replace(completed) {
+            self.dirty_ssbos.note_gpu_reached(completed);
         }
     }
 
@@ -3435,7 +3452,7 @@ impl WorkerState {
         let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
         let res = session.try_present_resident(phys_ranges, width, height, crop, flip_v, shot_out);
         if matches!(res, Ok(true)) {
-            self.dirty_ssbos.on_frame_presented();
+            self.note_frame_presented();
         }
         self.sync_resident_batch_flushes();
         self.sync_swapchain_stats();
@@ -3471,7 +3488,7 @@ impl WorkerState {
         let shot_out = (!self.waiting_captures.is_empty()).then_some(&mut shot);
         let res = session.present_rgba8_fallback(src_rgba, src_w, src_h, flip_v, shot_out);
         if res.is_ok() {
-            self.dirty_ssbos.on_frame_presented();
+            self.note_frame_presented();
         }
         self.sync_swapchain_stats();
         self.answer_waiting_capture(shot);
@@ -4018,6 +4035,9 @@ impl WorkerState {
                 .as_ref()
                 .map_or(0, Maxwell3dVkSession::last_completed_timeline)
         };
+        if let Some(session) = self.session.as_ref() {
+            self.note_gpu_reached(session);
+        }
         let side_completed = if min_side_fence.is_some() {
             self.last_early_land_poll = Some(Instant::now());
             match self
@@ -5185,7 +5205,7 @@ impl WorkerState {
                     None => Ok(None),
                 };
                 if presented {
-                    self.dirty_ssbos.on_frame_presented();
+                    self.note_frame_presented();
                 }
                 let _ = reply.send(res);
             }

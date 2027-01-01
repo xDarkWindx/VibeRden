@@ -1359,14 +1359,15 @@ impl ImageStage {
         let [vs_bank_seen, fs_bank_seen] = &mut self.stage_tex_bank_seen;
         let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
-        let (cur_dirty_ssbo_gen, cur_dirty_pages_gen) = if has_dirty_ssbos {
-            (
-                self.dirty_ssbos.mutation_gen(),
-                self.dirty_ssbos.dirty_pages_gen(),
-            )
-        } else {
-            (0, 0)
-        };
+        let (cur_dirty_ssbo_gen, cur_dirty_pages_gen, rep_va_min, rep_va_max) =
+            if has_dirty_ssbos {
+                let (nr_gen, r_lo, r_hi) = self
+                    .dirty_ssbos
+                    .non_report_dirty_pages_gen_and_report_va_bbox();
+                (self.dirty_ssbos.mutation_gen(), nr_gen, r_lo, r_hi)
+            } else {
+                (0, 0, u64::MAX, 0)
+            };
         let use_snap_map_tex = self.cached_mirror_epoch != 0 && surfaces.are_current();
         for (
             bank,
@@ -1755,9 +1756,13 @@ impl ImageStage {
                         false
                     };
                 let mut ssbo_page_disjoint = false;
+                let rep_va_disjoint = m.watched_va_min >= m.watched_va_max
+                    || rep_va_min >= rep_va_max
+                    || m.watched_va_max <= rep_va_min
+                    || rep_va_max <= m.watched_va_min;
                 let ssbo_clean = uploaded_ok
                     && (!has_dirty_ssbos
-                        || m.clean_dirty_pages_gen == cur_dirty_pages_gen
+                        || (m.clean_dirty_pages_gen == cur_dirty_pages_gen && rep_va_disjoint)
                         || m.clean_dirty_ssbo_gen == cur_dirty_ssbo_gen
                         || if m.watched_va_min < m.watched_va_max
                             && !self.dirty_ssbos.may_overlap_va_lockfree(
@@ -2444,8 +2449,13 @@ impl ImageStage {
                                 || (cur_armed_tex.is_none() && m.global_write_epoch == cg);
                             let surfaces_fast_ok = m.resident_bindings.is_empty()
                                 || (clean_ok && m.resident_bounds.iter().copied().all(untouched));
+                            let rep_va_disjoint = m.watched_va_min >= m.watched_va_max
+                                || rep_va_min >= rep_va_max
+                                || m.watched_va_max <= rep_va_min
+                                || rep_va_max <= m.watched_va_min;
                             let ssbo_fast_ok = !has_dirty_ssbos
-                                || m.clean_dirty_pages_gen == cur_dirty_pages_gen
+                                || (m.clean_dirty_pages_gen == cur_dirty_pages_gen
+                                    && rep_va_disjoint)
                                 || m.clean_dirty_ssbo_gen == cur_dirty_ssbo_gen
                                 || (m.watched_va_min < m.watched_va_max
                                     && !self.dirty_ssbos.may_overlap_va_lockfree(

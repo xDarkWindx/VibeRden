@@ -555,6 +555,10 @@ pub(crate) struct DirtySsboIndex {
     /// exact-byte records) so `verify_constants_ahead_batch` can decouple from ZPass report churn.
     report_phys_min: AtomicU64,
     report_phys_max: AtomicU64,
+    /// Conservative GPU VA bbox covering ALL active `ZPass` report pages so `StageTexBankMemo` and
+    /// `DescriptorPoolCache::tsc_l0` can survive disjoint `ZPass` report churn without locking.
+    report_va_min: AtomicU64,
+    report_va_max: AtomicU64,
     phys_bbox_min: AtomicU64,
     phys_bbox_max: AtomicU64,
     pub(super) va_bbox_min: AtomicU64,
@@ -639,6 +643,8 @@ impl Default for DirtySsboIndex {
             whole_page_max: AtomicU64::new(0),
             report_phys_min: AtomicU64::new(u64::MAX),
             report_phys_max: AtomicU64::new(0),
+            report_va_min: AtomicU64::new(u64::MAX),
+            report_va_max: AtomicU64::new(0),
             phys_bbox_min: AtomicU64::new(u64::MAX),
             phys_bbox_max: AtomicU64::new(0),
             va_bbox_min: AtomicU64::new(u64::MAX),
@@ -1452,6 +1458,7 @@ impl DirtySsboIndex {
         Some(mut_gen)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn dirty_pages_gen(&self) -> u64 {
         self.dirty_pages_gen.load(Ordering::Acquire)
@@ -1476,6 +1483,17 @@ impl DirtySsboIndex {
             return None;
         }
         Some((pages_gen, rep_min, rep_max))
+    }
+
+    /// Returns `(non_report_dirty_pages_gen, report_va_min, report_va_max)` so GPU-VA caches
+    /// (`StageTexBankMemo`, `DescriptorPoolCache`) can survive disjoint `ZPass` report churn.
+    #[inline]
+    pub(super) fn non_report_dirty_pages_gen_and_report_va_bbox(&self) -> (u64, u64, u64) {
+        (
+            self.non_report_dirty_pages_gen.load(Ordering::Acquire),
+            self.report_va_min.load(Ordering::Acquire),
+            self.report_va_max.load(Ordering::Acquire),
+        )
     }
 
     #[inline]
@@ -1523,8 +1541,18 @@ impl DirtySsboIndex {
         let mut hi = 0_u64;
         let mut rep_lo = u64::MAX;
         let mut rep_hi = 0_u64;
+        let mut rep_va_lo = u64::MAX;
+        let mut rep_va_hi = 0_u64;
         for r in records.iter() {
             if is_report_page_id(r.content_id) {
+                for &(s, e) in r.dirty_spans() {
+                    if e > s {
+                        let va = r.entry_base.saturating_add(s);
+                        let va_end = r.entry_base.saturating_add(e);
+                        rep_va_lo = rep_va_lo.min(va);
+                        rep_va_hi = rep_va_hi.max(va_end);
+                    }
+                }
                 for &(_, pa, len) in r.phys_segments().iter() {
                     if len > 0 {
                         rep_lo = rep_lo.min(pa);
@@ -1538,6 +1566,24 @@ impl DirtySsboIndex {
                 if r.whole_page_registered {
                     count = count.saturating_add(1);
                 }
+            }
+        }
+        if rep_va_lo >= rep_va_hi {
+            if self.report_va_min.load(Ordering::Relaxed) != u64::MAX {
+                self.report_va_min.store(u64::MAX, Ordering::Release);
+            }
+            if self.report_va_max.load(Ordering::Relaxed) != 0 {
+                self.report_va_max.store(0, Ordering::Release);
+            }
+        } else if growing {
+            self.report_va_min.fetch_min(rep_va_lo, Ordering::AcqRel);
+            self.report_va_max.fetch_max(rep_va_hi, Ordering::AcqRel);
+        } else {
+            if self.report_va_min.load(Ordering::Relaxed) != rep_va_lo {
+                self.report_va_min.store(rep_va_lo, Ordering::Release);
+            }
+            if self.report_va_max.load(Ordering::Relaxed) != rep_va_hi {
+                self.report_va_max.store(rep_va_hi, Ordering::Release);
             }
         }
         if rep_lo >= rep_hi {
@@ -2263,15 +2309,26 @@ impl DirtySsboIndex {
         written_meta: Option<Arc<WrittenBufferMeta>>,
     ) -> AddedSpans {
         let mut guard = self.records();
+        let is_report = is_report_page_id(content_id);
+        let mut report_overlaps_entry_va = false;
         for &(s, e) in add_spans {
             if e > s {
                 let va = entry_base.saturating_add(s);
                 let span_len = e.saturating_sub(s);
                 self.va_bloom.insert_range(va, span_len);
                 self.widen_va_bbox(va, span_len);
+                if is_report {
+                    self.report_va_min.fetch_min(va, Ordering::AcqRel);
+                    self.report_va_max
+                        .fetch_max(va.saturating_add(span_len), Ordering::AcqRel);
+                    if !report_overlaps_entry_va
+                        && self.may_overlap_entry_va_lockfree(va, span_len)
+                    {
+                        report_overlaps_entry_va = true;
+                    }
+                }
             }
         }
-        let is_report = is_report_page_id(content_id);
         for &(_, pa, len) in add_segments {
             if len > 0 {
                 let end = pa.saturating_add(len);
@@ -2328,11 +2385,12 @@ impl DirtySsboIndex {
         self.drop_overlays_of_others(&mut guard, content_id, &new_phys);
         let before = self.mutation_gen();
         let inval_gen = self.non_report_inval_gen();
+        let affect_non_report = !is_report || report_overlaps_entry_va;
         AddedSpans {
             held,
             new_phys,
             landing: None,
-            index_gens: (before, self.next_mutation_and_pages_gen(true)),
+            index_gens: (before, self.next_mutation_and_pages_gen(affect_non_report)),
             inval_gen,
             last_op_seq,
             record_gen,
@@ -2618,13 +2676,25 @@ impl DirtySsboIndex {
         ranges: &[(viberden_types::GpuVAddr, viberden_types::ByteLen)],
         op_seq: u64,
     ) -> (bool, bool) {
+        if ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return (false, false);
+        }
+        let va_min = self.va_bbox_min.load(Ordering::Acquire);
+        let va_max = self.va_bbox_max.load(Ordering::Acquire);
+        if va_min >= va_max {
+            return (false, false);
+        }
         let mut stack_cands = [(0_u64, 0_u64); 16];
         let mut stack_len = 0_usize;
         let mut heap_cands: Vec<(u64, u64)> = Vec::new();
         for &(va, len) in ranges {
             let va_u64 = va.get();
             let len_u64 = len.get();
-            if len_u64 == 0 || !self.may_overlap_va_lockfree(va_u64, len_u64) {
+            if len_u64 == 0
+                || va_u64 >= va_max
+                || va_min >= va_u64.saturating_add(len_u64)
+                || !self.va_bloom.may_overlap_range(va_u64, len_u64)
+            {
                 continue;
             }
             if heap_cands.is_empty()

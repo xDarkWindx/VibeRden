@@ -44,7 +44,7 @@ type ValidatedSampler = (
 /// A decoded sampler and the descriptor words it came from.
 type CachedSampler = (Maxwell3dSamplerConfig, [u32; 8]);
 
-const TSC_L0_SLOTS: usize = 32;
+const TSC_L0_SLOTS: usize = 128;
 
 #[derive(Clone, Copy)]
 struct TscL0Entry {
@@ -52,6 +52,9 @@ struct TscL0Entry {
     gen_id: u64,
     global: u64,
     armed: Option<u64>,
+    region_idx: usize,
+    armed_region_epoch: Option<u64>,
+    clean_non_report_gen: u64,
     val: Option<ValidatedSampler>,
 }
 
@@ -61,6 +64,9 @@ impl TscL0Entry {
         gen_id: 0,
         global: 0,
         armed: None,
+        region_idx: 0,
+        armed_region_epoch: None,
+        clean_non_report_gen: 0,
         val: None,
     };
 }
@@ -78,6 +84,9 @@ pub(crate) struct DescPoolEpochs {
     pub(super) has_dirty_ssbos: bool,
     pub(super) dirty_va_min: u64,
     pub(super) dirty_va_max: u64,
+    pub(super) non_report_dirty_pages_gen: u64,
+    pub(super) report_va_min: u64,
+    pub(super) report_va_max: u64,
 }
 
 /// Borrowed descriptor-pool cache context passed into compute texture / storage-image fetchers so
@@ -152,17 +161,21 @@ impl DescPoolEpochs {
     ) -> Self {
         let ep = bus.bus_epoch_snapshot(false);
         let has_dirty_ssbos = dirty_ssbos.count.load(std::sync::atomic::Ordering::Acquire) != 0;
-        let (dirty_va_min, dirty_va_max) = if has_dirty_ssbos {
-            let lo = dirty_ssbos
-                .va_bbox_min
-                .load(std::sync::atomic::Ordering::Acquire);
-            let hi = dirty_ssbos
-                .va_bbox_max
-                .load(std::sync::atomic::Ordering::Acquire);
-            if lo < hi { (lo, hi) } else { (u64::MAX, 0) }
-        } else {
-            (u64::MAX, 0)
-        };
+        let (dirty_va_min, dirty_va_max, non_report_dirty_pages_gen, report_va_min, report_va_max) =
+            if has_dirty_ssbos {
+                let lo = dirty_ssbos
+                    .va_bbox_min
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let hi = dirty_ssbos
+                    .va_bbox_max
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let (nr_gen, r_lo, r_hi) = dirty_ssbos
+                    .non_report_dirty_pages_gen_and_report_va_bbox();
+                let (d_lo, d_hi) = if lo < hi { (lo, hi) } else { (u64::MAX, 0) };
+                (d_lo, d_hi, nr_gen, r_lo, r_hi)
+            } else {
+                (u64::MAX, 0, 0, u64::MAX, 0)
+            };
         Self {
             global: ep.global.unwrap_or(global),
             non_inline: ep.non_inline,
@@ -171,6 +184,9 @@ impl DescPoolEpochs {
             has_dirty_ssbos,
             dirty_va_min,
             dirty_va_max,
+            non_report_dirty_pages_gen,
+            report_va_min,
+            report_va_max,
         }
     }
 
@@ -180,6 +196,15 @@ impl DescPoolEpochs {
             && len > 0
             && va < self.dirty_va_max
             && va.saturating_add(len) > self.dirty_va_min
+    }
+
+    #[inline]
+    pub(super) const fn may_overlap_report_va(self, va: u64, len: u64) -> bool {
+        self.has_dirty_ssbos
+            && len > 0
+            && self.report_va_min < self.report_va_max
+            && va < self.report_va_max
+            && va.saturating_add(len) > self.report_va_min
     }
 }
 
@@ -684,18 +709,14 @@ impl DescriptorPoolCache {
         }
         let l0_idx = ((desc_va >> 5) as usize) & (TSC_L0_SLOTS - 1);
         let may_overlap_dirty = epochs.may_overlap_dirty_va(page_va, 4096);
-        if !may_overlap_dirty {
-            let slot = self.tsc_l0[l0_idx];
-            if slot.desc_va == desc_va
-                && slot.gen_id == self.tsc_l0_gen
-                && (slot.global == epochs.global
-                    || (epochs.armed.is_some() && slot.armed == epochs.armed))
-                && let Some(val) = slot.val
-            {
-                return Ok(Some(val));
-            }
-        }
-        if may_overlap_dirty && dirty_ssbos.overlaps_va(page_va, 4096) {
+        let l0_slot = self.tsc_l0[l0_idx];
+        let l0_matches = l0_slot.desc_va == desc_va && l0_slot.gen_id == self.tsc_l0_gen;
+        let dirty_disjoint_memo = !may_overlap_dirty
+            || (l0_matches
+                && epochs.non_report_dirty_pages_gen != 0
+                && l0_slot.clean_non_report_gen == epochs.non_report_dirty_pages_gen
+                && !epochs.may_overlap_report_va(page_va, 4096));
+        if !dirty_disjoint_memo && dirty_ssbos.overlaps_va(page_va, 4096) {
             if let Some(ref p) = self.perf
                 && p.timing_enabled()
             {
@@ -703,6 +724,27 @@ impl DescriptorPoolCache {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             return Ok(None);
+        }
+        if l0_matches && let Some(val) = l0_slot.val {
+            let epoch_ok = l0_slot.global == epochs.global
+                || (epochs.armed.is_some() && l0_slot.armed == epochs.armed);
+            if epoch_ok {
+                if !dirty_disjoint_memo && epochs.non_report_dirty_pages_gen != 0 {
+                    self.tsc_l0[l0_idx].clean_non_report_gen = epochs.non_report_dirty_pages_gen;
+                }
+                return Ok(Some(val));
+            }
+            if l0_slot.armed_region_epoch.is_some()
+                && bus.physical_region_armed_invalidation_epoch(l0_slot.region_idx)
+                    == l0_slot.armed_region_epoch
+            {
+                self.tsc_l0[l0_idx].global = epochs.global;
+                self.tsc_l0[l0_idx].armed = epochs.armed;
+                if !dirty_disjoint_memo && epochs.non_report_dirty_pages_gen != 0 {
+                    self.tsc_l0[l0_idx].clean_non_report_gen = epochs.non_report_dirty_pages_gen;
+                }
+                return Ok(Some(val));
+            }
         }
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
         let slot_bit = 1u128 << slot_idx;
@@ -825,12 +867,17 @@ impl DescriptorPoolCache {
                 if !is_shared {
                     let g = page.validated_at_global;
                     let a = page.armed_epoch;
+                    let region_idx = page.region_idx;
+                    let armed_region_epoch = page.armed_region_epoch;
                     let gen_id = self.tsc_l0_gen;
                     self.tsc_l0[l0_idx] = TscL0Entry {
                         desc_va,
                         gen_id,
                         global: g,
                         armed: a,
+                        region_idx,
+                        armed_region_epoch,
+                        clean_non_report_gen: epochs.non_report_dirty_pages_gen,
                         val: Some(out),
                     };
                 }

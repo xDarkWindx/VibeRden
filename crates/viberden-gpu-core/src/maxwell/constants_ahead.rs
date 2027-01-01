@@ -1572,7 +1572,7 @@ struct TrackerState {
     by_key: FastMap<WindowKey, u32>,
     /// Physical page -> dense `(copy_idx, page_start_off, page_end_off)` entries so `note_inline`
     /// filters non-overlapping cbuf windows in registers without touching `self.copies`.
-    by_page: FastMap<u64, Vec<(u32, u16, u16)>>,
+    by_page: FastMap<u64, (u64, Vec<(u32, u16, u16)>)>,
     /// 1024-bit bloom filter over `by_page` keys so `note_inline` skips `FxHashMap::get` in O(1)
     /// for inline writes targeting pages without cached `KeptWindow`s.
     by_page_bloom: [u64; 16],
@@ -1855,6 +1855,26 @@ impl TrackerState {
     }
 
     #[inline]
+    const fn page_line_mask_64(start: usize, end: usize) -> u64 {
+        if start >= end {
+            return 0;
+        }
+        let first = start >> 6;
+        if first >= 64 {
+            return 0;
+        }
+        let last_raw = end.saturating_sub(1) >> 6;
+        let last = if last_raw >= 64 { 63 } else { last_raw };
+        let count = last - first + 1;
+        let bits = if count >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << count) - 1
+        };
+        bits << first
+    }
+
+    #[inline]
     fn by_page_bloom_may_contain(&self, page: u64) -> bool {
         let bit = usize::try_from((page ^ (page >> 10)) & 1023).unwrap_or(0);
         self.by_page_bloom
@@ -1933,8 +1953,10 @@ impl TrackerState {
             if fits_one_page {
                 let page = phys >> PAGE_SHIFT;
                 let page_base = page << PAGE_SHIFT;
-                let by_page_indices = if has_by_page && self.by_page_bloom_may_contain(page) {
-                    self.by_page.get(&page).map(Vec::as_slice)
+                let by_page_entry = if has_by_page && self.by_page_bloom_may_contain(page) {
+                    self.by_page
+                        .get(&page)
+                        .map(|(mask, indices)| (*mask, indices.as_slice()))
                 } else {
                     None
                 };
@@ -1956,7 +1978,9 @@ impl TrackerState {
                 loop {
                     let cur_phys = page_base | (cur_off as u64);
                     let cur_end = cur_off.saturating_add(cur_bytes.len());
-                    if let Some(indices) = by_page_indices {
+                    if let Some((page_mask, indices)) = by_page_entry
+                        && (page_mask & Self::page_line_mask_64(cur_off, cur_end)) != 0
+                    {
                         for &(copy_idx, c_start, c_end) in indices {
                             if cur_off < usize::from(c_end)
                                 && usize::from(c_start) < cur_end
@@ -2023,7 +2047,8 @@ impl TrackerState {
                 let part_end = off.saturating_add(part.len());
                 if has_by_page
                     && self.by_page_bloom_may_contain(page)
-                    && let Some(indices) = self.by_page.get(&page)
+                    && let Some((page_mask, indices)) = self.by_page.get(&page)
+                    && (*page_mask & Self::page_line_mask_64(off, part_end)) != 0
                 {
                     for &(copy_idx, c_start, c_end) in indices {
                         if off < usize::from(c_end)
@@ -2490,10 +2515,9 @@ impl TrackerState {
                 u16::try_from(read_end.min(page_end).saturating_sub(page_base)).unwrap_or(4096);
             if s_off < e_off {
                 self.by_page_bloom_mark(page);
-                self.by_page
-                    .entry(page)
-                    .or_default()
-                    .push((number, s_off, e_off));
+                let entry = self.by_page.entry(page).or_insert_with(|| (0, Vec::new()));
+                entry.0 |= Self::page_line_mask_64(usize::from(s_off), usize::from(e_off));
+                entry.1.push((number, s_off, e_off));
             }
         }
         Some(number)

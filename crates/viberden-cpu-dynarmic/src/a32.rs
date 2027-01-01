@@ -174,16 +174,44 @@ impl<E: CpuEnv> DynarmicA32<E> {
         validate_callbacks(&callbacks).map_err(DynarmicCoreError::Validation)?;
 
         let mut raw_handle: *mut ViberdenDynarmicA32Handle = ptr::null_mut();
-        // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
-        // duration of `viberden_dynarmic_a32_create`.
-        let status = unsafe {
-            (vtable.create)(
-                config,
-                &raw const callbacks,
-                size_of::<ViberdenCpuContextA32>(),
-                &raw mut raw_handle,
-            )
-        };
+        let page_table = fastmem_arena
+            .as_ref()
+            .map_or(ptr::null_mut(), |arena| arena.page_table_ptr());
+        let (ro_bitmap, ro_bitmap_words) = fastmem_arena
+            .as_ref()
+            .map_or((ptr::null_mut(), 0), |arena| arena.ro_bitmap());
+        let status =
+            if page_table.is_null() && ro_bitmap.is_null() {
+                // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
+                // duration of `viberden_dynarmic_a32_create`.
+                unsafe {
+                    (vtable.create)(
+                        config,
+                        &raw const callbacks,
+                        size_of::<ViberdenCpuContextA32>(),
+                        &raw mut raw_handle,
+                    )
+                }
+            } else {
+                // Without the tables every place that faults once would leave fastmem for good.
+                let create_with_tables = vtable.create_with_fastmem_tables.ok_or(
+                    DynarmicCoreError::Validation(AbiValidationError::InvalidConfig {
+                        reason: "image lacks viberden_dynarmic_a32_create_with_fastmem_tables",
+                    }),
+                )?;
+                // SAFETY: As above. The tables belong to `fastmem_arena`, which the core keeps alive.
+                unsafe {
+                    create_with_tables(
+                        config,
+                        &raw const callbacks,
+                        page_table,
+                        ro_bitmap,
+                        ro_bitmap_words,
+                        size_of::<ViberdenCpuContextA32>(),
+                        &raw mut raw_handle,
+                    )
+                }
+            };
         if status != VIBERDEN_STATUS_OK {
             return Err(DynarmicCoreError::CreateFailed { status });
         }

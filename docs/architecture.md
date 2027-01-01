@@ -959,11 +959,12 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
      passam pelo callback (Ocarina / FE / Bananza) e só 50 mil / 9,8 mil / 704 alcançam um cache;
      no FE, `Write<u32>` é 4,0% do núcleo que limita o jogo (medida do `Vibeden`). *Hipótese para a
      diferença: site recompilado depois de uma falta segue no callback com a página já quieta.*
-     Aqui é política `fastmem_fault_site=recompile|keep|by-cause`: `by-cause` decide pela
-     proteção do SO antes do callback — mantém o site no fastmem em `PAGE_READONLY` e
-     `PAGE_READWRITE` (`Armed` e `Quiet`) e recompila para a `page_table` em software quando a
-     página está em `PAGE_NOACCESS` (`Producer`) ou fora da arena, mantendo stores em RAM RW
-     inline e evitando faltas de SO em páginas `Producer`.
+     Aqui é política `fastmem_fault_site=recompile|keep|by-cause`: `by-cause` decide antes do
+     callback pela `page_table` e pelo mapa de páginas só de leitura da arena (`ro_bitmap`), sem
+     perguntar ao SO — mantém o site no fastmem em página `ReadOnly` e `ReadWrite` (`Armed` e
+     `Quiet`) e recompila quando ela está em `NoAccess` (`Producer`) ou fora da arena: para a
+     `page_table` em software no A64, para o callback no A32, que só usa as tabelas para saber a
+     causa. Núcleo criado sem as tabelas recompila sempre.
      Manter o site troca callbacks por faltas (uma por página por rearme), então decide-se junto
      com `page_rewatch` (§7.2) no primeiro trace, com três contadores sempre ligados: escritas pelo
      callback, escritas pelo callback em página observada e faltas de write-watch. Começa em

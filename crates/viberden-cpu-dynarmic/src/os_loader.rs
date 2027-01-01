@@ -9,15 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
     A32QueryAbiFn, AbiInfoFn, ColdBlockVtable, CoreA32ClearCacheFn, CoreA32ClearExclusiveStateFn,
-    CoreA32ClearHaltFn, CoreA32CreateFn, CoreA32DestroyFn, CoreA32GetContextFn,
-    CoreA32HaltExecutionFn, CoreA32InvalidateCacheRangeFn, CoreA32RunFn, CoreA32SetContextFn,
-    CoreA32SetTpidruroFn, CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn,
-    CoreClearHaltFn, CoreCreateFn, CoreCreateWithFastmemTablesFn, CoreCreateWithPageTableFn,
-    CoreDestroyFn, CoreGetContextFn,
-    CoreHaltExecutionFn, CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn,
-    CoreSetTpidrroEl0Fn, CoreStepFn, DumpBlockMapFn, MonitorClearFn, MonitorClearProcessorFn,
-    MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn, ViberdenDynarmicA32Vtable,
-    ViberdenDynarmicVtable,
+    CoreA32ClearHaltFn, CoreA32CreateFn, CoreA32CreateWithFastmemTablesFn, CoreA32DestroyFn,
+    CoreA32GetContextFn, CoreA32HaltExecutionFn, CoreA32InvalidateCacheRangeFn, CoreA32RunFn,
+    CoreA32SetContextFn, CoreA32SetTpidruroFn, CoreA32StepFn, CoreClearCacheFn,
+    CoreClearExclusiveStateFn, CoreClearHaltFn, CoreCreateFn, CoreCreateWithFastmemTablesFn,
+    CoreCreateWithPageTableFn, CoreDestroyFn, CoreGetContextFn, CoreHaltExecutionFn,
+    CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn, CoreSetTpidrroEl0Fn, CoreStepFn,
+    DumpBlockMapFn, MonitorClearFn, MonitorClearProcessorFn, MonitorCreateFn, MonitorDestroyFn,
+    OptBitByNameFn, ViberdenDynarmicA32Vtable, ViberdenDynarmicVtable,
 };
 use crate::library::DynarmicLoadError;
 
@@ -77,6 +76,8 @@ const SYM_DUMP_BLOCK_MAP: &CStr = c"viberden_dynarmic_dump_block_map";
 
 const SYM_A32_QUERY_ABI: &CStr = c"viberden_dynarmic_a32_query_abi";
 const SYM_A32_CREATE: &CStr = c"viberden_dynarmic_a32_create";
+const SYM_A32_CREATE_WITH_FASTMEM_TABLES: &CStr =
+    c"viberden_dynarmic_a32_create_with_fastmem_tables";
 const SYM_A32_DESTROY: &CStr = c"viberden_dynarmic_a32_destroy";
 const SYM_A32_RUN: &CStr = c"viberden_dynarmic_a32_run";
 const SYM_A32_STEP: &CStr = c"viberden_dynarmic_a32_step";
@@ -313,6 +314,9 @@ pub(crate) unsafe fn resolve_a32_vtable<R: SymbolResolver>(
 ) -> Result<ViberdenDynarmicA32Vtable, DynarmicLoadError> {
     // SAFETY: Each symbol name matches the exact `extern "C"` function pointer typedef in `abi.rs`.
     let create: CoreA32CreateFn = unsafe { resolve_typed(resolver, SYM_A32_CREATE) }?;
+    // SAFETY: Optional additive symbol, same invariant.
+    let create_with_fastmem_tables: Option<CoreA32CreateWithFastmemTablesFn> =
+        unsafe { resolve_typed(resolver, SYM_A32_CREATE_WITH_FASTMEM_TABLES) }.ok();
     // SAFETY: Same invariant for `viberden_dynarmic_a32_destroy`.
     let destroy: CoreA32DestroyFn = unsafe { resolve_typed(resolver, SYM_A32_DESTROY) }?;
     // SAFETY: Same invariant for `viberden_dynarmic_a32_run`.
@@ -342,6 +346,7 @@ pub(crate) unsafe fn resolve_a32_vtable<R: SymbolResolver>(
 
     Ok(ViberdenDynarmicA32Vtable {
         create,
+        create_with_fastmem_tables,
         destroy,
         run,
         step,
@@ -544,6 +549,21 @@ mod tests {
         for (idx, addr) in addrs.iter().enumerate() {
             assert_eq!(*addr, 0x2000_usize.saturating_add(idx.saturating_mul(0x10)));
         }
+
+        // An image may lack the optional one, but then it is not there to be called.
+        assert!(vt.create_with_fastmem_tables.is_none());
+        let mut with_tables = FakeResolver {
+            symbols: symbols.clone(),
+        };
+        let name = SYM_A32_CREATE_WITH_FASTMEM_TABLES.to_str().unwrap();
+        let ptr = NonNull::new(std::ptr::without_provenance_mut(0x3000)).unwrap();
+        with_tables.symbols.insert(name, ptr);
+        // SAFETY: Test only inspects resolved function pointer addresses without calling them.
+        let vt = unsafe { resolve_a32_vtable(&with_tables) }.unwrap();
+        assert_eq!(
+            vt.create_with_fastmem_tables.map(|f| f as usize),
+            Some(0x3000)
+        );
 
         for sym in REQUIRED_A32_ABI_SYMBOLS {
             let name = sym.to_str().unwrap();

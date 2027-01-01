@@ -37,6 +37,7 @@
 #endif
 #pragma comment(linker, "/export:viberden_dynarmic_a32_query_abi")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_create")
+#pragma comment(linker, "/export:viberden_dynarmic_a32_create_with_fastmem_tables")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_destroy")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_run")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_step")
@@ -2540,9 +2541,12 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_query_abi(ViberdenDynarmicA32AbiInfo
     return VIBERDEN_STATUS_OK;
 }
 
-VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
+static uint32_t CreateA32Core(
     const ViberdenCpuConfig* config,
     const ViberdenDynarmicCallbacks* callbacks,
+    void** page_table,
+    uint64_t* ro_bitmap,
+    size_t ro_bitmap_words,
     size_t context_a32_size,
     ViberdenDynarmicA32Handle** out_handle) {
     if (config == nullptr || callbacks == nullptr || out_handle == nullptr) {
@@ -2625,7 +2629,8 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
 
         if (config->fastmem_arena_ptr != nullptr) {
             uc.fastmem_pointer = reinterpret_cast<std::uintptr_t>(config->fastmem_arena_ptr);
-            ConfigureFastmemFaultPolicy(uc, config, nullptr, nullptr, 0);
+            // The tables only tell the causes of a fault apart here: `uc.page_table` stays null.
+            ConfigureFastmemFaultPolicy(uc, config, page_table, ro_bitmap, ro_bitmap_words);
         }
 
         if ((config->config_flags & VIBERDEN_CFG_DISABLE_IR_OPTIMIZATIONS) != 0) {
@@ -2681,6 +2686,29 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
     } catch (...) {
         return VIBERDEN_STATUS_INTERNAL_ERROR;
     }
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
+    const ViberdenCpuConfig* config,
+    const ViberdenDynarmicCallbacks* callbacks,
+    size_t context_a32_size,
+    ViberdenDynarmicA32Handle** out_handle) {
+    return CreateA32Core(config, callbacks, nullptr, nullptr, 0, context_a32_size, out_handle);
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_a32_create_with_fastmem_tables(
+    const ViberdenCpuConfig* config,
+    const ViberdenDynarmicCallbacks* callbacks,
+    void** page_table,
+    uint64_t* ro_bitmap,
+    size_t ro_bitmap_words,
+    size_t context_a32_size,
+    ViberdenDynarmicA32Handle** out_handle) {
+    if ((ro_bitmap == nullptr) != (ro_bitmap_words == 0)) {
+        return VIBERDEN_STATUS_INVALID_ARGUMENT;
+    }
+    return CreateA32Core(config, callbacks, page_table, ro_bitmap, ro_bitmap_words,
+                         context_a32_size, out_handle);
 }
 
 VIBERDEN_API void viberden_dynarmic_a32_destroy(ViberdenDynarmicA32Handle* handle) {

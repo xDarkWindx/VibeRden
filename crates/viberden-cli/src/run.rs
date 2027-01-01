@@ -20071,6 +20071,11 @@ fn create_dynarmic_a32_core<E: CpuEnv>(
             },
     };
     if let Some(arena) = fastmem_arena {
+        if fast_mode && fault_mode != FastmemFaultSiteMode::Keep as u8 {
+            arena
+                .enable_page_table()
+                .map_err(|err| format!("failed to enable fastmem software page table: {err}"))?;
+        }
         let owner = fastmem_arena_owner(arena)
             .map_err(|err| format!("failed to wrap FastmemArenaOwner: {err}"))?;
         DynarmicA32::new_with_fastmem(image, &monitor, &config, mode, owner)
@@ -43810,6 +43815,34 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn a_32_bit_core_gets_the_tables_that_tell_the_causes_of_faults() {
+        use viberden_policy::FastmemFaultSiteMode::{ByCause, Keep};
+        for (mode, has_tables) in [(ByCause, true), (Keep, false)] {
+            let host = super::create_host_memory_with_fastmem_for_cores_bits(
+                TEST_DRAM_BYTES,
+                viberden_memory_model::PageRewatchConfig::Always,
+                1,
+                32,
+            )
+            .unwrap();
+            let arena = host.fastmem_arena().unwrap();
+            let core = super::create_dynarmic_a32_core::<super::HostRunnerEnv<'_>>(
+                super::PlatformFacts::SWITCH1,
+                viberden_cpu_dynarmic::DynarmicImageKind::Base,
+                viberden_cpu_dynarmic::CoreExecutionMode::Fast,
+                Some(std::sync::Arc::clone(arena)),
+                viberden_policy::GpuResidencyMode::Exact,
+                mode,
+                false,
+            )
+            .unwrap();
+            assert_eq!(!arena.ro_bitmap_ptr().is_null(), has_tables, "{mode:?}");
+            drop(core);
+        }
     }
 
     #[cfg(feature = "dynarmic")]

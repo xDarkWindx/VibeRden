@@ -844,6 +844,16 @@ pub type CoreA32CreateFn = unsafe extern "C" fn(
     usize,
     *mut *mut ViberdenDynarmicA32Handle,
 ) -> u32;
+/// `viberden_dynarmic_a32_create_with_fastmem_tables` symbol signature (optional additive export).
+pub type CoreA32CreateWithFastmemTablesFn = unsafe extern "C" fn(
+    *const ViberdenCpuConfig,
+    *const ViberdenDynarmicCallbacks,
+    *mut *mut c_void,
+    *mut u64,
+    usize,
+    usize,
+    *mut *mut ViberdenDynarmicA32Handle,
+) -> u32;
 /// `viberden_dynarmic_a32_destroy` symbol signature.
 pub type CoreA32DestroyFn = unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle);
 /// `viberden_dynarmic_a32_run` symbol signature.
@@ -883,6 +893,8 @@ pub type CoreA32ClearExclusiveStateFn = unsafe extern "C" fn(*mut ViberdenDynarm
 pub struct ViberdenDynarmicA32Vtable {
     /// `viberden_dynarmic_a32_create`.
     pub create: CoreA32CreateFn,
+    /// Optional `viberden_dynarmic_a32_create_with_fastmem_tables`.
+    pub create_with_fastmem_tables: Option<CoreA32CreateWithFastmemTablesFn>,
     /// `viberden_dynarmic_a32_destroy`.
     pub destroy: CoreA32DestroyFn,
     /// `viberden_dynarmic_a32_run`.

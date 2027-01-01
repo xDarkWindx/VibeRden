@@ -437,6 +437,15 @@ uint32_t viberden_dynarmic_a32_create(const ViberdenCpuConfig* config,
                                       const ViberdenDynarmicCallbacks* callbacks,
                                       size_t context_a32_size,
                                       ViberdenDynarmicA32Handle** out_handle);
+/* Not one of the 13: optional, with the tables of viberden_dynarmic_create_with_fastmem_tables.
+   They only tell the causes of a fault apart; the translated code does not read them. */
+uint32_t viberden_dynarmic_a32_create_with_fastmem_tables(const ViberdenCpuConfig* config,
+                                                          const ViberdenDynarmicCallbacks* callbacks,
+                                                          void** page_table,
+                                                          uint64_t* ro_bitmap,
+                                                          size_t ro_bitmap_words,
+                                                          size_t context_a32_size,
+                                                          ViberdenDynarmicA32Handle** out_handle);
 void     viberden_dynarmic_a32_destroy(ViberdenDynarmicA32Handle* handle);
 uint32_t viberden_dynarmic_a32_run(ViberdenDynarmicA32Handle* handle,
                                    void* call_user_data,

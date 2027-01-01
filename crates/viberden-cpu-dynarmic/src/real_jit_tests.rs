@@ -3360,6 +3360,100 @@ fn real_jit_fastmem_fault_by_cause_keeps_ro_sites_and_marks_unmapped_sites() {
     assert_eq!(after.x[4], 0xDEAD_BEEF_CAFE_BABE);
 }
 
+/// The 32-bit core has no page table in its code, but the tables tell it why a place faulted.
+#[cfg(windows)]
+#[test]
+fn a32_fault_by_cause_keeps_ro_sites_and_marks_unmapped_sites() {
+    use std::sync::Arc;
+    use viberden_host_mem::{
+        DeviceMemory, VmProtect, probe_allocation_granularity, probe_host_page_size,
+    };
+    use viberden_types::cpu::{CpuContextA32, CpuCoreA32};
+
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let (readonly_va, no_access_va) = (gran, gran * 2);
+    let code_base = 0x1000_u32;
+    for image in [load_real_base_image(), load_real_fast_image()] {
+        let kind = image.kind();
+        let (_dram, arena) =
+            DeviceMemory::new_shared_with_fastmem(ByteLen::new(gran * 2), hp, 32).unwrap();
+        arena
+            .map_physical_range(readonly_va, 0, gran, VmProtect::ReadOnly)
+            .unwrap();
+        arena.enable_page_table().unwrap();
+
+        let monitor = ExclusiveMonitor::new(image.clone(), 1).unwrap();
+        let config = ViberdenCpuConfig {
+            address_space_bits: 32,
+            fastmem_fault_site_mode: FastmemFaultSiteMode::ByCause as u8,
+            ..base_config(&monitor, 0)
+        };
+        let mut core = crate::DynarmicA32::<ByCauseTestEnv>::new_with_fastmem(
+            image,
+            &monitor,
+            &config,
+            CoreExecutionMode::Fast,
+            crate::fastmem_arena_owner(Arc::clone(&arena)).unwrap(),
+        )
+        .unwrap();
+        let mut env = ByCauseTestEnv {
+            code_base: u64::from(code_base),
+            code_words: vec![
+                0xE1C4_20F0, // STRD r2, r3, [r4]   (ReadOnly: stays in fastmem)
+                0xE1C5_60D0, // LDRD r6, r7, [r5]   (not mapped: leaves it)
+                0xEF00_0001, // SVC #1
+            ],
+            ticks_remaining: 0,
+            arena: Arc::clone(&arena),
+            disarm_va: readonly_va,
+            disarm_len: gran,
+            read_u64_callbacks: Vec::new(),
+            write_u64_callbacks: Vec::new(),
+        };
+        let mut run = |env: &mut ByCauseTestEnv, low: u32| {
+            let mut ctx = CpuContextA32::default();
+            ctx.set_pc(code_base);
+            (ctx.r[2], ctx.r[3]) = (low, 0x1122_3344);
+            ctx.r[4] = u32::try_from(readonly_va).unwrap();
+            ctx.r[5] = u32::try_from(no_access_va).unwrap();
+            core.set_context(&ctx).unwrap();
+            env.ticks_remaining = 100;
+            env.read_u64_callbacks.clear();
+            env.write_u64_callbacks.clear();
+            assert_eq!(core.run(env), HaltReason::Svc { imm: 1 }, "{kind}");
+            let after = core.context().unwrap();
+            assert_eq!(
+                (after.r[6], after.r[7]),
+                (0xCAFE_BABE, 0xDEAD_BEEF),
+                "{kind}"
+            );
+        };
+
+        run(&mut env, 0x5566_7788);
+        assert_eq!(
+            env.write_u64_callbacks,
+            [(readonly_va, 0x1122_3344_5566_7788)],
+            "{kind}"
+        );
+        assert_eq!(env.read_u64_callbacks, [no_access_va], "{kind}");
+
+        arena
+            .map_physical_range(no_access_va, gran, gran, VmProtect::ReadWrite)
+            .unwrap();
+        run(&mut env, 0x99AA_BBCC);
+        assert_eq!(
+            env.write_u64_callbacks,
+            [],
+            "{kind}: the write left fastmem"
+        );
+        assert_eq!(env.read_u64_callbacks, [no_access_va], "{kind}");
+        let mut written = [0_u8; 8];
+        arena.read_committed(readonly_va, &mut written).unwrap();
+        assert_eq!(u64::from_le_bytes(written), 0x1122_3344_99AA_BBCC, "{kind}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 #[expect(clippy::too_many_lines, reason = "end-to-end JIT fastmem RW-race test")]

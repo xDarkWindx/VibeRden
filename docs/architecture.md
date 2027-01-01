@@ -471,7 +471,7 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
 | Registradores CPU + contexto AArch64 | Própria Guest CPU Thread | Control Thread (somente pausada/snapshot) | Pause barrier + cópia de `CpuContext` por valor |
 | Objetos de Kernel HOS / Scheduler / Timers | Kernel (sob trava dedicada da tabela de objetos, sem tocar GPU) | Guest CPU Threads, Host Timing | `KernelObjectHandle` / `TimerOwnerHandle` (generational — descarta com contador evento de dono expirado; `xFritchx 34058ce`) |
 | RAM física do guest (`GuestMemory`) | Guest CPU Threads, HLE Services, GPU Reference (readback) | Guest CPU + GPU Reference | Memória compartilhada sob **contrato de coerência** (write-watch + read-trap/wait por `GpuFenceSeq`) |
-| Páginas do host por trás da RAM do guest | `viberden-prepare` (`host-mem/prepare.rs`), política `guest_memory` | — | Recebe `(va, len)` de cada mapeamento de 2 MiB ou mais por canal com teto (o que não cabe fica para o primeiro toque) e só **lê** um byte por página, sem mudar conteúdo nem estado de coerência; faixa já desmapeada é contada em `left` |
+| Páginas do host por trás da RAM do guest | `viberden-prepare` (`host-mem/prepare.rs`), política `guest_memory` | — | Recebe `(va, len)` de cada mapeamento de 2 MiB ou mais por canal com teto (o que não cabe fica para o primeiro toque) e só **lê** um byte por página, sem mudar conteúdo nem estado de coerência; faixa já desmapeada é contada em `left`. Para quando a memória livre cai a um quarto do total. Kernel anterior ao 5.14 (sem `MADV_POPULATE_READ`) lê por `process_vm_readv` |
 | `CpuWriteLog` (escritas em páginas observadas) | **`WriterId::CpuCore(n)` e `WriterId::HleService(n)` isolados** (1 fila SPSC por escritor — preserva W1; `Vibeden 7d9a21e3`) | GPU Reference Thread (drena na ordem antes de consumir) | Canal SPSC por escritor (`#[repr(align(64))]`) de faixas `(GuestPAddr, len, ContentEpoch)` |
 | `GpuProducerPages` (faixas com dados GPU não devolvidos) | GPU Reference Thread | Guest CPU Thread (via proteção de página / pré-filtro atômico) | Publicação por página (`Release`/`Acquire`) + wait nomeado em `GpuFenceSeq` |
 | Submissões GPFIFO / ioctls `nvdrv` / maps | Guest CPU Threads (via `nvdrv`, validando índices/contagens/syncpoints na entrada; `xLichx 0288882`, `e22a512`) | GPU Reference Thread | Canal MPSC de comandos por valor (`GpuCommandPacket`) com `WorkSeq` |
@@ -1983,6 +1983,9 @@ storage e extensões de amostragem (Wave 22B/22C).
   GpuFenceSeq)` ao sucesso do submit e liberando-o ao guest apenas com prova da fence de leitura
   (aborto pré-submit devolve a reserva; erro pós-submit mantém a retenção até conclusão ou
   recuperação explícita).
+- **`DequeueBuffer` de um buffer que ainda vai à tela** não espera dentro do serviço: a resposta fica retida e só quem chamou dorme
+  (`svc/reply_delay.rs`), até o quadro sair ou 5 s. Antes o kernel inteiro esperava junto, 10 a 28 ms por quadro no OnePlus 7.
+  Um save state espera os quadros em voo, porque o arquivo não diz quem dormia por eles.
 - **O quadro só aparece depois de desenhado.** O guest entrega até quatro fences por quadro e todas são
   esperadas enquanto a GPU trabalha, por mais que demore (um quadro com muitos pipelines novos leva
   segundos). Se uma não chega em 5 s sem trabalho nenhum, o quadro aparece mesmo assim, com o erro
@@ -2900,9 +2903,17 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
   segundo plano congela o processo com `SIGSTOP`, já que a CLI não tem `pause`. Títulos e ícones vêm do `library-scan`.
 - **Som:** `AAudio` (`viberden-audio-host/src/aaudio.rs`), uma thread que mistura e escreve no ritmo do aparelho.
 - **Leitura de arquivo ocupa o núcleo do guest:** o pedido é atendido na thread do núcleo, e as outras threads do jogo nele esperam
-  (no console a que lê dorme). *Kirby's Dream Buffet* monta a cena com `InitializeBaseSystem` e `InitializeInfo` em paralelo e
-  fecha (`memory_fault` em `0x8`) se a primeira atrasa: no OnePlus 7, quase sempre com o AES em tabelas, em 3 de 7
-  rodadas com o do processador e em 2 de 5 somando `storage_speed=card`. O atraso que resta não foi achado.
+  (no console a que lê dorme).
+- ***Kirby's Dream Buffet* fecha no OnePlus 7** (`memory_fault` em `0x8`, `pc=main+0x7f23ec`): a corrida é do jogo. Ele roda
+  `InitializeBaseSystem`, que cria a pausa, e `InitializeInfo`, que copia o ponteiro dela, ao mesmo tempo em dois núcleos. Medido: a
+  pausa nasce 97 a 111 ms depois do início e é lida aos 28 a 31 ms. A primeira é quase só memória: o alocador do jogo enche cada
+  bloco novo com `0x7FBFFFFF`, com a trava dele segurada (`main+0x885c68`), o que custa cerca de 30 ms e mais 15 mil faltas de
+  página; a segunda é só cálculo, e o telefone calcula bem mais rápido que o console (hipótese: lá a ordem sai certa por isso). No PC
+  sai certa porque o JIT ainda traduz a segunda (43 contra 110 ms). Não bastou: liberar a trava do kernel, um processador por
+  núcleo, páginas sempre residentes (67 contra 30 ms), núcleos pequenos com páginas residentes (2 boas de 5). Pular o
+  preenchimento, com um *patch* de 4 bytes na pasta de mods, bastou em 7 de 7 rodadas (0 de 3 sem ele, alternadas); falta decidir se ele é distribuído.
+- **O Android devolve memória preparada:** página só lida é a primeira que o kernel descarta (no OnePlus 7, 3,4 GB residentes viram
+  3,2 em 25 s), e com um quarto da RAM reservado sobram de 1 a 2,5 GB sem preparo.
 - **Falta:** jogos de 32 bits (recusados com `nce`), atualizações, DLC e configurações no app, *swapchain* direto (hoje cada
   quadro é copiado pela CPU: 37 ms na thread da GPU por quadro em *Link's Awakening* no OnePlus 7) e desempenho.
 

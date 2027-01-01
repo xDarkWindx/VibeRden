@@ -756,6 +756,10 @@ python android/build.py --driver <vulkan.so> --ffmpeg <pasta> --install
 adb shell am instrument -w -e game /sdcard/Android/data/viberden.android/files/games/<jogo> -e seconds 45 -e tap_from 25 viberden.android/.SessionCheck
 ```
 
+A tela de bloqueio apaga em uns 10 s, e com ela apagada o OnePlus 7 dá a este teste só 2 dos 4 processadores rápidos, a 1,4 GHz. Para
+medir, mantenha a tela acesa com `adb shell input keyevent KEYCODE_WAKEUP` a cada 3 s e confira
+`/sys/devices/system/cpu/cpu4/core_ctl/max_cpus` (3) e `cpu7` (1).
+
 ### 10.2 Pela linha de comando (`--cpu nce`)
 
 Na compilação, o `clang` do NDK é o *linker*:

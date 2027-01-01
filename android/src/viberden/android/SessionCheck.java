@@ -31,8 +31,11 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -43,8 +46,9 @@ import java.util.concurrent.TimeUnit;
  * `adb shell am instrument -w -e game <path> [-e seconds 60] [-e tap_from 30] [-e tap A] [-e docked
  * true] viberden.android/.SessionCheck` plays a game on a display that only the app sees: taps the
  * drawn buttons, several at once for `-e tap L+R`, or those of a gamepad for `-e tap
- * BUTTON_L1+BUTTON_R1`, pauses, resumes and closes it. The phone must be awake, or that display is
- * off too.
+ * BUTTON_L1+BUTTON_R1`, pauses, resumes and closes it. `-e at 14:BUTTON_A,24:DPAD_UP` presses these
+ * keys of a gamepad once, each at its second, and nothing else. `rate` in the answer says how many
+ * frames came in every second. The phone must be awake, or that display is off too.
  * Without `game` it only draws the list of games; with `-e keys <file> -e driver <file> -e folder
  * <path>` it first adds the files and picks the folder through the buttons, as on a new phone.
  * `-e press <text>` presses whatever starts with this text before the list is drawn, and with
@@ -99,6 +103,8 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         long seconds = Long.parseLong(arguments.getString("seconds", "60"));
         long tapFrom = Long.parseLong(arguments.getString("tap_from", "30"));
         String[] taps = arguments.getString("tap", "A").split("\\+");
+        String timetable = arguments.getString("at", "");
+        Deque<String> at = new ArrayDeque<>(Arrays.asList(timetable.split(",")));
         pictures = new File(getTargetContext().getExternalFilesDir(null), "check");
         pictures.mkdirs();
         for (File old : pictures.listFiles((folder, name) -> name.endsWith(".jpg"))) {
@@ -122,6 +128,9 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         long start = SystemClock.elapsedRealtime();
         long lastPicture = start;
         int pictureCount = 0;
+        StringBuilder rate = new StringBuilder();
+        long lastReceived = 0;
+        long lastCount = start;
         session.start(game, Boolean.parseBoolean(arguments.getString("docked", "false")));
         while (secondsSince(start) < seconds && ended.getCount() != 0) {
             Thread.sleep(1000);
@@ -131,16 +140,27 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
                     pictureCount++;
                 }
             }
-            if (secondsSince(start) >= tapFrom) {
+            long now = SystemClock.elapsedRealtime();
+            long count = received;
+            rate.append(String.format(Locale.ROOT, "%d:%.1f ", secondsSince(start),
+                (count - lastReceived) * 1000.0 / (now - lastCount)));
+            lastReceived = count;
+            lastCount = now;
+            if (!timetable.isEmpty()) {
+                String[] next = at.isEmpty() ? null : at.peek().split(":");
+                if (next != null && secondsSince(start) >= Long.parseLong(next[0])) {
+                    at.remove();
+                    pressOnce(session, next[1].split("\\+"));
+                }
+            } else if (secondsSince(start) >= tapFrom) {
                 if (taps[0].startsWith("BUTTON_")) {
-                    press(session, KeyEvent.ACTION_DOWN, taps);
-                    Thread.sleep(400);
-                    press(session, KeyEvent.ACTION_UP, taps);
+                    pressOnce(session, taps);
                 } else {
                     tap(taps);
                 }
             }
         }
+        report.putString("rate", rate.toString());
         report.putLong("frames_received", received);
         report.putLong("guest_frames", guestFrame);
         report.putInt("pictures", pictureCount);
@@ -311,6 +331,12 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
 
     private static long secondsSince(long start) {
         return (SystemClock.elapsedRealtime() - start) / 1000;
+    }
+
+    private void pressOnce(Session session, String[] names) throws InterruptedException {
+        press(session, KeyEvent.ACTION_DOWN, names);
+        Thread.sleep(200);
+        press(session, KeyEvent.ACTION_UP, names);
     }
 
     /** The named keys of a gamepad go down or up. */

@@ -592,7 +592,7 @@ impl VkMaxwell3dSink {
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
             queued_frames: Arc::default(),
             perf,
-            async_error: Arc::new(Mutex::new(None)),
+            async_error: Arc::new(image_stage::AsyncErrorSlot::new()),
             draw_req_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_DRAW_REQS))),
             local_draw_req_pool: Vec::with_capacity(DRAW_REQ_BATCH_XFER),
             compute_req_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_COMPUTE_REQS))),
@@ -628,7 +628,7 @@ impl VkMaxwell3dSink {
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
             last_stage_tex_memo: [FxHashMap::default(), FxHashMap::default()],
             last_stage_tex_hit_mh: [0, 0],
-            validated_desc_words: vec![image_stage::ValidatedDescWordSlot::EMPTY; 1024]
+            validated_desc_words: vec![image_stage::ValidatedDescWordSlot::EMPTY; 4096]
                 .into_boxed_slice(),
             changed_mappings: stage_memory::ChangedMappings::default(),
             stage_tex_bank_seen: [

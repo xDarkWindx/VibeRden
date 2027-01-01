@@ -1377,6 +1377,7 @@ impl ImageStage {
                 (0, 0, u64::MAX, 0)
             };
         let use_snap_map_tex = self.cached_mirror_epoch != 0 && surfaces.are_current();
+        let mut tex_loop_mutated_bus = false;
         for (
             bank,
             bank_memo,
@@ -1925,26 +1926,30 @@ impl ImageStage {
                                 let Some(pa) = pa_opt else {
                                     return false;
                                 };
-                                let slot_idx = ((pa >> 5) as usize) & 1023;
-                                let slot = self.validated_desc_words[slot_idx];
-                                slot.phys == pa
-                                    && slot.submit_seq == self.submit_seq
-                                    && slot.bytes == expected
-                                    && (slot.non_inline_epoch == cur_ni
-                                        || (slot.region_ni_epoch != u64::MAX
-                                            && usize::try_from(
-                                                pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
+                                let set_base = ((((pa >> 5) ^ (pa >> 17)) as usize) & 2047) * 2;
+                                self.validated_desc_words[set_base..set_base + 2]
+                                    .iter()
+                                    .any(|slot| {
+                                        slot.phys == pa
+                                            && slot.bytes == expected
+                                            && (slot.non_inline_epoch == cur_ni
+                                                || (slot.region_ni_epoch != u64::MAX
+                                                    && usize::try_from(
+                                                        pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
+                                                    )
+                                                    .ok()
+                                                    .and_then(|reg| {
+                                                        bus.physical_region_non_inline_write_epoch(
+                                                            reg,
+                                                        )
+                                                    })
+                                                        == Some(slot.region_ni_epoch)))
+                                            && self.image_inline_page_epochs.span_clean(
+                                                pa >> 12,
+                                                1,
+                                                slot.inline_seq,
                                             )
-                                            .ok()
-                                            .and_then(|reg| {
-                                                bus.physical_region_non_inline_write_epoch(reg)
-                                            })
-                                                == Some(slot.region_ni_epoch)))
-                                    && self.image_inline_page_epochs.span_clean(
-                                        pa >> 12,
-                                        1,
-                                        slot.inline_seq,
-                                    )
+                                    })
                             })
                         {
                             if m.global_write_epoch != cg {
@@ -1975,28 +1980,35 @@ impl ImageStage {
                                                 let Some(pa) = pa_opt else {
                                                     return false;
                                                 };
-                                                let slot_idx = ((pa >> 5) as usize) & 1023;
-                                                let slot = self.validated_desc_words[slot_idx];
-                                                slot.phys == pa
-                                                    && slot.submit_seq == self.submit_seq
-                                                    && slot.bytes == expected
-                                                    && (slot.non_inline_epoch == cur_ni
-                                                        || (slot.region_ni_epoch != u64::MAX
-                                                            && usize::try_from(
-                                                                pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
-                                                            )
-                                                            .ok()
-                                                            .and_then(|reg| {
-                                                                bus.physical_region_non_inline_write_epoch(
-                                                                    reg,
+                                                let set_base =
+                                                    ((((pa >> 5) ^ (pa >> 17)) as usize) & 2047)
+                                                        * 2;
+                                                self.validated_desc_words[set_base..set_base + 2]
+                                                    .iter()
+                                                    .any(|slot| {
+                                                        slot.phys == pa
+                                                            && slot.bytes == expected
+                                                            && (slot.non_inline_epoch == cur_ni
+                                                                || (slot.region_ni_epoch != u64::MAX
+                                                                    && usize::try_from(
+                                                                        pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
+                                                                    )
+                                                                    .ok()
+                                                                    .and_then(|reg| {
+                                                                        bus.physical_region_non_inline_write_epoch(
+                                                                            reg,
+                                                                        )
+                                                                    })
+                                                                        == Some(
+                                                                            slot.region_ni_epoch,
+                                                                        )))
+                                                            && self.image_inline_page_epochs
+                                                                .span_clean(
+                                                                    pa >> 12,
+                                                                    1,
+                                                                    slot.inline_seq,
                                                                 )
-                                                            })
-                                                                == Some(slot.region_ni_epoch)))
-                                                    && self.image_inline_page_epochs.span_clean(
-                                                        pa >> 12,
-                                                        1,
-                                                        slot.inline_seq,
-                                                    )
+                                                    })
                                             })
                                     }) && {
                                         m.desc_region_epochs.follow(writes_seen, bus);
@@ -2032,20 +2044,41 @@ impl ImageStage {
                                                     m.desc_words.iter().enumerate()
                                                 {
                                                     if let Some(pa) = pa_opt {
-                                                        let slot_idx = ((pa >> 5) as usize) & 1023;
+                                                        let set_base =
+                                                            ((((pa >> 5) ^ (pa >> 17)) as usize)
+                                                                & 2047)
+                                                                * 2;
                                                         let region_ni_epoch = pre_reg_ni
                                                             .get(i)
                                                             .copied()
                                                             .unwrap_or(u64::MAX);
-                                                        self.validated_desc_words[slot_idx] =
+                                                        let new_slot =
                                                             super::image_stage::ValidatedDescWordSlot {
                                                                 phys: pa,
-                                                                submit_seq: self.submit_seq,
                                                                 non_inline_epoch: cur_ni,
                                                                 region_ni_epoch,
                                                                 inline_seq: cur_inline_seq_tex,
                                                                 bytes: expected,
                                                             };
+                                                        if self.validated_desc_words[set_base].phys
+                                                            == pa
+                                                        {
+                                                            self.validated_desc_words[set_base] =
+                                                                new_slot;
+                                                        } else if self.validated_desc_words
+                                                            [set_base + 1]
+                                                            .phys
+                                                            == pa
+                                                        {
+                                                            self.validated_desc_words
+                                                                [set_base + 1] = new_slot;
+                                                        } else {
+                                                            self.validated_desc_words
+                                                                [set_base + 1] =
+                                                                self.validated_desc_words[set_base];
+                                                            self.validated_desc_words[set_base] =
+                                                                new_slot;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2075,6 +2108,7 @@ impl ImageStage {
                                             watched_page_stamps,
                                             desc_page_stamps,
                                         }) => {
+                                            tex_loop_mutated_bus = true;
                                             m.watched_page_stamps = watched_page_stamps;
                                             m.desc_page_stamps = desc_page_stamps;
                                             m.watched_armed_region_epochs =
@@ -2186,6 +2220,7 @@ impl ImageStage {
                                     watched_page_stamps,
                                     desc_page_stamps,
                                 } => {
+                                    tex_loop_mutated_bus = true;
                                     m.watched_page_stamps = watched_page_stamps;
                                     m.desc_page_stamps = desc_page_stamps;
                                     m.watched_armed_region_epochs =
@@ -2311,6 +2346,7 @@ impl ImageStage {
                 }
                 continue;
             }
+            tex_loop_mutated_bus = true;
             // 2-strike admission filter: only capture & allocate a `StageTexBankMemo` entry once a
             // `(shader_key, stage_handles)` pair has been seen at least twice, while strike-1
             // misses use the 1..=4-slot delta-patch fast path below.
@@ -3202,7 +3238,8 @@ impl ImageStage {
                         bus,
                     );
                     let heap_timing = self.perf.timing_enabled();
-                    cached.check_cache_with_inline(
+                    let heap_pre_ep = (!tex_loop_mutated_bus).then_some(tex_ep);
+                    cached.check_cache_with_inline_and_ep(
                         cmd.tic_pool,
                         cmd.tsc_pool,
                         ctx.via_header_index,
@@ -3215,6 +3252,7 @@ impl ImageStage {
                         self.submit_seq,
                         Some(&self.image_inline_page_epochs),
                         heap_timing,
+                        heap_pre_ep,
                         bus,
                     )
                 }

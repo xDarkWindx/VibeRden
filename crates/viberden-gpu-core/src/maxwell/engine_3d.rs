@@ -2170,6 +2170,15 @@ trait Op3dOut {
         vertex_count: u32,
         topology: u32,
     ) -> Result<(), MaxwellFrontError>;
+    fn capture_draw_arrays(
+        eng: &mut Maxwell3dEngine,
+        pos: WritePos,
+        channel: ChannelHandle,
+        first_vertex: u32,
+        vertex_count: u32,
+        topology: u32,
+        instance_count: u32,
+    ) -> Result<Self::CapturedDraw, MaxwellFrontError>;
     fn capture_draw_indexed(
         eng: &mut Maxwell3dEngine,
         pos: WritePos,
@@ -2379,6 +2388,22 @@ impl Op3dOut for Vec<Maxwell3dOp> {
         let op = eng.decode_draw_arrays(pos, channel, first_vertex, vertex_count, topology)?;
         self.push(op);
         Ok(())
+    }
+
+    fn capture_draw_arrays(
+        eng: &mut Maxwell3dEngine,
+        pos: WritePos,
+        channel: ChannelHandle,
+        first_vertex: u32,
+        vertex_count: u32,
+        topology: u32,
+        instance_count: u32,
+    ) -> Result<Self::CapturedDraw, MaxwellFrontError> {
+        let mut op = eng.decode_draw_arrays(pos, channel, first_vertex, vertex_count, topology)?;
+        if let Maxwell3dOpKind::DrawArrays { ref mut state, .. } = op.kind {
+            state.instance_count = instance_count;
+        }
+        Ok(op)
     }
 
     fn capture_draw_indexed(
@@ -2602,6 +2627,25 @@ impl Op3dOut for Vec<Front3dOp> {
         )?;
         self.push(op);
         Ok(())
+    }
+
+    fn capture_draw_arrays(
+        eng: &mut Maxwell3dEngine,
+        _pos: WritePos,
+        _channel: ChannelHandle,
+        first_vertex: u32,
+        vertex_count: u32,
+        topology: u32,
+        instance_count: u32,
+    ) -> Result<Self::CapturedDraw, MaxwellFrontError> {
+        eng.capture_front_draw(
+            BackDrawKind::Arrays {
+                first_vertex,
+                vertex_count,
+            },
+            topology,
+            instance_count,
+        )
     }
 
     fn capture_draw_indexed(
@@ -5905,13 +5949,219 @@ impl Maxwell3dEngine {
                 true
             }
 
+            NativeMacroHleId::ArraysDrawZeroTopo | NativeMacroHleId::ArraysDraw => {
+                if max_emitted < 4 || self.list_draw_front.busy() {
+                    return false;
+                }
+                let (topo_arg, first, count) = if id == NativeMacroHleId::ArraysDrawZeroTopo {
+                    let (Some(&count), Some(&first)) = (params.first(), params.get(1)) else {
+                        return false;
+                    };
+                    (0_u32, first, count)
+                } else {
+                    let (Some(&topo), Some(&first), Some(&count)) =
+                        (params.first(), params.get(1), params.get(2))
+                    else {
+                        return false;
+                    };
+                    (topo, first, count)
+                };
+                if self
+                    .list_slots
+                    .as_ref()
+                    .is_some_and(|t| t.draw_slot(count, first).is_some())
+                {
+                    return false;
+                }
+                let inst_mode = topo_arg.wrapping_shr(26) & 3;
+                let next_inst_off = match inst_mode {
+                    0 => 0,
+                    1 => match self.draw_instance_offset.checked_add(1) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    2 => self.draw_instance_offset,
+                    _ => return false,
+                };
+                let topology = if self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL) == 1 {
+                    match self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE) {
+                        0x0 => topo_arg & 0xFFFF,
+                        0x1 => 0x0,
+                        0x2 => 0x1,
+                        v @ (0x3..=0x5 | 0xA..=0xE) => v,
+                        _ => return false,
+                    }
+                } else {
+                    topo_arg & 0xFFFF
+                };
+                let prev_inst_off = self.draw_instance_offset;
+                self.draw_instance_offset = next_inst_off;
+                let op_opt = if count == 0 || !self.rendering_enabled() {
+                    None
+                } else {
+                    let Ok(draw_op) =
+                        O::capture_draw_arrays(self, pos, channel, first, count, topology, 1)
+                    else {
+                        self.draw_instance_offset = prev_inst_off;
+                        return false;
+                    };
+                    Some(draw_op)
+                };
+                let _ = self.regs.write(0x0586, topo_arg);
+                let _ = self.regs.write(0x035D, first);
+                let _ = self.regs.write(0x035E, count);
+                let _ = self.regs.write(0x0585, 0);
+                self.draw_indexed = false;
+                if let Some(op) = op_opt {
+                    out.push_captured_draw(op);
+                }
+                self.turing_mme.record_hle_execution(4, 0);
+                true
+            }
+
+            NativeMacroHleId::InstancedArraysDraw | NativeMacroHleId::InstancedArraysDrawCb => {
+                if self.list_draw_front.busy() {
+                    return false;
+                }
+                let with_cb = id == NativeMacroHleId::InstancedArraysDrawCb;
+                let (Some(&topo_arg), Some(&count), Some(&instances), Some(&first), Some(&base_inst)) =
+                    (
+                        params.first(),
+                        params.get(1),
+                        params.get(2),
+                        params.get(3),
+                        params.get(4),
+                    )
+                else {
+                    return false;
+                };
+                if instances > MAX_HLE_INSTANCES {
+                    return false;
+                }
+                if self
+                    .list_slots
+                    .as_ref()
+                    .is_some_and(|t| t.draw_slot(count, first).is_some())
+                {
+                    return false;
+                }
+                let base_methods = if with_cb { 7_usize } else { 3_usize };
+                let expected = base_methods.saturating_add((instances as usize).saturating_mul(3));
+                if expected > max_emitted {
+                    return false;
+                }
+                let cb_ok = if with_cb {
+                    combine_gpu_va_40(
+                        self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+                        self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+                        "maxwell3d_const_buffer",
+                    )
+                    .is_ok()
+                } else {
+                    true
+                };
+                if !cb_ok {
+                    return false;
+                }
+                if instances == 0 {
+                    let _ = self.regs.write(0x035D, first);
+                    let _ = self.regs.write(0x050E, 0);
+                    if with_cb {
+                        let _ = self.regs.write(0x08E3, 0x0644);
+                        let _ = self.regs.write(0x08E4, base_inst);
+                        let _ = self.emit_const_buffer_update(pos, channel, base_inst, out);
+                        let _ = self.regs.write(0x08E3, 0x0644);
+                        let _ = self.regs.write(0x08E4, 0);
+                        let _ = self.emit_const_buffer_update(pos, channel, 0, out);
+                    }
+                    self.turing_mme.record_hle_execution(expected, 0);
+                    return true;
+                }
+                let inst_mode = topo_arg.wrapping_shr(26) & 3;
+                let first_inst_off = match inst_mode {
+                    0 => 0,
+                    1 => match self.draw_instance_offset.checked_add(1) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    2 => self.draw_instance_offset,
+                    _ => return false,
+                };
+                let extra = instances.saturating_sub(1);
+                let Some(final_inst_off) = first_inst_off.checked_add(extra) else {
+                    return false;
+                };
+                let Some(first_base_instance) = base_inst.checked_add(first_inst_off) else {
+                    return false;
+                };
+                if first_base_instance.checked_add(extra).is_none() {
+                    return false;
+                }
+                let topology = if self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL) == 1 {
+                    match self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE) {
+                        0x0 => topo_arg & 0xFFFF,
+                        0x1 => 0x0,
+                        0x2 => 0x1,
+                        v @ (0x3..=0x5 | 0xA..=0xE) => v,
+                        _ => return false,
+                    }
+                } else {
+                    topo_arg & 0xFFFF
+                };
+                let op_opt = if count == 0 || !self.rendering_enabled() {
+                    None
+                } else {
+                    let prev_base_instance =
+                        self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
+                    let prev_inst_off = self.draw_instance_offset;
+                    let _ = self
+                        .regs
+                        .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, base_inst);
+                    self.draw_instance_offset = first_inst_off;
+                    let Ok(draw_op) = O::capture_draw_arrays(
+                        self, pos, channel, first, count, topology, instances,
+                    ) else {
+                        let _ = self.regs.write(
+                            maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX,
+                            prev_base_instance,
+                        );
+                        self.draw_instance_offset = prev_inst_off;
+                        return false;
+                    };
+                    Some(draw_op)
+                };
+                if with_cb {
+                    let _ = self.regs.write(0x08E3, 0x0644);
+                    let _ = self.regs.write(0x08E4, base_inst);
+                    let _ = self.emit_const_buffer_update(pos, channel, base_inst, out);
+                }
+                let final_begin = if instances > 1 {
+                    (topo_arg & !(3_u32 << 26)) | (1_u32 << 26)
+                } else {
+                    topo_arg
+                };
+                let _ = self.regs.write(0x035D, first);
+                let _ = self.regs.write(0x0586, final_begin);
+                let _ = self.regs.write(0x035E, count);
+                let _ = self.regs.write(0x0585, 0);
+                let _ = self.regs.write(0x050E, 0);
+                self.draw_indexed = false;
+                self.draw_instance_offset = final_inst_off;
+                if let Some(op) = op_opt {
+                    out.push_captured_draw(op);
+                }
+                if with_cb {
+                    let _ = self.regs.write(0x08E3, 0x0644);
+                    let _ = self.regs.write(0x08E4, 0);
+                    let _ = self.emit_const_buffer_update(pos, channel, 0, out);
+                }
+                self.turing_mme.record_hle_execution(expected, 0);
+                true
+            }
+
             NativeMacroHleId::ClearSurfaceBankLoop
             | NativeMacroHleId::ClearSurfaceRegLoop
             | NativeMacroHleId::ClearSurfaceCountLoop
-            | NativeMacroHleId::ArraysDrawZeroTopo
-            | NativeMacroHleId::ArraysDraw
-            | NativeMacroHleId::InstancedArraysDraw
-            | NativeMacroHleId::InstancedArraysDrawCb
             | NativeMacroHleId::None => false,
         }
     }

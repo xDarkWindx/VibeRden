@@ -3148,6 +3148,13 @@ fn forget_leftovers_on(
     phys_ranges: &[(u64, u64)],
 ) -> Result<bool, GpuExecError> {
     let forgotten = handle.forget_leftovers(phys_ranges)?;
+    apply_forgotten_leftovers_to_guards(guards, forgotten)
+}
+
+fn apply_forgotten_leftovers_to_guards(
+    guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
+    forgotten: viberden_gpu_vk::ForgottenLeftovers,
+) -> Result<bool, GpuExecError> {
     if forgotten.is_empty() {
         return Ok(false);
     }
@@ -11456,7 +11463,30 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             return Ok(false);
         }
         let target_surface_op = self.last_surface_op.get();
-        if target_surface_op > self.images_op_progress.consumed_seq() {
+        let consumed = self.images_op_progress.consumed_seq();
+        if target_surface_op > consumed {
+            // Fast path: when no queued `ImageStage` write overlaps the full owned extent of any
+            // matched leftover (nor any unknown-range write is pending), apply the forget to
+            // `DirtySurfaceIndex` and `HostMemory` immediately and route `ImageOp::ForgetLeftovers`
+            // in-order through `ImageStage` (preserving earlier queued GPU reads with zero stall).
+            if let Some((forgotten, op_opt)) =
+                h.try_prepare_in_order_forget_leftovers(phys_ranges, |extent| {
+                    !self.image_writes.has_unknown_after(consumed)
+                        && !self
+                            .image_writes
+                            .overlaps_known_ranges_after(extent, consumed)
+                })
+            {
+                if let Some(op) = op_opt {
+                    self.batch_tx
+                        .try_borrow_mut()
+                        .map_err(|_| {
+                            GpuExecError::InvalidSurface("image_batch_reentrant_borrow")
+                        })?
+                        .push(BatchedImageOp::Op(op))?;
+                }
+                return apply_forgotten_leftovers_to_guards(self.inner.guards, forgotten);
+            }
             self.wait_images_dropping_gate(target_surface_op)?;
             if !h.overlaps_dirty_leftovers(phys_ranges) {
                 return Ok(false);

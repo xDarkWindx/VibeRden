@@ -230,6 +230,7 @@ enum ImageOpInner {
         op_seq: u64,
         msg: WorkerMsg,
     },
+    ForgetLeftovers(Box<super::worker::ForgetLeftoversAsyncMsg>),
     SyncDeviceCaps {
         op_seq: u64,
         target: ActiveSessionKey,
@@ -243,6 +244,13 @@ enum ImageOpInner {
 }
 
 impl ImageOp {
+    /// Wraps an in-order `ForgetLeftoversAsync` message to be applied to `ImageStage::mirror`
+    /// and forwarded to `VulkanWorker` after all earlier queued `ImageStage` operations.
+    #[must_use]
+    pub(super) fn forget_leftovers(msg: super::worker::ForgetLeftoversAsyncMsg) -> Self {
+        Self(ImageOpInner::ForgetLeftovers(Box::new(msg)))
+    }
+
     /// Returns the monotonic `DataStage` `op_seq` assigned to this operation.
     #[must_use]
     pub const fn op_seq(&self) -> u64 {
@@ -250,6 +258,7 @@ impl ImageOp {
             ImageOpInner::ResidentDraw(slot) => slot.draw.geom.op_seq,
             ImageOpInner::LinearSsboClear(b) => b.op_seq,
             ImageOpInner::SetGpuRenderCondition(b) => b.op_seq,
+            ImageOpInner::ForgetLeftovers(_) => 0,
             ImageOpInner::ExactDraw { op_seq, .. }
             | ImageOpInner::ResidentClear { op_seq, .. }
             | ImageOpInner::Blit2d { op_seq, .. }
@@ -299,6 +308,7 @@ impl ImageOp {
             | ImageOpInner::CpuMemorySync { .. }
             | ImageOpInner::EndSubmit { .. }
             | ImageOpInner::WorkerPassThrough { .. }
+            | ImageOpInner::ForgetLeftovers(_)
             | ImageOpInner::SyncDeviceCaps { .. }
             | ImageOpInner::ReadListSlots { .. } => false,
         }
@@ -338,6 +348,7 @@ impl ImageOp {
             ImageOpInner::CpuMemorySync { .. } => "CpuMemorySync",
             ImageOpInner::EndSubmit { .. } => "EndSubmit",
             ImageOpInner::WorkerPassThrough { .. } => "WorkerPassThrough",
+            ImageOpInner::ForgetLeftovers(_) => "ForgetLeftovers",
             ImageOpInner::SyncDeviceCaps { .. } => "SyncDeviceCaps",
             ImageOpInner::ReadListSlots { .. } => "ReadListSlots",
         }
@@ -2456,6 +2467,11 @@ impl SplitImageStage {
                 self.image.flush_pending_async_msgs_only()
             }
             ImageOpInner::WorkerPassThrough { msg, .. } => self.image.send_async_worker_msg(msg),
+            ImageOpInner::ForgetLeftovers(b) => {
+                self.image.apply_in_order_mirror_forget(&b.expected);
+                self.image
+                    .send_async_worker_msg(WorkerMsg::ForgetLeftoversAsync(b))
+            }
             ImageOpInner::SyncDeviceCaps { target, reply, .. } => {
                 let res = self.image.sync_image_caps(&target).and_then(|_| {
                     let caps = self
@@ -2791,6 +2807,11 @@ impl SplitImageStage {
                 self.image.flush_pending_async_msgs_only()
             }
             ImageOpInner::WorkerPassThrough { msg, .. } => self.image.send_async_worker_msg(msg),
+            ImageOpInner::ForgetLeftovers(b) => {
+                self.image.apply_in_order_mirror_forget(&b.expected);
+                self.image
+                    .send_async_worker_msg(WorkerMsg::ForgetLeftoversAsync(b))
+            }
             ImageOpInner::SyncDeviceCaps { target, reply, .. } => {
                 let res = self.image.sync_image_caps(&target).and_then(|_| {
                     let caps = self

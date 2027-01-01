@@ -135,15 +135,15 @@ impl HeapImages {
     }
 
     /// Destroys all of them, after the heap.
-    pub(super) fn destroy(&mut self, ctx: &VkHeadlessContext, dev: &ash::Device) {
+    pub(super) fn destroy(&mut self, ctx: &VkHeadlessContext) {
         for texture in self.textures.drain(..) {
             texture.destroy(ctx);
         }
         for surface in self.surfaces.drain(..) {
-            surface.destroy(dev);
+            surface.destroy(ctx);
         }
         for copy in self.copies.drain(..) {
-            copy.destroy(dev);
+            copy.destroy(ctx);
         }
     }
 }

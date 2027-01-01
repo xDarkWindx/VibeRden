@@ -4,8 +4,10 @@
 use ash::vk;
 
 use super::recent_pool::{Kept, RecentPool};
+use crate::context::VkHeadlessContext;
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceEntry, ResidentSurfaceViewKey};
+use crate::resources::{VkMemAlloc, dev_handles, free_mem_alloc};
 
 /// Images to keep: more than the targets that a frame replaces.
 const MAX_IMAGES: usize = 512;
@@ -30,20 +32,24 @@ pub(super) struct PooledSurfaceImage {
     bytes: usize,
     last_phys: u64,
     pub(super) image: vk::Image,
-    pub(super) memory: vk::DeviceMemory,
+    pub(super) memory: Option<VkMemAlloc>,
     pub(super) views: SurfaceViews,
 }
 
 impl PooledSurfaceImage {
-    pub(super) fn destroy(mut self, dev: &ash::Device) {
+    pub(super) fn destroy(mut self, ctx: &VkHeadlessContext) {
+        let Ok((h, dev)) = dev_handles(ctx) else {
+            return;
+        };
         for (_, view) in self.views.drain() {
             // SAFETY: the pool only takes images that no GPU work refers to any more.
             unsafe { dev.destroy_image_view(view, None) };
         }
         // SAFETY: as above.
         unsafe { dev.destroy_image(self.image, None) };
-        // SAFETY: only this image was bound to the memory.
-        unsafe { dev.free_memory(self.memory, None) };
+        if let Some(alloc) = self.memory.take() {
+            free_mem_alloc(h, dev, alloc);
+        }
     }
 }
 
@@ -120,9 +126,9 @@ impl SurfaceImagePool {
         None
     }
 
-    pub(super) fn destroy(&mut self, dev: &ash::Device) {
+    pub(super) fn destroy(&mut self, ctx: &VkHeadlessContext) {
         for kept in self.0.take_all() {
-            kept.destroy(dev);
+            kept.destroy(ctx);
         }
     }
 }
@@ -160,7 +166,7 @@ mod tests {
             phys_bounds: (u64::MAX, 0),
             owned_rows: None,
             image: vk::Image::from_raw(image),
-            memory: vk::DeviceMemory::null(),
+            memory: None,
             base_format: vk::Format::R8G8B8A8_UNORM,
             supports_storage: true,
             current_layout: vk::ImageLayout::UNDEFINED,

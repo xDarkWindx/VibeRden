@@ -1448,7 +1448,7 @@ impl Maxwell3dVkSession {
                 phys_bounds: (u64::MAX, 0),
                 owned_rows: None,
                 image: vk::Image::null(),
-                memory: vk::DeviceMemory::null(),
+                memory: None,
                 base_format: rest_key.canonical_format,
                 supports_storage,
                 current_layout: Lay::UNDEFINED,

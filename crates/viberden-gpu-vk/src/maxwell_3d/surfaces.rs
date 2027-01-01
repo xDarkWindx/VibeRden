@@ -38,7 +38,9 @@ use crate::resident_surfaces::{
     FxHashMap, IDENTITY_SWIZZLE, MarkCleanOutcome, ResidentSurfaceEntry, ResidentSurfaceKey,
     ResidentSurfacePackingMeta, ResidentSurfaceTable, SurfaceContent,
 };
-use crate::resources::{VkBufferEntry, create_2d_mip_array_image_mutable_with_flags, dev_handles};
+use crate::resources::{
+    VkBufferEntry, create_2d_mip_array_image_mutable_with_flags_pooled, dev_handles,
+};
 use crate::surface_bytes::subtract_ranges;
 
 /// Outcome of forgetting leftovers / trimmed partial surfaces overlapping a buffer range under
@@ -537,7 +539,7 @@ impl Maxwell3dVkSession {
                 .bitor(vk::ImageUsageFlags::TRANSFER_DST)
                 .bitor(vk::ImageUsageFlags::SAMPLED);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (img, mem) = create_2d_mip_array_image_mutable_with_flags(
+            let (img, mem) = create_2d_mip_array_image_mutable_with_flags_pooled(
                 ctx,
                 key.width,
                 key.height,
@@ -549,7 +551,7 @@ impl Maxwell3dVkSession {
                 usage,
                 cube_flag(key),
             )?;
-            (img, mem, FxHashMap::default())
+            (img, Some(mem), FxHashMap::default())
         };
         let image_id =
             pre_assigned_image_id.unwrap_or_else(|| self.resident_surfaces.allocate_image_id());

@@ -218,13 +218,13 @@ impl DrawTransient {
                 tex.destroy(ctx);
             }
             for fb in self.pooled_feedback_images.drain(..) {
-                fb.destroy(dev);
+                fb.destroy(ctx);
             }
             for image in self.dropped_images.drain(..) {
-                image.destroy(dev);
+                image.destroy(ctx);
             }
             for surf in self.retired_surfaces.drain(..) {
-                surf.destroy(dev);
+                surf.destroy(ctx);
             }
             for (img, mem, view) in self.feedback_images.drain(..) {
                 if view != vk::ImageView::null() {

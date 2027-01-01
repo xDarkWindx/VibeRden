@@ -7,7 +7,7 @@ use super::{Maxwell3dVkSession, Res, finished_err};
 use crate::kepler_compute_sink::storage_image_linear_vk_format;
 use crate::resident_surfaces::ResidentSurfaceKey;
 use crate::resources::{
-    compatible_formats_for, create_2d_mip_array_image_mutable_with_flags,
+    VkMemAlloc, compatible_formats_for, create_2d_mip_array_image_mutable_with_flags_pooled,
     create_3d_image_mutable_with_formats, mutable_view_formats_for,
 };
 
@@ -47,7 +47,7 @@ impl Maxwell3dVkSession {
         key: &ResidentSurfaceKey,
         vk_format: vk::Format,
         supports_storage: bool,
-    ) -> Res<(vk::Image, vk::DeviceMemory, SurfaceViews)> {
+    ) -> Res<(vk::Image, Option<VkMemAlloc>, SurfaceViews)> {
         let shape = SurfaceImageShape {
             width: key.width,
             height: key.height,
@@ -66,7 +66,7 @@ impl Maxwell3dVkSession {
         }
         self.count_surface_image();
         let (image, memory) = self.create_color_surface_image(key, vk_format)?;
-        Ok((image, memory, SurfaceViews::default()))
+        Ok((image, Some(memory), SurfaceViews::default()))
     }
 
     /// Creates the image of a color surface. Draws, dispatches and copies may all write the same
@@ -75,7 +75,7 @@ impl Maxwell3dVkSession {
         &mut self,
         key: &ResidentSurfaceKey,
         vk_format: vk::Format,
-    ) -> Res<(vk::Image, vk::DeviceMemory)> {
+    ) -> Res<(vk::Image, VkMemAlloc)> {
         let mut usage = vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::SAMPLED;
@@ -113,7 +113,7 @@ impl Maxwell3dVkSession {
                 flags | vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE,
             );
         }
-        create_2d_mip_array_image_mutable_with_flags(
+        create_2d_mip_array_image_mutable_with_flags_pooled(
             ctx,
             key.width,
             key.height,

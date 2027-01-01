@@ -27,7 +27,8 @@ use crate::maxwell_3d_state::{
 };
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceLayout, ResidentSurfaceViewKey};
 use crate::resources::{
-    VkBufferEntry, create_2d_array_image_mutable_with_formats, create_2d_image_and_mem, dev_handles,
+    VkBufferEntry, VkMemAlloc, create_2d_array_image_mutable_with_formats, create_2d_image_and_mem,
+    dev_handles, free_mem_alloc,
 };
 use crate::{VkBackendError as E, VkHeadlessContext};
 
@@ -274,7 +275,7 @@ pub(super) struct PooledFeedbackImage {
     /// Device memory that it takes.
     pub(super) bytes: usize,
     pub(super) image: vk::Image,
-    pub(super) memory: vk::DeviceMemory,
+    pub(super) memory: VkMemAlloc,
     pub(super) views: FxHashMap<ResidentSurfaceViewKey, vk::ImageView>,
 }
 
@@ -401,7 +402,10 @@ impl PooledFeedbackImage {
         Ok(view)
     }
 
-    pub(super) fn destroy(mut self, dev: &ash::Device) {
+    pub(super) fn destroy(mut self, ctx: &VkHeadlessContext) {
+        let Ok((h, dev)) = dev_handles(ctx) else {
+            return;
+        };
         for (_, view) in self.views.drain() {
             if view != vk::ImageView::null() {
                 // SAFETY: GPU work referencing `view` has completed.
@@ -412,10 +416,7 @@ impl PooledFeedbackImage {
             // SAFETY: GPU work referencing `self.image` has completed.
             unsafe { dev.destroy_image(self.image, None) };
         }
-        if self.memory != vk::DeviceMemory::null() {
-            // SAFETY: `self.memory` is no longer bound to any live image.
-            unsafe { dev.free_memory(self.memory, None) };
-        }
+        free_mem_alloc(h, dev, self.memory);
     }
 }
 

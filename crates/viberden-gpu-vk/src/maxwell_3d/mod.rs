@@ -1535,19 +1535,19 @@ impl Maxwell3dVkSession {
         self.texel_buffers.destroy(ctx);
         self.compute_state.destroy(ctx, dev);
         for cached in self.feedback_copy_cache.remove_all(|_| true) {
-            cached.fb.destroy(dev);
+            cached.fb.destroy(ctx);
         }
         for slot in &mut self.mip_chain_l1 {
             *slot = None;
         }
         for cached in self.mip_chain_cache.remove_all(|_| true) {
-            cached.fb.destroy(dev);
+            cached.fb.destroy(ctx);
         }
         for fb in self.feedback_image_pool.take_all() {
-            fb.destroy(dev);
+            fb.destroy(ctx);
         }
-        self.surface_image_pool.destroy(dev);
-        self.heap_images.destroy(ctx, dev);
+        self.surface_image_pool.destroy(ctx);
+        self.heap_images.destroy(ctx);
         for buf in std::mem::take(&mut self.depth_to_r32_pool) {
             buf.destroy(ctx);
         }
@@ -1558,9 +1558,9 @@ impl Maxwell3dVkSession {
         self.deferred_origin_order.clear();
         self.deferred_origin_bytes = 0;
         for (_, slot) in std::mem::take(&mut self.deferred_origins) {
-            slot.entry.destroy(dev);
+            slot.entry.destroy(ctx);
         }
-        self.resident_surfaces.destroy(dev);
+        self.resident_surfaces.destroy(ctx);
         self.sampler_l1.fill(None);
         for (_, entry) in std::mem::take(&mut self.sampler_cache) {
             // SAFETY: Device is idle and all command buffers referencing `sampler` have completed.

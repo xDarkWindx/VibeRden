@@ -26,7 +26,7 @@ use crate::resident_surfaces::{
 };
 use crate::resources::{
     VkBufferEntry, compatible_formats_for, copy_format_for_view,
-    create_1d_image_mutable_with_formats, create_2d_mip_array_image_mutable_with_flags,
+    create_1d_image_mutable_with_formats, create_2d_mip_array_image_mutable_with_flags_pooled,
     dev_handles,
 };
 use crate::surface_bytes::Conventions;
@@ -210,7 +210,7 @@ impl Maxwell3dVkSession {
                 usage,
             )?
         } else {
-            create_2d_mip_array_image_mutable_with_flags(
+            create_2d_mip_array_image_mutable_with_flags_pooled(
                 ctx,
                 shape.width,
                 shape.height,
@@ -223,9 +223,7 @@ impl Maxwell3dVkSession {
                 flags,
             )?
         };
-        let (_, dev) = dev_handles(ctx)?;
-        // SAFETY: `image` was made on `dev` just now.
-        let size = unsafe { dev.get_image_memory_requirements(image) }.size;
+        let size = memory.size;
         Ok(PooledFeedbackImage {
             shape,
             bytes: usize::try_from(size).unwrap_or(usize::MAX),

@@ -99,8 +99,10 @@ use crate::by_address::{ByAddress, RecentChanges, bounds_of};
 use crate::held_surfaces::HeldSurfaces;
 
 use crate::VkBackendError as E;
+use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
+use crate::resources::{VkMemAlloc, dev_handles, free_mem_alloc};
 
 type Res<T> = Result<T, E>;
 
@@ -1934,7 +1936,7 @@ pub(crate) struct ResidentSurfaceEntry {
     /// `key_to_handle` so it is never mistakenly reused as a whole surface.
     pub(crate) owned_rows: Option<Arc<[(u64, u64)]>>,
     pub(crate) image: vk::Image,
-    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) memory: Option<VkMemAlloc>,
     pub(crate) base_format: vk::Format,
     pub(crate) supports_storage: bool,
     pub(crate) current_layout: vk::ImageLayout,
@@ -2059,8 +2061,11 @@ impl ResidentSurfaceEntry {
         Ok(view)
     }
 
-    /// Destroys all cached `VkImageView`s, the `VkImage`, and frees its `VkDeviceMemory`.
-    pub(crate) fn destroy(self, dev: &ash::Device) {
+    /// Destroys all cached `VkImageView`s, the `VkImage`, and releases its `VkMemAlloc`.
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        let Ok((h, dev)) = dev_handles(ctx) else {
+            return;
+        };
         for (_, view) in self.views {
             // SAFETY: Device is idle / no GPU work references `view`.
             unsafe { dev.destroy_image_view(view, None) };
@@ -2069,9 +2074,8 @@ impl ResidentSurfaceEntry {
             // SAFETY: Device is idle / no GPU work references `self.image`.
             unsafe { dev.destroy_image(self.image, None) };
         }
-        if self.memory != vk::DeviceMemory::null() {
-            // SAFETY: `self.memory` is no longer bound to any live image.
-            unsafe { dev.free_memory(self.memory, None) };
+        if let Some(alloc) = self.memory {
+            free_mem_alloc(h, dev, alloc);
         }
     }
 }
@@ -2950,7 +2954,7 @@ impl ResidentSurfaceTable {
     }
 
     /// Destroys all resident surface views, images, and memory allocations.
-    pub(crate) fn destroy(&mut self, dev: &ash::Device) {
+    pub(crate) fn destroy(&mut self, ctx: &VkHeadlessContext) {
         let had_entries = !self.by_image.is_empty();
         let handles: Vec<ImageHandle> = self.by_image.drain().map(|(_, h)| h).collect();
         for slot in self.id_cache.iter() {
@@ -2958,7 +2962,7 @@ impl ResidentSurfaceTable {
         }
         for h in handles {
             if let Ok(entry) = self.slots.remove(h) {
-                entry.destroy(dev);
+                entry.destroy(ctx);
             }
         }
         self.key_to_handle.clear();
@@ -3125,7 +3129,7 @@ pub(crate) mod tests {
             phys_bounds: (u64::MAX, 0),
             owned_rows: None,
             image: vk::Image::null(),
-            memory: vk::DeviceMemory::null(),
+            memory: None,
             base_format: if is_depth_stencil {
                 vk::Format::D32_SFLOAT
             } else {
@@ -3967,13 +3971,12 @@ pub(crate) mod tests {
             device_name_filter: None,
         })
         .unwrap();
-        let (_, dev) = crate::resources::dev_handles(&ctx).unwrap();
         let rev_before = table.topology_revision();
-        table.destroy(dev);
+        table.destroy(&ctx);
         assert_eq!(table.len(), 0);
         assert_ne!(table.topology_revision(), rev_before);
         let rev_empty = table.topology_revision();
-        table.destroy(dev);
+        table.destroy(&ctx);
         assert_eq!(table.topology_revision(), rev_empty);
     }
 

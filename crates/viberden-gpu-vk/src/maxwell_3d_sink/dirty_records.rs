@@ -1284,6 +1284,17 @@ impl DirtySsboRecord {
             .get_or_init(|| clip_segments_to_spans(&self.phys_segments, &self.exact_dirty_spans))
     }
 
+    /// How many of the bytes `start..end` of the record's content the GPU wrote: none, some or all.
+    pub(super) fn exact_cover(&self, start: u64, end: u64) -> SpanCover {
+        if !sorted_spans_overlap_range(&self.exact_dirty_spans, start, end) {
+            SpanCover::Nothing
+        } else if spans::covers(&self.exact_dirty_spans, (start, end)) {
+            SpanCover::All
+        } else {
+            SpanCover::Part
+        }
+    }
+
     /// Returns `true` when any `(paddr, len)` in `phys_ranges` overlaps this record's exact
     /// GPU-written bytes. Fast zero-alloc path for single-segment records; `O(M log N)` binary
     /// search against `exact_phys_ranges` otherwise.
@@ -1358,6 +1369,14 @@ impl AddedReportPhys {
             Self::Multi(s) => s.as_ref(),
         }
     }
+}
+
+/// How much of a range a list of spans covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpanCover {
+    Nothing,
+    Part,
+    All,
 }
 
 /// Returns `true` when any sorted disjoint `[from, to)` span overlaps `[start, end)`.

@@ -19,7 +19,7 @@ use super::dirty_ssbo::ssbo_producer_id;
 use super::image_stage::ImageStage;
 use super::worker::{WorkerMsg, ZPassMsg};
 use super::written_ssbos::others;
-use crate::maxwell_3d::{ZPassReportTarget, report_page_id};
+use crate::maxwell_3d::{CondSlot, ZPassReportTarget, report_page_id};
 use crate::resident_surfaces::FxHashMap;
 
 pub(super) const PAGE_BYTES: u64 = 0x1000;
@@ -275,40 +275,52 @@ impl ImageStage {
     }
 
     /// Evaluates a deferred GPU render condition in stream order against active `ZPass` reports.
+    ///
+    /// Each value is either in memory at this place of the stream, and read here, or of a report
+    /// that did not land yet, and then the worker has it: what lands before the worker gets to the
+    /// condition stays known there.
     pub(super) fn set_gpu_render_condition(
         &mut self,
         cond_seq: u64,
         addr: GpuVAddr,
         pa: u64,
         test: RenderTest,
-        ram_fallback: [u8; RENDER_REPORT_BYTES],
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         crate::maxwell_3d::record_gpu_cond_deferred();
         let offset = u16::try_from(pa & 0xFFF).unwrap_or(0);
         let frame = pa & !0xFFF;
         let page_va = addr.get() & !0xFFF;
-        let active_page = self
-            .zpass_reports
-            .known_page_id((page_va, frame))
-            .and_then(|pid| {
-                self.dirty_ssbos
-                    .report_write_seq_if_active(pid)
-                    .map(|wseq| (pid, wseq))
-            });
-        if let Some((page_id, write_seq)) = active_page {
+        let second = (test != RenderTest::Counted).then(|| offset.saturating_add(16));
+        let offsets = [offset, second.unwrap_or(offset)];
+        let waiting = (self.zpass_reports.known_page_id((page_va, frame))).and_then(|page| {
+            let waiting = self.dirty_ssbos.report_slots_waiting(page, offsets)?;
+            waiting.contains(&true).then_some((page, waiting))
+        });
+        if let Some((page, [first_waits, second_waits])) = waiting {
+            let mut slot_at = |offset: u16, waits: bool| {
+                if waits {
+                    return Ok(CondSlot::Report(offset));
+                }
+                let mut value = [0_u8; 8];
+                bus.read_gpu(GpuVAddr::new(page_va | u64::from(offset)), &mut value)?;
+                Ok::<_, GpuExecError>(CondSlot::Value(u64::from_le_bytes(value)))
+            };
+            let first = slot_at(offset, first_waits)?;
+            let second = second
+                .map(|offset| slot_at(offset, second_waits))
+                .transpose()?;
             return self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::SetRenderCondition(
                 Box::new(super::worker::SetRenderConditionMsg {
                     cond_seq,
-                    page: Some((page_id, write_seq)),
-                    offset,
+                    page,
+                    slots: (first, second),
                     test,
-                    ram_fallback,
                 }),
             )));
         }
-        // Report page already landed to guest RAM before ImageStage reached this op: read exact
-        // bytes through `bus` (which applies UndoJournal for any later DataStage writes).
+        // Every value is in memory: read exact bytes through `bus` (which applies UndoJournal for
+        // any later DataStage writes).
         let mut fresh = [0_u8; RENDER_REPORT_BYTES];
         if let Some(dst) = fresh.get_mut(..test.byte_len()) {
             bus.read_gpu(addr, dst)?;

@@ -33,6 +33,8 @@ static GPU_COND_DRAWS_COND: AtomicU64 = AtomicU64::new(0);
 static GPU_COND_DRAWS_CULLED: AtomicU64 = AtomicU64::new(0);
 static GPU_COND_CPU_FAST: AtomicU64 = AtomicU64::new(0);
 static GPU_COND_CPU_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_LANDED: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_LOST: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn record_gpu_cond_cpu_fast() {
@@ -66,9 +68,11 @@ pub(super) fn record_gpu_cond_draw_const_culled() {
     GPU_COND_DRAWS_CULLED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Returns `[deferred, gpu_pred, const_t, const_f, draws_cond, draws_culled, cpu_fast, cpu_fallback]`.
+/// Returns `[deferred, gpu_pred, const_t, const_f, draws_cond, draws_culled, cpu_fast, cpu_fallback,
+/// landed, lost]`. `landed` counts the values that reached memory while their condition was on its
+/// way to the worker, and `lost` the conditions that painted because nobody knew a value.
 #[must_use]
-pub fn global_gpu_cond_diag() -> [u64; 8] {
+pub fn global_gpu_cond_diag() -> [u64; 10] {
     [
         GPU_COND_DEFERRED.load(Ordering::Relaxed),
         GPU_COND_PRED.load(Ordering::Relaxed),
@@ -78,6 +82,8 @@ pub fn global_gpu_cond_diag() -> [u64; 8] {
         GPU_COND_DRAWS_CULLED.load(Ordering::Relaxed),
         GPU_COND_CPU_FAST.load(Ordering::Relaxed),
         GPU_COND_CPU_FALLBACK.load(Ordering::Relaxed),
+        GPU_COND_LANDED.load(Ordering::Relaxed),
+        GPU_COND_LOST.load(Ordering::Relaxed),
     ]
 }
 
@@ -109,6 +115,18 @@ pub(super) enum GpuCondState {
     Constant(bool),
     GpuPredicate { buffer: vk::Buffer, offset: u64 },
 }
+
+/// A value that a render condition looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CondSlot {
+    /// Memory had it when the stream got to the condition.
+    Value(u64),
+    /// The last report at this offset of the page, which had not landed then.
+    Report(u16),
+}
+
+/// The value of a condition, and the other one of a pair.
+pub(crate) type CondSlots = (CondSlot, Option<CondSlot>);
 
 /// Lazily initialized Vulkan compute resources for GPU-side ZPass accumulation & condition eval.
 struct ZPassGpuEvaluator {
@@ -415,6 +433,9 @@ const QUERIES_PER_POOL: u32 = 4096;
 const PAGE_BYTES: usize = 0x1000;
 const PAGE_MASK_WORDS: usize = PAGE_BYTES / 64;
 const MAX_RECYCLED_REPORT_PAGES: usize = 32;
+/// How many other pages land before the values of one are forgotten. Ocarina lands 85 a frame, and
+/// a condition is never more than a few frames behind.
+const MAX_RECENT_LANDED_PAGES: usize = 1024;
 
 /// First id of the guest pages that hold reports. They share the index of bytes the GPU wrote with
 /// the storage buffers, whose ids count up from 1.
@@ -598,46 +619,44 @@ impl ReportPage {
         runs
     }
 
-    fn read_u64_if_written(&self, offset: usize) -> Option<u64> {
-        if offset.saturating_add(8) > PAGE_BYTES {
-            return None;
-        }
-        for byte in offset..offset.saturating_add(8) {
-            let word_idx = byte / 64;
-            let bit = 1_u64 << (byte % 64);
-            if (self.written.get(word_idx).copied().unwrap_or(0) & bit) == 0 {
-                return None;
+    /// Copies the written bytes at `offset` over `bytes`, and returns which ones, a bit for each.
+    fn read_over(&self, offset: usize, bytes: &mut [u8; 8]) -> u8 {
+        let mut known = 0;
+        for (i, dst) in bytes.iter_mut().enumerate() {
+            let at = offset.saturating_add(i);
+            if (self.written.get(at / 64)).is_some_and(|word| word & (1 << (at % 64)) != 0)
+                && let Some(&byte) = self.bytes.get(at)
+            {
+                *dst = byte;
+                known |= 1 << i;
             }
         }
-        let slice = self.bytes.get(offset..offset.saturating_add(8))?;
-        let arr: [u8; 8] = slice.try_into().ok()?;
-        Some(u64::from_le_bytes(arr))
+        known
     }
 
-    fn collect_written_u64_slots(&self) -> Vec<(u16, u64)> {
-        let mut out = Vec::new();
-        let mut mask = self.written_word_mask;
+    /// Writes what was written to `other`.
+    fn absorb(&mut self, other: &Self) {
+        let mut mask = other.written_word_mask;
         while mask != 0 {
-            let word_idx = mask.trailing_zeros() as usize;
+            let at = mask.trailing_zeros() as usize;
             mask &= mask.wrapping_sub(1);
-            let Some(&word) = self.written.get(word_idx) else {
+            let span = at.saturating_mul(64)..at.saturating_add(1).saturating_mul(64);
+            let (Some(&bits), Some(written), Some(src), Some(dst)) = (
+                other.written.get(at),
+                self.written.get_mut(at),
+                other.bytes.get(span.clone()),
+                self.bytes.get_mut(span),
+            ) else {
                 continue;
             };
-            let base = word_idx.saturating_mul(64);
-            for sub in 0..8usize {
-                let byte_mask = 0xFF_u64 << (sub * 8);
-                if (word & byte_mask) == byte_mask {
-                    let off = base.saturating_add(sub * 8);
-                    if let Some(slice) = self.bytes.get(off..off.saturating_add(8))
-                        && let Ok(arr) = <[u8; 8]>::try_from(slice)
-                        && let Ok(off16) = u16::try_from(off)
-                    {
-                        out.push((off16, u64::from_le_bytes(arr)));
-                    }
+            for (i, (dst, &src)) in dst.iter_mut().zip(src).enumerate() {
+                if bits & (1 << i) != 0 {
+                    *dst = src;
                 }
             }
+            *written |= bits;
+            self.written_word_mask |= 1 << at;
         }
-        out
     }
 
     fn take_written(&mut self) -> Vec<(usize, Vec<u8>)> {
@@ -652,6 +671,37 @@ impl ReportPage {
         }
         self.written_word_mask = 0;
         runs
+    }
+}
+
+/// What the last reports of each page wrote to memory.
+///
+/// A condition is sent to the worker while its report waits for the GPU, and the report may land
+/// before the worker gets there. Memory is not the place to look then: later commands may have
+/// written it again. Every report that lands went through the worker, so the last one known here is
+/// the last one before the condition.
+#[derive(Default)]
+struct LandedReports {
+    recent: FxHashMap<u64, ReportPage>,
+    older: FxHashMap<u64, ReportPage>,
+}
+
+impl LandedReports {
+    fn keep(&mut self, id: u64, page: &ReportPage) {
+        if self.recent.len() >= MAX_RECENT_LANDED_PAGES && !self.recent.contains_key(&id) {
+            self.older = std::mem::take(&mut self.recent);
+        }
+        self.recent
+            .entry(id)
+            .or_insert_with(ReportPage::new)
+            .absorb(page);
+    }
+
+    fn read_over(&self, id: u64, offset: usize, bytes: &mut [u8; 8]) -> u8 {
+        [&self.older, &self.recent]
+            .into_iter()
+            .filter_map(|pages| pages.get(&id))
+            .fold(0, |known, page| known | page.read_over(offset, bytes))
     }
 }
 
@@ -678,10 +728,7 @@ pub(crate) struct ZPassLedger {
     has_news: bool,
     /// Settled `(cond_seq, paints)` preserved across session reconfigurations.
     preserved_conds: Vec<(u64, bool)>,
-    /// Recent landed report pages `(write_seq, [(offset, u64_val)])` for race-free GPU condition
-    /// evaluation when a report page early-lands between `ImageStage` and `vk-worker`.
-    last_landed_reports: FxHashMap<u64, (u64, Vec<(u16, u64)>)>,
-    last_landed_order: VecDeque<u64>,
+    landed: LandedReports,
     /// Highest Puller `write_seq` seen by [`Self::report`].
     pub(super) max_report_write_seq: u64,
 }
@@ -857,19 +904,36 @@ impl ZPassLedger {
         out
     }
 
-    fn record_last_landed(&mut self, id: u64, write_seq: u64, slots: Vec<(u16, u64)>) {
-        if slots.is_empty() {
-            return;
+    /// A value that a condition looks at, or `None` when nobody knows it. The reports it waits for
+    /// are settled.
+    fn value_of(&self, page: u64, slot: CondSlot) -> Option<u64> {
+        let offset = match slot {
+            CondSlot::Value(value) => return Some(value),
+            CondSlot::Report(offset) => usize::from(offset),
+        };
+        let mut bytes = [0; 8];
+        let here = (self.pages.get(&page)).map_or(0, |page| page.read_over(offset, &mut bytes));
+        if here == u8::MAX {
+            return Some(u64::from_le_bytes(bytes));
         }
-        if !self.last_landed_reports.contains_key(&id) {
-            if self.last_landed_order.len() >= 128
-                && let Some(evict) = self.last_landed_order.pop_front()
-            {
-                let _ = self.last_landed_reports.remove(&evict);
-            }
-            self.last_landed_order.push_back(id);
+        let mut known = self.landed.read_over(page, offset, &mut bytes);
+        if let Some(page) = self.pages.get(&page) {
+            known |= page.read_over(offset, &mut bytes);
         }
-        self.last_landed_reports.insert(id, (write_seq, slots));
+        GPU_COND_LANDED.fetch_add(1, Ordering::Relaxed);
+        (known == u8::MAX).then(|| u64::from_le_bytes(bytes))
+    }
+
+    /// Whether a condition on settled reports paints. Without a value it does, like the draws that
+    /// the guest hides because others cover them.
+    pub(crate) fn decide(&self, page: u64, (first, second): CondSlots, test: RenderTest) -> bool {
+        let first = self.value_of(page, first);
+        let second = second.map_or(Some(0), |slot| self.value_of(page, slot));
+        if let (Some(first), Some(second)) = (first, second) {
+            return ZPassCounters::eval_test_u64(test, first, second);
+        }
+        GPU_COND_LOST.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     pub(crate) fn set_cond_constant_without_session(&mut self, cond_seq: u64, paints: bool) {
@@ -883,8 +947,7 @@ impl ZPassLedger {
         let mut removed = Vec::new();
         for &(id, ok) in landed {
             if ok && let Some(page) = self.pages.remove(&id) {
-                let slots = page.collect_written_u64_slots();
-                self.record_last_landed(id, page.write_seq, slots);
+                self.landed.keep(id, &page);
                 self.recycle_page_bytes(page.bytes);
                 removed.push(id);
             }
@@ -923,7 +986,6 @@ impl ZPassLedger {
 
     fn take_pages_with_removed(&mut self, ids: Option<&[u64]>) -> (Vec<SsboReadback>, Vec<u64>) {
         let mut out = Vec::new();
-        let mut landed_snapshots = Vec::new();
         let mut removed = Vec::new();
         let mut removed_bytes: Vec<Box<[u8; PAGE_BYTES]>> = Vec::new();
         let target_ids: Vec<u64> = self
@@ -934,9 +996,8 @@ impl ZPassLedger {
             .collect();
         for id in target_ids {
             let remove_page = if let Some(page) = self.pages.get_mut(&id) {
-                let slots = page.collect_written_u64_slots();
-                if !slots.is_empty() {
-                    landed_snapshots.push((id, page.write_seq, slots));
+                if page.written_word_mask != 0 {
+                    self.landed.keep(id, page);
                 }
                 let runs = page.take_written();
                 if !runs.is_empty() {
@@ -958,9 +1019,6 @@ impl ZPassLedger {
         if self.pages.is_empty() {
             self.news_pages.clear();
             self.has_news = false;
-        }
-        for (id, write_seq, slots) in landed_snapshots {
-            self.record_last_landed(id, write_seq, slots);
         }
         (out, removed)
     }
@@ -1116,18 +1174,24 @@ impl ZPassCounters {
         self.cond_states.get(&cond_seq).copied()
     }
 
-    fn needs_gpu_for_slots(&self, page_id: u64, off_a: u16, opt_off_b: Option<u16>) -> bool {
-        if self.gpu_report_slots.contains_key(&(page_id, off_a))
-            || opt_off_b.is_some_and(|ob| self.gpu_report_slots.contains_key(&(page_id, ob)))
+    /// Whether the GPU has to decide a condition on these slots: a report of them is not settled.
+    fn needs_gpu_for_slots(&self, page: u64, (first, second): CondSlots) -> bool {
+        let offset_of = |slot| match slot {
+            CondSlot::Report(offset) => Some(offset),
+            CondSlot::Value(_) => None,
+        };
+        let offsets = [offset_of(first), second.and_then(offset_of)];
+        if offsets == [None; 2] {
+            return false;
+        }
+        if (offsets.into_iter().flatten())
+            .any(|offset| self.gpu_report_slots.contains_key(&(page, offset)))
         {
             return true;
         }
         let matches_target = |ev: &CounterEvent| {
-            matches!(
-                ev,
-                CounterEvent::Report(_, t)
-                    if t.page == page_id && (t.offset == off_a || opt_off_b == Some(t.offset))
-            )
+            matches!(ev, CounterEvent::Report(_, t)
+                if t.page == page && offsets.contains(&Some(t.offset)))
         };
         self.gpu_recording.iter().any(matches_target)
             || self
@@ -1136,29 +1200,15 @@ impl ZPassCounters {
                 .any(|(_, evs)| evs.iter().any(matches_target))
     }
 
-    fn read_cpu_slot(
-        &self,
-        page_id: u64,
-        expected_write_seq: u64,
-        off: u16,
-        ram_fallback: &[u8; RENDER_REPORT_BYTES],
-        fallback_slice_off: usize,
-    ) -> u64 {
-        if let Some(page) = self.ledger.pages.get(&page_id)
-            && let Some(v) = page.read_u64_if_written(usize::from(off))
+    /// Operation that loads a value of a condition, from the GPU's copy of the report if it has one.
+    fn load_op(&self, page: u64, slot: CondSlot, [of_report, known]: [u32; 2]) -> Option<[u32; 4]> {
+        if let CondSlot::Report(offset) = slot
+            && let Some(&at) = self.gpu_report_slots.get(&(page, offset))
         {
-            return v;
+            return Some([of_report, at, 0, 0]);
         }
-        if let Some((wseq, slots)) = self.ledger.last_landed_reports.get(&page_id)
-            && *wseq == expected_write_seq
-            && let Some(&(_, v)) = slots.iter().find(|&&(o, _)| o == off)
-        {
-            return v;
-        }
-        ram_fallback
-            .get(fallback_slice_off..fallback_slice_off.saturating_add(8))
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .map_or(0, u64::from_le_bytes)
+        let value = self.ledger.value_of(page, slot)?;
+        Some([known, value as u32, (value >> 32) as u32, 0])
     }
 
     fn eval_test_u64(test: RenderTest, a: u64, b: u64) -> bool {
@@ -1554,41 +1604,21 @@ impl Maxwell3dVkSession {
     pub(crate) fn set_gpu_render_condition(
         &mut self,
         cond_seq: u64,
-        page: Option<(u64, u64)>,
-        offset: u16,
+        page: u64,
+        slots: CondSlots,
         test: RenderTest,
-        ram_fallback: [u8; RENDER_REPORT_BYTES],
     ) -> Res<()> {
-        let opt_off_b = (test != RenderTest::Counted).then(|| offset.saturating_add(16));
-        let Some((page_id, expected_write_seq)) = page else {
-            let paints = test.paints(&ram_fallback);
-            self.set_gpu_render_condition_immediate(cond_seq, paints);
-            return Ok(());
-        };
-        if self.zpass.gpu_report_pages_invalid.contains(&page_id)
+        if self.zpass.gpu_report_pages_invalid.contains(&page)
             || !self.device_limits.conditional_rendering
         {
-            self.finish_zpass_reports(Some(&[page_id]))?;
-            let mut combined = ram_fallback;
-            if let Some(rp) = self.zpass.ledger.pages.get(&page_id) {
-                let base = usize::from(offset);
-                for (i, dst) in combined.iter_mut().take(test.byte_len()).enumerate() {
-                    let b_idx = base.saturating_add(i);
-                    let w_idx = b_idx / 64;
-                    if (rp.written.get(w_idx).copied().unwrap_or(0) & (1_u64 << (b_idx % 64))) != 0
-                        && let Some(&b) = rp.bytes.get(b_idx)
-                    {
-                        *dst = b;
-                    }
-                }
-            }
-            let paints = test.paints(&combined);
+            self.finish_zpass_reports(Some(&[page]))?;
+            let paints = self.zpass.ledger.decide(page, slots, test);
             self.set_gpu_render_condition_immediate(cond_seq, paints);
             return Ok(());
         }
         // Only query the Vulkan timeline semaphore and settle finished queries when these slots
         // actually have unsettled GPU work; already-settled slots resolve immediately on CPU.
-        if self.zpass.needs_gpu_for_slots(page_id, offset, opt_off_b)
+        if self.zpass.needs_gpu_for_slots(page, slots)
             && (!self.zpass.ledger.submitted.is_empty() || !self.zpass.pinned_submitted.is_empty())
         {
             let completed = self.query_completed_timeline()?;
@@ -1596,15 +1626,8 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             self.zpass.settle(dev, completed)?;
         }
-        if !self.zpass.needs_gpu_for_slots(page_id, offset, opt_off_b) {
-            let val_a =
-                self.zpass
-                    .read_cpu_slot(page_id, expected_write_seq, offset, &ram_fallback, 0);
-            let val_b = opt_off_b.map_or(0, |ob| {
-                self.zpass
-                    .read_cpu_slot(page_id, expected_write_seq, ob, &ram_fallback, 16)
-            });
-            let paints = ZPassCounters::eval_test_u64(test, val_a, val_b);
+        if !self.zpass.needs_gpu_for_slots(page, slots) {
+            let paints = self.zpass.ledger.decide(page, slots, test);
             self.set_gpu_render_condition_immediate(cond_seq, paints);
             return Ok(());
         }
@@ -1621,14 +1644,7 @@ impl Maxwell3dVkSession {
             self.zpass.gpu_report_slots_by_page.clear();
             self.zpass.gpu_free_report_slots.clear();
             self.zpass.gpu_next_report_slot = 0;
-            let val_a =
-                self.zpass
-                    .read_cpu_slot(page_id, expected_write_seq, offset, &ram_fallback, 0);
-            let val_b = opt_off_b.map_or(0, |ob| {
-                self.zpass
-                    .read_cpu_slot(page_id, expected_write_seq, ob, &ram_fallback, 16)
-            });
-            let paints = ZPassCounters::eval_test_u64(test, val_a, val_b);
+            let paints = self.zpass.ledger.decide(page, slots, test);
             self.set_gpu_render_condition_immediate(cond_seq, paints);
             return Ok(());
         }
@@ -1767,28 +1783,21 @@ impl Maxwell3dVkSession {
             flush_chunk(&mut self.zpass, &mut ops, &mut queries);
         }
 
-        if let Some(&rep_a) = self.zpass.gpu_report_slots.get(&(page_id, offset)) {
-            ops.push([OP_LOAD_A_REP, rep_a, 0, 0]);
-        } else {
-            let val_a =
-                self.zpass
-                    .read_cpu_slot(page_id, expected_write_seq, offset, &ram_fallback, 0);
-            ops.push([OP_LOAD_A_IMM, val_a as u32, (val_a >> 32) as u32, 0]);
-        }
-        if let Some(off_b) = opt_off_b {
-            if let Some(&rep_b) = self.zpass.gpu_report_slots.get(&(page_id, off_b)) {
-                ops.push([OP_LOAD_B_REP, rep_b, 0, 0]);
-            } else {
-                let val_b = self.zpass.read_cpu_slot(
-                    page_id,
-                    expected_write_seq,
-                    off_b,
-                    &ram_fallback,
-                    16,
-                );
-                ops.push([OP_LOAD_B_IMM, val_b as u32, (val_b >> 32) as u32, 0]);
-            }
-        }
+        let (first, second) = slots;
+        let loads = (
+            (self.zpass).load_op(page, first, [OP_LOAD_A_REP, OP_LOAD_A_IMM]),
+            second.map(|slot| (self.zpass).load_op(page, slot, [OP_LOAD_B_REP, OP_LOAD_B_IMM])),
+        );
+        let (Some(first), None | Some(Some(_))) = loads else {
+            // The counters still have to take in what was drained.
+            flush_chunk(&mut self.zpass, &mut ops, &mut queries);
+            self.pending_ops = self.pending_ops.saturating_add(1);
+            GPU_COND_LOST.fetch_add(1, Ordering::Relaxed);
+            self.set_gpu_render_condition_immediate(cond_seq, true);
+            return Ok(());
+        };
+        ops.push(first);
+        ops.extend(loads.1.flatten());
         ops.push([
             OP_EVAL_COND,
             test.mode(),
@@ -2148,11 +2157,12 @@ mod tests {
     use crate::by_address::tests::Dice;
     use ash::vk;
     use ash::vk::Handle;
+    use viberden_gpu_core::maxwell::RenderTest;
     use viberden_gpu_core::{Maxwell3dReportValue, counter_report_bytes};
     use viberden_types::ChannelHandle;
 
     use super::{
-        PAGE_BYTES, QuerySlot, ReportPage, ZPassLedger, ZPassReportTarget, counted_samples,
+        CondSlot, PAGE_BYTES, QuerySlot, ReportPage, ZPassLedger, ZPassReportTarget, counted_samples,
         is_report_page_id, report_page_id, stretches, were_read,
     };
     use crate::maxwell_3d::{NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID};
@@ -2215,6 +2225,67 @@ mod tests {
             assert!(found == wanted, "round {round}");
             assert_eq!(page.take_written(), []);
         }
+    }
+
+    /// Settles a report of `value` at `offset` of page 1.
+    fn settled(ledger: &mut ZPassLedger, value: u32, offset: u16) {
+        ledger.report(Maxwell3dReportValue::Known(value), target(1, offset, 16));
+        ledger.settle_without_draws();
+    }
+
+    #[test]
+    fn a_condition_sees_a_report_that_landed_before_the_worker_got_to_it() {
+        let mut ledger = ZPassLedger::default();
+        let page = report_page_id(1);
+        let pair = (CondSlot::Report(0), Some(CondSlot::Report(16)));
+        settled(&mut ledger, 7, 0);
+        settled(&mut ledger, 7, 16);
+        assert!(!ledger.decide(page, pair, RenderTest::Differ));
+        // The page lands, and another report makes it wait again under another number.
+        assert_eq!(ledger.take_pages(None).len(), 1);
+        assert!(!ledger.decide(page, pair, RenderTest::Differ));
+        settled(&mut ledger, 9, 32);
+        assert!(!ledger.decide(page, pair, RenderTest::Differ));
+        // One of the two is written again, and then lands without the other.
+        settled(&mut ledger, 8, 16);
+        assert!(ledger.decide(page, pair, RenderTest::Differ));
+        // This time nobody asked for the page: the worker brought it to memory by itself.
+        assert_eq!(ledger.collect_known_pages().len(), 1);
+        assert_eq!(ledger.finalize_known_pages(&[(page, true)]), [page]);
+        assert!(ledger.decide(page, pair, RenderTest::Differ));
+        // What memory had at the condition wins over what landed there before.
+        let known = (CondSlot::Report(0), Some(CondSlot::Value(7)));
+        assert!(!ledger.decide(page, known, RenderTest::Differ));
+    }
+
+    #[test]
+    fn landed_reports_outlive_many_other_pages_and_an_unknown_one_paints() {
+        let mut ledger = ZPassLedger::default();
+        settled(&mut ledger, 7, 0);
+        let _ = ledger.take_pages(None);
+        let equal = (CondSlot::Report(0), Some(CondSlot::Value(6)));
+        for other in 2..1000 {
+            ledger.report(Maxwell3dReportValue::Known(1), target(other, 0, 16));
+            ledger.settle_without_draws();
+            let _ = ledger.take_pages(None);
+            assert!(!ledger.decide(report_page_id(1), equal, RenderTest::Equal));
+        }
+        assert!(ledger.decide(report_page_id(5000), equal, RenderTest::Equal));
+    }
+
+    #[test]
+    fn a_value_is_put_together_from_halves_that_landed_apart() {
+        let mut ledger = ZPassLedger::default();
+        let page = report_page_id(1);
+        for (value, offset) in [(3, 0), (4, 4)] {
+            assert_eq!(ledger.value_of(page, CondSlot::Report(0)), None);
+            ledger.report(Maxwell3dReportValue::Known(value), target(1, offset, 4));
+            ledger.settle_without_draws();
+            if offset == 0 {
+                let _ = ledger.take_pages(None);
+            }
+        }
+        assert_eq!(ledger.value_of(page, CondSlot::Report(0)), Some(3 | 4 << 32));
     }
 
     #[test]

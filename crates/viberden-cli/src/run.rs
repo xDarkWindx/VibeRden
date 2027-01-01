@@ -12433,13 +12433,12 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let has_in_flight_any = self.image_writes.overlaps_report_after(val_spans, done)
             || self.image_writes.overlaps_non_report_after(val_spans, done);
         if !has_in_flight_any {
-            let pending = ssbo_ov == viberden_gpu_vk::ReportPhysOverlap::ReportOnly;
+            if ssbo_ov == viberden_gpu_vk::ReportPhysOverlap::ReportOnly {
+                return Ok(NonblockingReportRead::PendingZPass { pa: start });
+            }
             if !read_memory(reports) {
                 viberden_gpu_vk::record_gpu_cond_cpu_fallback();
                 return Ok(NonblockingReportRead::MustBlock);
-            }
-            if pending {
-                return Ok(NonblockingReportRead::PendingZPass { pa: start });
             }
             if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
                 if single_aligned_page
@@ -12557,6 +12556,9 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 }
             }
         }
+        if any_pending_gpu {
+            return Ok(NonblockingReportRead::PendingZPass { pa: start });
+        }
         if !read_memory(reports) {
             viberden_gpu_vk::record_gpu_cond_cpu_fallback();
             return Ok(NonblockingReportRead::MustBlock);
@@ -12566,11 +12568,8 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 dst.copy_from_slice(&value.to_le_bytes());
             }
         }
-        if !any_pending_gpu {
-            viberden_gpu_vk::record_gpu_cond_cpu_fast();
-            return Ok(NonblockingReportRead::Ready);
-        }
-        Ok(NonblockingReportRead::PendingZPass { pa: start })
+        viberden_gpu_vk::record_gpu_cond_cpu_fast();
+        Ok(NonblockingReportRead::Ready)
     }
 
     fn defers_render_conditions(&self) -> bool {
@@ -14069,13 +14068,12 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
         addr: GpuVAddr,
         pa: u64,
         test: viberden_gpu_core::maxwell::RenderTest,
-        ram_fallback: [u8; viberden_gpu_core::maxwell::RENDER_REPORT_BYTES],
     ) -> Result<(), GpuExecError> {
         let op = self
             .data
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
-            .prepare_set_gpu_render_condition(cond_seq, addr, pa, test, ram_fallback);
+            .prepare_set_gpu_render_condition(cond_seq, addr, pa, test);
         self.emit_op(op)
     }
 
@@ -29547,8 +29545,8 @@ fn finish_run_session_artifacts(
             let gc = viberden_gpu_vk::global_gpu_cond_diag();
             if gc.iter().any(|&v| v != 0) {
                 writer.write_config_line(&format!(
-                    "[Stop] gpu_cond_diag: deferred={} pred={} const_t={} const_f={} draws_cond={} draws_culled={} cpu_fast={} cpu_fallback={}",
-                    gc[0], gc[1], gc[2], gc[3], gc[4], gc[5], gc[6], gc[7],
+                    "[Stop] gpu_cond_diag: deferred={} pred={} const_t={} const_f={} draws_cond={} draws_culled={} cpu_fast={} cpu_fallback={} landed={} lost={}",
+                    gc[0], gc[1], gc[2], gc[3], gc[4], gc[5], gc[6], gc[7], gc[8], gc[9],
                 ))?;
             }
         }

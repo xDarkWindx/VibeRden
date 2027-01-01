@@ -657,6 +657,13 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
    (`BackOp::RenderCondition`) não espera por uma liberação de 16 bytes em voo, porque quem a emitiu já
    sabe o valor (`note_known`). O valor só serve se essa liberação for a última escrita da faixa, entre
    imagens e shaders (`VkMaxwell3dLandHandle::known_value`).
+   **Condição sobre relatório que a GPU ainda deve:** `Dados` não lê nada, porque a RAM de agora pode ser mais
+   velha que a condição. `Imagens`, na posição dela, separa valor por valor (`report_slots_waiting`): o que já
+   está na RAM é lido ali, e o que um relatório ainda vai escrever fica para o `VulkanWorker`. O relatório pode
+   pousar antes de o `VulkanWorker` chegar à condição; por isso ele guarda o que pousou por último em cada
+   página (`LandedReports`) e decide com isso, nunca com bytes lidos antes (o draw sumia por um quadro e o céu
+   aparecia no lugar). No resumo, `gpu_cond_diag`: `landed` conta esses casos, e `lost`, que deve ser `0`, as
+   condições que desenharam porque ninguém sabia o valor.
 3. **`Dados` está adiantado, então uma escrita dele não pode mudar o que `Imagens` ainda vai ler.**
    - **Dono e estrutura do diário de desfazimento:** um único `UndoJournal` limitado
      (`Arc<Mutex<UndoJournal>>`) é compartilhado entre `Dados`, `Imagens`, falhas de página da CPU e

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::dirty_records::{
     AddedReportPhys, DirtyRecords, DirtySsboRecord, MetaBoundsChange, OverlayRuns, PIECE_BYTES,
-    Segment, WrittenBufferMeta,
+    Segment, SpanCover, WrittenBufferMeta,
 };
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
@@ -2981,13 +2981,30 @@ impl DirtySsboIndex {
         })
     }
 
-    /// Returns the active `write_seq` of report page `page_id`, or `None` if it already landed.
-    pub(super) fn report_write_seq_if_active(&self, page_id: u64) -> Option<u64> {
+    /// Who has the 8 bytes at each of `offsets` in a page of reports: memory, or reports that did
+    /// not land yet. `None` when a report covers only part of a slot.
+    pub(super) fn report_slots_waiting(
+        &self,
+        page_id: u64,
+        offsets: [u16; 2],
+    ) -> Option<[bool; 2]> {
         if self.count.load(Ordering::Acquire) == 0 {
-            return None;
+            return Some([false; 2]);
         }
         let guard = self.records();
-        guard.get(page_id).map(|rec| rec.write_seq())
+        let Some(rec) = guard.get(page_id) else {
+            return Some([false; 2]);
+        };
+        let mut waiting = [false; 2];
+        for (waits, offset) in waiting.iter_mut().zip(offsets) {
+            let start = u64::from(offset);
+            *waits = match rec.exact_cover(start, start.saturating_add(8)) {
+                SpanCover::Nothing => false,
+                SpanCover::Part => return None,
+                SpanCover::All => true,
+            };
+        }
+        Some(waiting)
     }
 
     /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any

@@ -184,7 +184,9 @@ use viewport::scale_session_extent;
 pub use viewport::{Maxwell3dScissor, Maxwell3dViewport};
 pub(crate) use xfb::XfbBufferTarget;
 use zpass_counter::ZPassCounters;
-pub(crate) use zpass_counter::{ZPassLedger, ZPassReportTarget, is_report_page_id, report_page_id};
+pub(crate) use zpass_counter::{
+    CondSlot, CondSlots, ZPassLedger, ZPassReportTarget, is_report_page_id, report_page_id,
+};
 
 /// Content id of an SSBO and the `(offset, bytes)` spans the GPU changed.
 pub(crate) type SsboReadback = (u64, Vec<(usize, Vec<u8>)>);

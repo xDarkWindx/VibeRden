@@ -313,7 +313,7 @@ pub enum NonblockingReportRead {
     Ready,
     /// One or more report slots depend on a pending GPU `ZPass` report on physical address `pa`
     /// (8-byte aligned, within a single 4 KiB page) with no non-report GPU write overlapping.
-    /// `reports` holds guest RAM fallback bytes (plus any in-flight known words).
+    /// `reports` holds nothing of use: what memory has now may be older than the condition.
     PendingZPass { pa: u64 },
     /// Caller must fall back to synchronous [`GpuMemoryReader::read_reports`].
     MustBlock,
@@ -5963,7 +5963,7 @@ impl MaxwellBackExecutor {
                             let cond_seq = NEXT_GPU_COND_SEQ
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                                 .max(1);
-                            sink_3d.set_gpu_render_condition(cond_seq, addr, pa, test, reports)?;
+                            sink_3d.set_gpu_render_condition(cond_seq, addr, pa, test)?;
                             self.render_condition = BackRenderCondition::GpuDeferred {
                                 cond_seq,
                                 addr,

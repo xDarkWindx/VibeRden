@@ -19,7 +19,7 @@ use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SL
 use viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSnapshot,
-    Maxwell3dSurfaceLayout, RENDER_REPORT_BYTES, RenderTest, maxwell3d_reg,
+    Maxwell3dSurfaceLayout, RenderTest, maxwell3d_reg,
 };
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportWrite};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
@@ -128,7 +128,6 @@ struct SetGpuRenderConditionOp {
     addr: GpuVAddr,
     pa: u64,
     test: RenderTest,
-    ram_fallback: [u8; RENDER_REPORT_BYTES],
 }
 
 /// Opaque stream-ordered operation sent from [`SplitDataStage`] (`viberden-gpu-back`) to
@@ -1234,7 +1233,6 @@ impl SplitDataStage {
         addr: GpuVAddr,
         pa: u64,
         test: RenderTest,
-        ram_fallback: [u8; RENDER_REPORT_BYTES],
     ) -> ImageOp {
         let op_seq = self.allocate_op_seq();
         ImageOp(ImageOpInner::SetGpuRenderCondition(Box::new(
@@ -1244,7 +1242,6 @@ impl SplitDataStage {
                 addr,
                 pa,
                 test,
-                ram_fallback,
             },
         )))
     }
@@ -2762,7 +2759,6 @@ impl SplitImageStage {
                 b.addr,
                 b.pa,
                 b.test,
-                b.ram_fallback,
                 bus,
             ),
             ImageOpInner::ResolveGpuCond {

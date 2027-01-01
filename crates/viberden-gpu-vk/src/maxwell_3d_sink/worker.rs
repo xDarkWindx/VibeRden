@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
-    DrawConstantNeeds, FoundConstants, GpuExecError, Maxwell3dReportValue, RENDER_REPORT_BYTES,
-    RenderTest,
+    DrawConstantNeeds, FoundConstants, GpuExecError, Maxwell3dReportValue, RenderTest,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
@@ -56,7 +55,7 @@ use crate::maxwell_3d::{
     ZPassLedger, ZPassReportTarget, is_report_page_id, load_pipeline_cache_from_disk,
     save_pipeline_cache_to_disk,
 };
-use crate::maxwell_3d::{EarlyCopy, PresentCopy, SsboPart};
+use crate::maxwell_3d::{CondSlots, EarlyCopy, PresentCopy, SsboPart};
 use crate::maxwell_3d_state::{
     BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount, Maxwell3dTextureUpload,
     MaxwellDepthFormat, RasterizerState, StencilState,
@@ -980,10 +979,10 @@ type WorkerDrawReply = Result<
 
 pub(super) struct SetRenderConditionMsg {
     pub(super) cond_seq: u64,
-    pub(super) page: Option<(u64, u64)>,
-    pub(super) offset: u16,
+    pub(super) page: u64,
+    /// The values that the test looks at.
+    pub(super) slots: CondSlots,
     pub(super) test: RenderTest,
-    pub(super) ram_fallback: [u8; RENDER_REPORT_BYTES],
 }
 
 /// What the stream does to the counters of samples that pass the depth test.
@@ -3760,11 +3759,13 @@ impl WorkerState {
                 ZPassMsg::SetRenderCondition(b) => {
                     let SetRenderConditionMsg {
                         cond_seq,
+                        page,
+                        slots,
                         test,
-                        ram_fallback,
-                        ..
                     } = *b;
-                    ledger.set_cond_constant_without_session(cond_seq, test.paints(&ram_fallback));
+                    ledger.settle_without_draws();
+                    let paints = ledger.decide(page, slots, test);
+                    ledger.set_cond_constant_without_session(cond_seq, paints);
                 }
                 ZPassMsg::SetRenderConditionImmediate(cond_seq, paints) => {
                     ledger.set_cond_constant_without_session(cond_seq, paints);
@@ -3787,11 +3788,10 @@ impl WorkerState {
                 let SetRenderConditionMsg {
                     cond_seq,
                     page,
-                    offset,
+                    slots,
                     test,
-                    ram_fallback,
                 } = *b;
-                session.set_gpu_render_condition(cond_seq, page, offset, test, ram_fallback)
+                session.set_gpu_render_condition(cond_seq, page, slots, test)
             }
             ZPassMsg::SetRenderConditionImmediate(cond_seq, paints) => {
                 session.set_gpu_render_condition_immediate(cond_seq, paints);

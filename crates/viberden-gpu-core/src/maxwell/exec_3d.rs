@@ -114,15 +114,14 @@ pub trait Maxwell3dDrawSink {
     }
 
     /// Evaluates a deferred render condition `cond_seq` on the GPU in stream order against pending
-    /// `ZPass` reports at `(addr, pa)`, using `ram_fallback` for any slot not overwritten by a
-    /// pending GPU report.
+    /// `ZPass` reports at `(addr, pa)`, and against guest memory for the values that no pending
+    /// report writes.
     fn set_gpu_render_condition(
         &mut self,
         _cond_seq: u64,
         _addr: GpuVAddr,
         _pa: u64,
         _test: super::RenderTest,
-        _ram_fallback: [u8; super::RENDER_REPORT_BYTES],
     ) -> Result<(), GpuExecError> {
         Err(GpuExecError::UnsupportedOp {
             op: "gpu_render_condition",

@@ -696,6 +696,16 @@ pub(crate) struct ResidentSsboBuffers {
     /// Flat `(stage, descriptor_binding, content_id, offset, len)` list for resident SSBOs whose
     /// backing bytes already live in `self.buffers` (avoids per-draw `FxHashMap` hashing/probing).
     pub(super) draw_resident_bindings: Vec<(u8, u32, u64, u64, usize)>,
+    /// Previous draw's `draw_resident_bindings` kept for O(1) equality check in
+    /// `finish_resident_bindings`, allowing `PipeSet0CacheEntry` to match `draw_ssbo_gen` without
+    /// re-resolving SSBOs across consecutive draws inside the same batch.
+    prev_draw_resident_bindings: Vec<(u8, u32, u64, u64, usize)>,
+    /// Monotonic generation bumped whenever `draw_resident_bindings` changes, a backing `VkBuffer`
+    /// is created/evicted, or a new command buffer batch begins (`main_buf_usage` cleared).
+    draw_ssbo_gen: u64,
+    /// Forces `finish_resident_bindings` to bump `draw_ssbo_gen` on the next draw after any
+    /// batch reset or backing buffer mutation.
+    draw_ssbo_dirty: bool,
     /// Flat `(stage, cbuf_slot, content_id, offset, len)` list for 3D UBOs backed directly by a
     /// live GPU-dirty resident SSBO `vk::Buffer` (zero GPU-to-CPU landing).
     draw_resident_ubos: Vec<(u8, u32, u64, u64, usize)>,
@@ -854,6 +864,8 @@ impl ResidentSsboBuffers {
         self.main_buf_usage.clear();
         self.main_buf_writes.clear();
         self.upload_buf_usage.clear();
+        self.draw_ssbo_dirty = true;
+        self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
     }
 
     #[inline]
@@ -880,7 +892,38 @@ impl ResidentSsboBuffers {
     #[inline]
     pub(crate) fn begin_resident_bindings(&mut self) {
         self.seq = self.seq.saturating_add(1);
+        std::mem::swap(
+            &mut self.prev_draw_resident_bindings,
+            &mut self.draw_resident_bindings,
+        );
         self.draw_resident_bindings.clear();
+    }
+
+    #[inline]
+    pub(crate) fn finish_resident_bindings(&mut self) {
+        if self.draw_ssbo_gen == 0
+            || self.draw_ssbo_dirty
+            || self.draw_resident_bindings != self.prev_draw_resident_bindings
+        {
+            self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
+            self.draw_ssbo_dirty = false;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_draw_resident_bindings(&mut self) {
+        if !self.draw_resident_bindings.is_empty() {
+            self.prev_draw_resident_bindings.clear();
+            self.draw_resident_bindings.clear();
+            self.draw_ssbo_dirty = true;
+            self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn draw_ssbo_gen(&self) -> u64 {
+        self.draw_ssbo_gen
     }
 
     #[inline]
@@ -907,6 +950,7 @@ impl ResidentSsboBuffers {
                 .into_iter()
                 .map(|(st, b, id, offset, len)| (st.as_u8(), b, id, offset, len)),
         );
+        self.finish_resident_bindings();
     }
 
     pub(crate) fn note_resident_ubos(
@@ -1032,6 +1076,8 @@ impl ResidentSsboBuffers {
         for upd in updates {
             match upd {
                 ResidentSsboUpdate::Evict { content_id } => {
+                    self.draw_ssbo_dirty = true;
+                    self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
                     self.geom_buf_cache.invalidate(*content_id);
                     self.drop_early_copy(*content_id, transient);
                     if let Some(removed) = self.buffers.remove(content_id) {
@@ -1045,6 +1091,8 @@ impl ResidentSsboBuffers {
                     bytes,
                     host_cached,
                 } => {
+                    self.draw_ssbo_dirty = true;
+                    self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
                     self.geom_buf_cache.invalidate(*content_id);
                     self.drop_early_copy(*content_id, transient);
                     if let Some(prev) = self.buffers.remove(content_id) {
@@ -1611,6 +1659,9 @@ impl ResidentSsboBuffers {
         self.pending_cb_dirty_ssbos.clear();
         self.geom_buf_cache.clear();
         self.draw_resident_bindings.clear();
+        self.prev_draw_resident_bindings.clear();
+        self.draw_ssbo_dirty = true;
+        self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
         self.total_bytes = 0;
     }
 }

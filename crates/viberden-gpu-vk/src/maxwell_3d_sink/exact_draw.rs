@@ -1619,7 +1619,17 @@ impl super::data_stage::DataStage {
                     let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
                     let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
                     let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
-                    let fast_taken = if let Some((ahead, shared)) =
+                    let vs_cpu_mask = resolve_cpu_read_cbuf_mask(
+                        payload_arc.vs_cpu_read_cbuf_fixed,
+                        payload_arc.vs_cpu_read_uses_bindless,
+                        cmd.bindless_texture_cb_slot,
+                    );
+                    let fs_cpu_mask = resolve_cpu_read_cbuf_mask(
+                        payload_arc.fs_cpu_read_cbuf_fixed,
+                        payload_arc.fs_cpu_read_uses_bindless,
+                        cmd.bindless_texture_cb_slot,
+                    );
+                    let fast_taken_res = if let Some((ahead, shared)) =
                         Self::constants_of_draw(&mut self.constants, &self.config.constants)
                     {
                         try_take_precomputed_draw_cbufs_ahead(
@@ -1628,35 +1638,6 @@ impl super::data_stage::DataStage {
                             &mut cached.matched_const_needs,
                             cmd,
                             (Some(cached.gmmu_gen), cached.host_epoch),
-                            &*bus,
-                            &mut self.cbuf_read_cache,
-                            &mut resident_ubos,
-                            &mut cbufs,
-                            &mut cbuf_ids,
-                            ahead,
-                            shared,
-                        )
-                    } else {
-                        false
-                    };
-                    let cbuf_res = if fast_taken {
-                        Ok(())
-                    } else {
-                        let vs_cpu_mask = resolve_cpu_read_cbuf_mask(
-                            payload_arc.vs_cpu_read_cbuf_fixed,
-                            payload_arc.vs_cpu_read_uses_bindless,
-                            cmd.bindless_texture_cb_slot,
-                        );
-                        let fs_cpu_mask = resolve_cpu_read_cbuf_mask(
-                            payload_arc.fs_cpu_read_cbuf_fixed,
-                            payload_arc.fs_cpu_read_uses_bindless,
-                            cmd.bindless_texture_cb_slot,
-                        );
-                        fetch_all_draw_cbufs_cached(
-                            &payload_arc.vs_tr,
-                            &payload_arc.fs_tr,
-                            None,
-                            cmd,
                             vs_cpu_mask,
                             fs_cpu_mask,
                             bus,
@@ -1669,13 +1650,43 @@ impl super::data_stage::DataStage {
                             &self.zero_cbuf_bindings,
                             &mut cbufs,
                             &mut cbuf_ids,
-                            Self::constants_of_draw(&mut self.constants, &self.config.constants),
+                            ahead,
+                            shared,
                         )
+                    } else {
+                        Ok(super::cbufs::PrecomputedCbufTake::Fallback)
                     };
-                    self.scratch_cbuf_ids = cbuf_ids;
-                    self.scratch_resident_ubos = resident_ubos;
+                    let (fast_taken, cbuf_res) = match fast_taken_res {
+                        Ok(super::cbufs::PrecomputedCbufTake::AllFast) => (true, Ok(())),
+                        Ok(super::cbufs::PrecomputedCbufTake::Rescued) => (false, Ok(())),
+                        Ok(super::cbufs::PrecomputedCbufTake::Fallback) => (
+                            false,
+                            fetch_all_draw_cbufs_cached(
+                                &payload_arc.vs_tr,
+                                &payload_arc.fs_tr,
+                                None,
+                                cmd,
+                                vs_cpu_mask,
+                                fs_cpu_mask,
+                                bus,
+                                &mut self.cbuf_read_cache,
+                                Some((
+                                    &mut self.ssbo_content_cache,
+                                    &self.dirty_surfaces,
+                                    &mut resident_ubos,
+                                )),
+                                &self.zero_cbuf_bindings,
+                                &mut cbufs,
+                                &mut cbuf_ids,
+                                Self::constants_of_draw(&mut self.constants, &self.config.constants),
+                            ),
+                        ),
+                        Err(e) => (false, Err(e)),
+                    };
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
                     if let Err(e) = cbuf_res {
+                        self.scratch_cbuf_ids = cbuf_ids;
+                        self.scratch_resident_ubos = resident_ubos;
                         self.scratch_cbufs = cbufs;
                         if let Some(bo) = blend_override {
                             self.scratch_blend_states = bo;
@@ -1688,13 +1699,17 @@ impl super::data_stage::DataStage {
                         self.try_fetch_draw_ro_ssbos_by_windows(
                             &payload_arc.ro_ssbo_plan,
                             &cbufs,
+                            &cbuf_ids,
                             cmd.native_root_tables.as_deref(),
                             fast_taken.then_some(ep),
+                            &mut cached.ro_ssbo_l0,
                             bus,
                         )
                     } else {
                         None
                     };
+                    self.scratch_cbuf_ids = cbuf_ids;
+                    self.scratch_resident_ubos = resident_ubos;
                     let memo_hit_ok = memo_hit.is_some();
                     let mut fetched_ssbos = if let Some(hit) = memo_hit {
                         self.local_draw_ssbo_memo_hits =
@@ -2576,6 +2591,7 @@ impl super::data_stage::DataStage {
                     depth_bias,
                     payload: Some(payload),
                     matched_const_needs: None,
+                    ro_ssbo_l0: None,
                 };
                 let cached = if let Some(mut slot) = self.recycled_preamble_boxes.pop() {
                     let prev_override = std::mem::take(&mut slot.override_blends);

@@ -308,7 +308,7 @@ pub(crate) struct HeapDrawInput<'a> {
     /// Decoded heap textures by TIC index.
     pub(crate) textures: &'a [(u32, Maxwell3dTextureUpload<'a>, u64)],
     /// Resident render targets sampled through the heap (`slot` is the TIC index).
-    pub(crate) resident_bindings: Vec<ResidentTexBinding>,
+    pub(crate) resident_bindings: &'a [ResidentTexBinding],
     /// TIC indices cleared back to null during an incremental patch (`resident_only == true`).
     pub(crate) cleared_tics: &'a [u32],
     /// Samplers by TSC index.

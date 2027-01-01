@@ -812,6 +812,7 @@ impl ImageStage {
                         #[cfg(test)]
                         allow_d24_unorm_s8,
                         session: None,
+                        session_dev: None,
                         zpass_without_session: ZPassLedger::default(),
                         depth_reconfigures: worker_depth_reconfigures,
                         d24_emulated_via_d32_count: worker_d24_emulated_count,

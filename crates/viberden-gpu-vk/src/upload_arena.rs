@@ -16,10 +16,44 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Batches in a row that leave a piece alone before it is given back.
 const IDLE_BATCHES: u32 = 256;
 
-/// Size of the single persistent circular UBO ring buffer (`64 MiB`, power of two).
+/// Size of the persistent static circular UBO slab at the start of the single UBO `VkBuffer`
+/// (`16 MiB`, power of two). Cross-frame UBOs evicted by the dynamic ring are promoted here so
+/// streaming per-draw UBO churn never evicts static constant buffers.
+pub(crate) const STATIC_UBO_SLAB_BYTES: u64 = 16 * 1024 * 1024;
+/// Bitmask converting an absolute static UBO slab byte offset into its physical offset.
+pub(crate) const STATIC_UBO_MASK: u64 = STATIC_UBO_SLAB_BYTES - 1;
+/// Reuse window inside the static UBO slab (`8 MiB`).
+pub(crate) const STATIC_UBO_REUSE_WINDOW: u64 = STATIC_UBO_SLAB_BYTES / 2;
+/// Tag bit on `pos_abs` indicating an entry resides in `[0, STATIC_UBO_SLAB_BYTES)` rather than
+/// the dynamic ring `[STATIC_UBO_SLAB_BYTES, UBO_RING_TOTAL_BYTES)`.
+pub(crate) const STATIC_UBO_POS_BIT: u64 = 1_u64 << 63;
+
+/// Size of the circular dynamic UBO ring region (`64 MiB`, power of two).
 pub(crate) const UBO_RING_BYTES: u64 = 64 * 1024 * 1024;
-/// Bitmask converting an absolute UBO ring byte offset into its physical ring offset.
+/// Bitmask converting an absolute dynamic UBO ring byte offset into its ring-relative offset.
 pub(crate) const UBO_RING_MASK: u64 = UBO_RING_BYTES - 1;
+/// Total size of the single persistent UBO `VkBuffer` (`16 MiB` static + `64 MiB` dynamic = `80 MiB`).
+pub(crate) const UBO_RING_TOTAL_BYTES: u64 = STATIC_UBO_SLAB_BYTES + UBO_RING_BYTES;
+
+/// Converts a tagged `pos_abs` into its physical byte offset inside the single UBO `VkBuffer`.
+#[inline(always)]
+pub(crate) const fn ubo_pos_phys_off(pos_abs: u64) -> u64 {
+    if (pos_abs & STATIC_UBO_POS_BIT) != 0 {
+        (pos_abs & !STATIC_UBO_POS_BIT) & STATIC_UBO_MASK
+    } else {
+        STATIC_UBO_SLAB_BYTES + (pos_abs & UBO_RING_MASK)
+    }
+}
+
+/// Returns whether a tagged `pos_abs` is still within the reuse window of its ring.
+#[inline(always)]
+pub(crate) const fn ubo_pos_is_valid(pos_abs: u64, dyn_head: u64, static_head: u64) -> bool {
+    if (pos_abs & STATIC_UBO_POS_BIT) != 0 {
+        static_head.saturating_sub(pos_abs & !STATIC_UBO_POS_BIT) <= STATIC_UBO_REUSE_WINDOW
+    } else {
+        dyn_head.saturating_sub(pos_abs) <= UBO_RING_REUSE_WINDOW
+    }
+}
 
 #[inline(always)]
 const fn align_up_u64(val: u64, align: u64) -> Option<u64> {
@@ -50,6 +84,9 @@ pub(crate) struct UboRingBuffer {
     head_abs: u64,
     batch_min_ref_abs: Option<u64>,
     size_bytes: u64,
+    static_head_abs: u64,
+    batch_static_min_ref_abs: Option<u64>,
+    static_size_bytes: u64,
 }
 
 impl Default for UboRingBuffer {
@@ -66,6 +103,9 @@ impl UboRingBuffer {
             head_abs: 0,
             batch_min_ref_abs: None,
             size_bytes: UBO_RING_BYTES,
+            static_head_abs: 0,
+            batch_static_min_ref_abs: None,
+            static_size_bytes: STATIC_UBO_SLAB_BYTES,
         }
     }
 
@@ -85,8 +125,20 @@ impl UboRingBuffer {
 
     #[inline]
     #[must_use]
+    pub(crate) const fn static_head_abs(&self) -> u64 {
+        self.static_head_abs
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) const fn size_bytes(&self) -> u64 {
         self.size_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn static_size_bytes(&self) -> u64 {
+        self.static_size_bytes
     }
 
     #[inline]
@@ -96,7 +148,22 @@ impl UboRingBuffer {
     }
 
     #[inline]
+    #[must_use]
+    pub(crate) const fn batch_static_min_ref_abs(&self) -> Option<u64> {
+        self.batch_static_min_ref_abs
+    }
+
+    #[inline]
     pub(crate) fn note_reuse(&mut self, pos_abs: u64) {
+        if (pos_abs & STATIC_UBO_POS_BIT) != 0 {
+            self.note_reuse_static(pos_abs & !STATIC_UBO_POS_BIT);
+        } else {
+            self.note_reuse_dyn(pos_abs);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_reuse_dyn(&mut self, pos_abs: u64) {
         self.batch_min_ref_abs = Some(match self.batch_min_ref_abs {
             Some(prev) => prev.min(pos_abs),
             None => pos_abs,
@@ -104,8 +171,19 @@ impl UboRingBuffer {
     }
 
     #[inline]
-    pub(crate) fn take_batch_watermark(&mut self) -> Option<u64> {
-        self.batch_min_ref_abs.take()
+    pub(crate) fn note_reuse_static(&mut self, static_pos_abs: u64) {
+        self.batch_static_min_ref_abs = Some(match self.batch_static_min_ref_abs {
+            Some(prev) => prev.min(static_pos_abs),
+            None => static_pos_abs,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn take_batch_watermarks(&mut self) -> (Option<u64>, Option<u64>) {
+        (
+            self.batch_min_ref_abs.take(),
+            self.batch_static_min_ref_abs.take(),
+        )
     }
 
     #[cold]
@@ -116,11 +194,11 @@ impl UboRingBuffer {
             .bitor(vk::BufferUsageFlags::TRANSFER_SRC)
             .bitor(vk::BufferUsageFlags::TRANSFER_DST);
         let memory = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        self.buffer = VkBufferEntry::create(ctx, UBO_RING_BYTES, usage, memory, false).ok();
+        self.buffer = VkBufferEntry::create(ctx, UBO_RING_TOTAL_BYTES, usage, memory, false).ok();
     }
 
-    /// Stages `bytes` into the circular ring if `[aligned_abs, end_abs) <= safe_end_abs` without
-    /// updating `batch_min_ref_abs` (caller folds the minimum position once per draw).
+    /// Stages `bytes` into the circular dynamic ring `[STATIC_UBO_SLAB_BYTES, UBO_RING_TOTAL_BYTES)`
+    /// if `[aligned_abs, end_abs) <= safe_end_abs` without updating `batch_min_ref_abs`.
     /// Returns `Some((vk_buffer, phys_offset, aligned_abs))`, or `None` to fall back to `UploadArena`.
     #[inline]
     pub(crate) fn stage_ubo_no_reuse(
@@ -139,17 +217,18 @@ impl UboRingBuffer {
         }
         let buf = self.buffer.as_ref()?;
         let mut aligned_abs = align_up_u64(self.head_abs, align)?;
-        let mut phys_off = aligned_abs & UBO_RING_MASK;
-        if phys_off.checked_add(len)? > UBO_RING_BYTES {
+        let mut ring_off = aligned_abs & UBO_RING_MASK;
+        if ring_off.checked_add(len)? > UBO_RING_BYTES {
             aligned_abs = aligned_abs
-                .checked_sub(phys_off)?
+                .checked_sub(ring_off)?
                 .checked_add(UBO_RING_BYTES)?;
-            phys_off = 0;
+            ring_off = 0;
         }
         let end_abs = aligned_abs.checked_add(len)?;
         if end_abs > safe_end_abs {
             return None;
         }
+        let phys_off = STATIC_UBO_SLAB_BYTES + ring_off;
         if !buf.write_host_at_fast(phys_off, bytes) {
             return None;
         }
@@ -158,7 +237,46 @@ impl UboRingBuffer {
         Some((vk_buf, phys_off, aligned_abs))
     }
 
-    /// Stages `bytes` into the circular ring if `[aligned_abs, end_abs) <= safe_end_abs`.
+    /// Stages a proven long-lived static UBO into `[0, STATIC_UBO_SLAB_BYTES)` of the same
+    /// `VkBuffer` if `[aligned_abs, end_abs) <= static_safe_end_abs` without updating watermarks.
+    /// Returns `Some((vk_buffer, phys_offset, STATIC_UBO_POS_BIT | aligned_abs))`.
+    #[inline]
+    pub(crate) fn stage_static_ubo_no_reuse(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        bytes: &[u8],
+        align: u64,
+        static_safe_end_abs: u64,
+    ) -> Option<(vk::Buffer, u64, u64)> {
+        let len = bytes.len() as u64;
+        if len == 0 || len > STATIC_UBO_REUSE_WINDOW {
+            return None;
+        }
+        if self.buffer.is_none() {
+            self.ensure_buffer(ctx);
+        }
+        let buf = self.buffer.as_ref()?;
+        let mut aligned_abs = align_up_u64(self.static_head_abs, align)?;
+        let mut phys_off = aligned_abs & STATIC_UBO_MASK;
+        if phys_off.checked_add(len)? > STATIC_UBO_SLAB_BYTES {
+            aligned_abs = aligned_abs
+                .checked_sub(phys_off)?
+                .checked_add(STATIC_UBO_SLAB_BYTES)?;
+            phys_off = 0;
+        }
+        let end_abs = aligned_abs.checked_add(len)?;
+        if end_abs > static_safe_end_abs {
+            return None;
+        }
+        if !buf.write_host_at_fast(phys_off, bytes) {
+            return None;
+        }
+        let vk_buf = buf.buffer;
+        self.static_head_abs = end_abs;
+        Some((vk_buf, phys_off, STATIC_UBO_POS_BIT | aligned_abs))
+    }
+
+    /// Stages `bytes` into the circular dynamic ring if `[aligned_abs, end_abs) <= safe_end_abs`.
     /// Returns `Some((vk_buffer, phys_offset, aligned_abs))`, or `None` to fall back to `UploadArena`.
     #[inline]
     pub(crate) fn stage_ubo(
@@ -170,8 +288,23 @@ impl UboRingBuffer {
     ) -> Option<(vk::Buffer, u64, u64)> {
         let (vk_buf, phys_off, aligned_abs) =
             self.stage_ubo_no_reuse(ctx, bytes, align, safe_end_abs)?;
-        self.note_reuse(aligned_abs);
+        self.note_reuse_dyn(aligned_abs);
         Some((vk_buf, phys_off, aligned_abs))
+    }
+
+    /// Stages a promoted static UBO into the static circular slab if headroom permits.
+    #[inline]
+    pub(crate) fn stage_static_ubo(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        bytes: &[u8],
+        align: u64,
+        static_safe_end_abs: u64,
+    ) -> Option<(vk::Buffer, u64, u64)> {
+        let (vk_buf, phys_off, tagged_abs) =
+            self.stage_static_ubo_no_reuse(ctx, bytes, align, static_safe_end_abs)?;
+        self.note_reuse_static(tagged_abs & !STATIC_UBO_POS_BIT);
+        Some((vk_buf, phys_off, tagged_abs))
     }
 
     pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {

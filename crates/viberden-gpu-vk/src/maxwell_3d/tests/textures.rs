@@ -1415,7 +1415,7 @@ fn a_texture_that_the_cache_let_go_lives_while_the_heap_names_it() {
             pool_slots: 16,
             places: &[],
             textures: &textures,
-            resident_bindings: Vec::new(),
+            resident_bindings: &[],
             cleared_tics: cleared,
             samplers: &[],
             resident_only: patch,

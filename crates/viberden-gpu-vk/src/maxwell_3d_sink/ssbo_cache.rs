@@ -4881,7 +4881,70 @@ impl SsboContentCache {
 
     /// Marks `validated_mask` windows as recently used and updates hit counters after a full
     /// window-based RO draw fetch succeeds.
+    /// Validates a cached per-preamble L0 RO SSBO entry directly by slab slot in O(1) without
+    /// scanning the 16-slot `ro_ssbo_windows` table or checking `covering_entry_matches`.
     #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "direct scalar epoch fields avoid extra struct construction on the hot draw path"
+    )]
+    pub(super) fn validate_ro_l0_slot(
+        &self,
+        slab_slot: usize,
+        content_id: u64,
+        gmmu_raw: u64,
+        host_raw: Option<u64>,
+        armed: u64,
+        rel_off: usize,
+        byte_len: usize,
+    ) -> Option<SsboBytes> {
+        let entry = self.entries.get_slot(slab_slot)?;
+        if entry.content_id != content_id
+            || entry.end.is_cap()
+            || entry.end.is_sparse()
+            || entry.page_stamps.is_empty()
+            || entry.gmmu_mapping_gen != gmmu_raw
+            || entry.host_mapping_epoch != host_raw
+            || entry.armed_invalidation_epoch != Some(armed)
+            || rel_off
+                .checked_add(byte_len)
+                .is_none_or(|end| end > entry.byte_len)
+            || !entry.left_out.is_empty()
+        {
+            return None;
+        }
+        if !entry.hot_pages.is_empty()
+            && entry.hot_overlaps(&(rel_off..rel_off.saturating_add(byte_len)))
+        {
+            return None;
+        }
+        Some(entry.to_ssbo_bytes(rel_off, byte_len))
+    }
+
+    #[inline]
+    pub(super) fn note_ro_l0_draw_hit(
+        &mut self,
+        slots: &[usize],
+        hit_count: u64,
+        perf: Option<&Vk3dPerfAtomics>,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        for &slot in slots {
+            if let Some(entry) = self.entries.get_slot_mut(slot) {
+                entry.last_used = seq;
+            }
+        }
+        self.local_ro_hits = self.local_ro_hits.wrapping_add(hit_count);
+        if self.local_ro_hits >= 64 {
+            let flush = self.local_ro_hits;
+            self.local_ro_hits = 0;
+            if let Some(p) = perf {
+                p.ssbo_ro_hits.fetch_add(flush, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub(super) fn note_ro_window_draw_hit(
         &mut self,
         windows: &[RoSsboWindowHint; RO_SSBO_WINDOW_SLOTS],

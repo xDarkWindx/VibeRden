@@ -2924,16 +2924,16 @@ impl PageLedger {
         })
     }
 
-    /// Shared single-pass chunk walk replacing `old_owner -> new_owner` across exact page-aligned
-    /// `ranges` with zero `Empty`/`left_closed` intermediate state or `PageStampMirror` churn when
-    /// pages were already `One(old_owner)` in `Producer` / `NoAccess` state.
+    /// Shared single-pass chunk walk replacing all `old_owners -> new_owner` across `ranges` with
+    /// zero `Empty`/`left_closed` intermediate state or `PageStampMirror` churn when pages were
+    /// already exclusively owned by `old_owners` in `Producer` / `NoAccess` state.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper sharing the single-pass chunk replacement walk"
     )]
-    fn replace_owner_ranges_chunked(
+    fn replace_owners_ranges_chunked(
         &mut self,
-        old_owner: ProducerOwner,
+        old_owners: &[ProducerOwner],
         new_owner: ProducerOwner,
         ranges: &[(GuestPAddr, ByteLen)],
         write_pos: WritePos,
@@ -2993,10 +2993,10 @@ impl PageLedger {
             let mut cur_idx = start_page.get();
             let end_idx = end_page.get();
             while cur_idx < end_idx {
-                let n = self.page_producers.replace_owner_chunk_statuses(
+                let n = self.page_producers.replace_owners_chunk_statuses(
                     cur_idx,
                     end_idx,
-                    old_owner,
+                    old_owners,
                     new_owner,
                     &mut statuses,
                 );
@@ -3126,12 +3126,24 @@ impl PageLedger {
         })
     }
 
-    /// Checks write-order conflicts for `new_owner` over `ranges` at `write_pos`, ignoring
-    /// `replaced_owner` (which is being removed from those pages in the same atomic step).
-    fn check_write_order_conflicts_except(
+    fn replace_owner_ranges_chunked(
+        &mut self,
+        old_owner: ProducerOwner,
+        new_owner: ProducerOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+        write_pos: WritePos,
+        fence_seq: GpuFenceSeq,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        self.replace_owners_ranges_chunked(&[old_owner], new_owner, ranges, write_pos, fence_seq)
+    }
+
+    /// Checks write-order conflicts for `new_owner` over `ranges` at `write_pos`, ignoring every
+    /// owner in `replaced_owners` (which are being removed from those pages in the same atomic
+    /// hand-over step).
+    fn check_write_order_conflicts_except_many(
         &self,
         new_owner: ProducerOwner,
-        replaced_owner: ProducerOwner,
+        replaced_owners: &[ProducerOwner],
         ranges: &[(GuestPAddr, ByteLen)],
         write_pos: WritePos,
     ) -> Result<(), PageLedgerError> {
@@ -3144,7 +3156,7 @@ impl PageLedger {
             if write_pos <= self.max_producer_write_pos {
                 if self.producer_extents.len() <= 256 {
                     for (&other, exts) in &self.producer_extents {
-                        if other == replaced_owner {
+                        if replaced_owners.contains(&other) {
                             continue;
                         }
                         for ext in extents_on(exts, range_start, range_end) {
@@ -3186,7 +3198,7 @@ impl PageLedger {
                         .iter()
                         .chain(heap_owners.iter())
                     {
-                        if other != replaced_owner {
+                        if !replaced_owners.contains(&other) {
                             self.check_write_order_after(
                                 other,
                                 new_owner,
@@ -3214,6 +3226,222 @@ impl PageLedger {
             }
         }
         Ok(())
+    }
+
+    /// Checks write-order conflicts for `new_owner` over `ranges` at `write_pos`, ignoring
+    /// `replaced_owner` (which is being removed from those pages in the same atomic step).
+    fn check_write_order_conflicts_except(
+        &self,
+        new_owner: ProducerOwner,
+        replaced_owner: ProducerOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+        write_pos: WritePos,
+    ) -> Result<(), PageLedgerError> {
+        self.check_write_order_conflicts_except_many(new_owner, &[replaced_owner], ranges, write_pos)
+    }
+
+    /// Multi-owner generalized single-pass hand-over for `mark_and_trim_image_producers_batch`.
+    ///
+    /// Fuses all eligible `discards` and `trims` (up to 64 of each) whose removed 4 KiB page
+    /// intervals lie inside `new_owner`'s merged page span (and whose remaining extents, if any,
+    /// do not touch `new_owner`'s pages) into ONE `replace_owners_ranges_chunked` walk —
+    /// supporting non-4 KiB-aligned BlockLinear `ranges` and multiple simultaneous source
+    /// surfaces without `One -> Two -> One` churn.
+    ///
+    /// Returns `Some(Ok((batch, handled_discards_mask, handled_trims_mask)))` on success, or
+    /// `None` without mutating state when no discard/trim is eligible or preconditions fail.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "fuses multi-discard and multi-trim hand-overs under one single-pass ledger walk"
+    )]
+    pub fn try_replace_producers_for_mark_batch_only(
+        &mut self,
+        discards: &[(ProducerOwner, ProducerDiscardReason)],
+        trims: &[(ProducerOwner, &[(GuestPAddr, ByteLen)])],
+        new_owner: ProducerOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+        work_seq: WorkSeq,
+        fence_seq: GpuFenceSeq,
+    ) -> Option<Result<(ProtectionBatch, u64, u64), PageLedgerError>> {
+        if (discards.is_empty() && trims.is_empty())
+            || ranges.is_empty()
+            || self.host_page_size.get() != GUEST_PAGE_SIZE
+            || self.producer_extents.contains_key(&new_owner)
+        {
+            return None;
+        }
+        let write_pos = WritePos::new(work_seq, 0);
+        if write_pos == WritePos::ZERO {
+            return None;
+        }
+        // Build merged 4 KiB page intervals covered by `ranges`, validating bounds and ensuring
+        // no active landing intersects `ranges`.
+        let mut new_page_intervals: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for &(paddr, len) in ranges {
+            if len.is_zero() {
+                return None;
+            }
+            let Ok((sp, ep)) = self.validate_byte_range(paddr, len) else {
+                return None;
+            };
+            if !self.page_landings.is_empty()
+                && self.page_landings.range(sp..ep).next().is_some()
+            {
+                return None;
+            }
+            new_page_intervals.push((sp.get(), ep.get()));
+        }
+        merge_u64_intervals(&mut new_page_intervals);
+        let page_interval_covered = |ps: u64, pe: u64| -> bool {
+            let idx = new_page_intervals.partition_point(|&(_, e)| e <= ps);
+            new_page_intervals
+                .get(idx)
+                .is_some_and(|&(ns, ne)| ns <= ps && pe <= ne)
+        };
+        let page_interval_disjoint = |ps: u64, pe: u64| -> bool {
+            let idx = new_page_intervals.partition_point(|&(_, e)| e <= ps);
+            new_page_intervals
+                .get(idx)
+                .is_none_or(|&(ns, _)| ns >= pe)
+        };
+
+        let mut replaced_owners: Vec<ProducerOwner> = Vec::with_capacity(discards.len().saturating_add(trims.len()));
+        let mut accepted_discards: Vec<(usize, ProducerOwner, ProducerDiscardReason, u64)> = Vec::new();
+        let mut accepted_trims: Vec<(usize, ProducerOwner, Vec<ProducerExtent>)> = Vec::new();
+        let mut handled_discards_mask: u64 = 0;
+        let mut handled_trims_mask: u64 = 0;
+
+        for (di, &(old_owner, reason)) in discards.iter().enumerate().take(64) {
+            if old_owner == new_owner
+                || old_owner.domain() != new_owner.domain()
+                || replaced_owners.contains(&old_owner)
+            {
+                continue;
+            }
+            let Some(old_extents) = self.producer_extents.get(&old_owner) else {
+                continue;
+            };
+            if old_extents.is_empty() {
+                continue;
+            }
+            let mut discarded_bytes = 0_u64;
+            let mut all_pages_covered = true;
+            for ext in old_extents {
+                let ps = PageIndex::from_paddr(ext.paddr).get();
+                let pe = ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
+                if !page_interval_covered(ps, pe) {
+                    all_pages_covered = false;
+                    break;
+                }
+                discarded_bytes = discarded_bytes.saturating_add(ext.len.get());
+            }
+            if all_pages_covered {
+                replaced_owners.push(old_owner);
+                accepted_discards.push((di, old_owner, reason, discarded_bytes));
+                handled_discards_mask |= 1_u64 << di;
+            }
+        }
+
+        let mut cuts_scratch: Vec<(u64, u64)> = Vec::new();
+        for (ti, &(old_owner, cut_ranges)) in trims.iter().enumerate().take(64) {
+            if old_owner == new_owner
+                || old_owner.domain() != new_owner.domain()
+                || cut_ranges.is_empty()
+                || replaced_owners.contains(&old_owner)
+            {
+                continue;
+            }
+            let Some(old_extents) = self.producer_extents.get(&old_owner) else {
+                continue;
+            };
+            cuts_scratch.clear();
+            for &(paddr, len) in cut_ranges {
+                if !len.is_zero() {
+                    let start = paddr.get();
+                    cuts_scratch.push((start, start.saturating_add(len.get())));
+                }
+            }
+            if cuts_scratch.is_empty() {
+                continue;
+            }
+            merge_u64_intervals(&mut cuts_scratch);
+            let (updated, mut removed_page_intervals, discarded_bytes) =
+                trim_extents_by_cuts(old_extents.clone(), &cuts_scratch);
+            if discarded_bytes == 0 || removed_page_intervals.is_empty() {
+                continue;
+            }
+            merge_u64_intervals(&mut removed_page_intervals);
+            if !removed_page_intervals
+                .iter()
+                .all(|&(ps, pe)| page_interval_covered(ps, pe))
+            {
+                continue;
+            }
+            let updated_disjoint = updated.iter().all(|ext| {
+                let es = PageIndex::from_paddr(ext.paddr).get();
+                let ee = ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
+                page_interval_disjoint(es, ee)
+            });
+            if !updated_disjoint {
+                continue;
+            }
+            replaced_owners.push(old_owner);
+            accepted_trims.push((ti, old_owner, updated));
+            handled_trims_mask |= 1_u64 << ti;
+        }
+
+        if replaced_owners.is_empty() {
+            return None;
+        }
+        if self
+            .check_write_order_conflicts_except_many(new_owner, &replaced_owners, ranges, write_pos)
+            .is_err()
+        {
+            return None;
+        }
+        if self.next_arm_gen.checked_add(1).is_none() {
+            return Some(Err(PageLedgerError::EpochExhausted));
+        }
+
+        for &(_, old_owner, _, _) in &accepted_discards {
+            let _ = self.producer_extents.remove(&old_owner);
+        }
+        for (_, old_owner, updated) in accepted_trims {
+            if updated.is_empty() {
+                let _ = self.producer_extents.remove(&old_owner);
+            } else {
+                self.producer_extents.insert(old_owner, updated);
+            }
+        }
+        let res = self.replace_owners_ranges_chunked(
+            &replaced_owners,
+            new_owner,
+            ranges,
+            write_pos,
+            fence_seq,
+        );
+        match res {
+            Ok(batch) => {
+                for &(_, old_owner, reason, discarded_bytes) in &accepted_discards {
+                    self.counters.recovery_producer_discards =
+                        self.counters.recovery_producer_discards.saturating_add(1);
+                    self.counters.recovery_discarded_bytes = self
+                        .counters
+                        .recovery_discarded_bytes
+                        .saturating_add(discarded_bytes);
+                    if self.recovery_discards.len() < MAX_RECOVERY_DISCARD_RECORDS {
+                        self.recovery_discards.push(ProducerDiscardRecord {
+                            owner: old_owner,
+                            reason,
+                            discarded_bytes: ByteLen::new(discarded_bytes),
+                        });
+                    }
+                }
+                Some(Ok((batch, handled_discards_mask, handled_trims_mask)))
+            }
+            Err(err) => Some(Err(err)),
+        }
     }
 
     /// Single-pass atomic RT hand-over: when `old_owner` is being discarded (full extent removal)

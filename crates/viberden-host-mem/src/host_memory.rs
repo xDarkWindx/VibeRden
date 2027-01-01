@@ -3710,15 +3710,14 @@ impl<T, L> HostMemory<T, L> {
         let mut stack_ranges = [(GuestPAddr::ZERO, ByteLen::ZERO); 16];
         let mut heap_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
         // Fast single-pass atomic hand-over when newly marked owners are disjoint from trimmed and
-        // discarded owners: try fusing the largest new mark with the primary discard or largest
-        // trim into one `One(old) -> One(new)` chunk walk (zero `left_closed` or `PageStampMirror`
-        // churn). If preconditions do not match (e.g. `old` was split into `new` + `rest`
-        // leftovers), leave all trims/discards until AFTER all marks so shared pages stay
-        // continuously `GPU_DIRTY` (`One -> Two -> One`) without spurious `Empty (left_closed)`
-        // transitions or SSBO hot-page promotion.
+        // discarded owners: fuse the primary new mark with ALL eligible discards and trims in ONE
+        // `replace_owners_ranges_chunked` walk (zero `One -> Two -> One` or `PageStampMirror`
+        // churn, supporting multi-source hand-overs and non-4 KiB BlockLinear footprints). Any
+        // remaining marks/trims/discards run with all marks BEFORE trims/discards so shared pages
+        // stay continuously `GPU_DIRTY` without spurious `Empty (left_closed)` transitions.
         let mut handled_primary_mark: Option<usize> = None;
-        let mut handled_discard_idx: Option<usize> = None;
-        let mut handled_trim_idx: Option<usize> = None;
+        let mut handled_discards_mask: u64 = 0;
+        let mut handled_trims_mask: u64 = 0;
         let all_marks_disjoint = !prepared_marks.is_empty()
             && (!validated_trims.is_empty() || !discards.is_empty())
             && validated_trims
@@ -3738,20 +3737,6 @@ impl<T, L> HostMemory<T, L> {
                         .fold(0_u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)))
                 })
                 .map_or(0, |(idx, _)| idx);
-            let fused_discard_idx = (!discards.is_empty()).then_some(0_usize);
-            let fused_trim_idx = if fused_discard_idx.is_none() && !validated_trims.is_empty() {
-                validated_trims
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, (_, ranges))| {
-                        ranges
-                            .iter()
-                            .fold(0_u64, |acc, &(_, len)| acc.saturating_add(len.get()))
-                    })
-                    .map(|(idx, _)| idx)
-            } else {
-                None
-            };
             if let Some((new_owner, merged, bump_if_unchanged, needs_bump)) =
                 prepared_marks.get_mut(primary_mark_idx)
             {
@@ -3767,36 +3752,43 @@ impl<T, L> HostMemory<T, L> {
                     }));
                     heap_ranges.as_slice()
                 };
+                let mut stack_discards =
+                    [(*new_owner, ProducerDiscardReason::PolicyEvictionRecovery); 8];
+                let mut heap_discards: Vec<(ProducerOwner, ProducerDiscardReason)> = Vec::new();
+                let discard_slice: &[(ProducerOwner, ProducerDiscardReason)] =
+                    if discards.len() <= stack_discards.len() {
+                        for (slot, &img_id) in stack_discards.iter_mut().zip(discards.iter()) {
+                            *slot = (
+                                ProducerOwner::Image(img_id),
+                                ProducerDiscardReason::PolicyEvictionRecovery,
+                            );
+                        }
+                        stack_discards.get(..discards.len()).unwrap_or(&[])
+                    } else {
+                        heap_discards.extend(discards.iter().map(|&img_id| {
+                            (
+                                ProducerOwner::Image(img_id),
+                                ProducerDiscardReason::PolicyEvictionRecovery,
+                            )
+                        }));
+                        heap_discards.as_slice()
+                    };
                 let stamps_before = state.ledger.armed_invalidation_epoch();
                 let item_pages_before = changed_pages.len();
-                let replaced = if let Some(di) = fused_discard_idx {
-                    state.ledger.try_replace_discarded_producer_owner_batch_only(
-                        ProducerOwner::Image(discards[di]),
-                        ProducerDiscardReason::PolicyEvictionRecovery,
-                        *new_owner,
-                        range_slice,
-                        work_seq,
-                        fence_seq,
-                    )
-                } else if let Some(ti) = fused_trim_idx {
-                    let (trim_owner, trim_ranges) = validated_trims[ti];
-                    state.ledger.try_replace_trimmed_producer_owner_batch_only(
-                        trim_owner,
-                        trim_ranges,
-                        *new_owner,
-                        range_slice,
-                        work_seq,
-                        fence_seq,
-                    )
-                } else {
-                    None
-                };
+                let replaced = state.ledger.try_replace_producers_for_mark_batch_only(
+                    discard_slice,
+                    &validated_trims,
+                    *new_owner,
+                    range_slice,
+                    work_seq,
+                    fence_seq,
+                );
                 if let Some(res) = replaced {
                     handled_primary_mark = Some(primary_mark_idx);
-                    handled_discard_idx = fused_discard_idx;
-                    handled_trim_idx = fused_trim_idx;
                     match res {
-                        Ok(batch) => {
+                        Ok((batch, d_mask, t_mask)) => {
+                            handled_discards_mask = d_mask;
+                            handled_trims_mask = t_mask;
                             collect_transition_pages(&batch, guest_per_host, &mut changed_pages);
                         }
                         Err(err) => {
@@ -3859,7 +3851,7 @@ impl<T, L> HostMemory<T, L> {
         }
         if batch_err.is_none() {
             for (ti, &(owner, ranges)) in validated_trims.iter().enumerate() {
-                if handled_trim_idx == Some(ti) {
+                if ti < 64 && (handled_trims_mask & (1_u64 << ti)) != 0 {
                     continue;
                 }
                 let outcome = state.ledger.trim_producer_owner_ranges(owner, ranges);
@@ -3870,7 +3862,7 @@ impl<T, L> HostMemory<T, L> {
                 );
             }
             for (di, &image_handle) in discards.iter().enumerate() {
-                if handled_discard_idx == Some(di) {
+                if di < 64 && (handled_discards_mask & (1_u64 << di)) != 0 {
                     continue;
                 }
                 let outcome = state.ledger.discard_producer_owner_for_recovery(

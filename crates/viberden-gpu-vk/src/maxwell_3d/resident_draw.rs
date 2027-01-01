@@ -25,6 +25,84 @@ static RP_OUTSIDE_CAUSES: [AtomicU64; 13] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+static FB_TOP_KEYS: [AtomicU64; 8] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static FB_TOP_COUNTS: [AtomicU64; 8] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+#[inline]
+fn record_fb_shape(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) {
+    let key = u64::from(src_w & 0xFFFF)
+        | (u64::from(src_h & 0xFFFF) << 16)
+        | (u64::from(dst_w & 0xFFFF) << 32)
+        | (u64::from(dst_h & 0xFFFF) << 48);
+    if key == 0 {
+        return;
+    }
+    let mut min_idx = 0_usize;
+    let mut min_cnt = u64::MAX;
+    for i in 0..8 {
+        let cur = FB_TOP_KEYS[i].load(Ordering::Relaxed);
+        if cur == key {
+            FB_TOP_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if cur == 0 {
+            FB_TOP_KEYS[i].store(key, Ordering::Relaxed);
+            FB_TOP_COUNTS[i].store(1, Ordering::Relaxed);
+            return;
+        }
+        let c = FB_TOP_COUNTS[i].load(Ordering::Relaxed);
+        if c < min_cnt {
+            min_cnt = c;
+            min_idx = i;
+        }
+    }
+    // Space-saving / Misra-Gries replacement so steady-state gameplay shapes displace low-count
+    // boot/UI shapes without unbounded allocation.
+    if min_cnt <= 1 {
+        FB_TOP_KEYS[min_idx].store(key, Ordering::Relaxed);
+        FB_TOP_COUNTS[min_idx].store(1, Ordering::Relaxed);
+    } else {
+        FB_TOP_COUNTS[min_idx].store(min_cnt - 1, Ordering::Relaxed);
+    }
+}
+
+/// Returns up to 8 `(src_w, src_h, dst_w, dst_h, count)` FeedbackCopy shapes observed.
+#[must_use]
+pub fn global_fb_top_shapes() -> [(u32, u32, u32, u32, u64); 8] {
+    let mut out = [(0, 0, 0, 0, 0); 8];
+    for i in 0..8 {
+        let key = FB_TOP_KEYS[i].load(Ordering::Relaxed);
+        let cnt = FB_TOP_COUNTS[i].load(Ordering::Relaxed);
+        if key != 0 && cnt != 0 {
+            out[i] = (
+                (key & 0xFFFF) as u32,
+                ((key >> 16) & 0xFFFF) as u32,
+                ((key >> 32) & 0xFFFF) as u32,
+                ((key >> 48) & 0xFFFF) as u32,
+                cnt,
+            );
+        }
+    }
+    out
+}
 static RP_END_CAUSES: [AtomicU64; 7] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -932,13 +1010,15 @@ impl Maxwell3dVkSession {
                     {
                         self.materialize_deferred_leftover(surface_key)?;
                     }
-                    let (shape, aspect_all, src_image_id, src_producer_gen) = {
+                    let (first_phys, src_dims, shape, aspect_all, src_image_id, src_producer_gen) = {
                         let entry = self
                             .resident_surfaces
                             .get_by_handle(resolved_h)
                             .ok_or_else(finished_err)?;
                         let (w, h) = copy_extent.unwrap_or((entry.key.width, entry.key.height));
                         (
+                            entry.key.phys_ranges.first().copied().unwrap_or((0, 0)),
+                            (entry.key.width, entry.key.height),
                             CopyImageShape {
                                 width: w.min(entry.key.width).max(1),
                                 height: h.min(entry.key.height).max(1),
@@ -955,12 +1035,13 @@ impl Maxwell3dVkSession {
                             entry.content.producer_gen(),
                         )
                     };
-                    let cache_key = (resolved_h, shape.width, shape.height, shape.format);
+                    let cache_key = (first_phys, shape.width, shape.height, shape.format);
                     let tex_layout = Lay::SHADER_READ_ONLY_OPTIMAL;
                     let (fb_img, fb_view) = if let Some(cached) =
                         self.feedback_copy_cache.use_of(&cache_key)
                         && cached.fb.shape.array_layers == shape.array_layers
                         && cached.fb.shape.sample_count == shape.sample_count
+                        && cached.fb.shape.kind == shape.kind
                     {
                         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                         let (_, dev) = dev_handles(ctx)?;
@@ -980,6 +1061,7 @@ impl Maxwell3dVkSession {
                             RP_OUTSIDE_CAUSES[if copy_extent.is_some() { 9 } else { 10 }]
                                 .fetch_add(1, Ordering::Relaxed);
                             RP_OUTSIDE_CAUSES[11].fetch_add(1, Ordering::Relaxed);
+                            record_fb_shape(src_dims.0, src_dims.1, shape.width, shape.height);
                             feedback_copies.push((
                                 resolved_h,
                                 fb_img,
@@ -1024,6 +1106,7 @@ impl Maxwell3dVkSession {
                         RP_OUTSIDE_CAUSES[if copy_extent.is_some() { 9 } else { 10 }]
                             .fetch_add(1, Ordering::Relaxed);
                         RP_OUTSIDE_CAUSES[12].fetch_add(1, Ordering::Relaxed);
+                        record_fb_shape(src_dims.0, src_dims.1, shape.width, shape.height);
                         feedback_copies.push((
                             resolved_h,
                             fb_img,

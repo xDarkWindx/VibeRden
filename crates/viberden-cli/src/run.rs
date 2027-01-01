@@ -28982,13 +28982,19 @@ fn finish_run_session_artifacts(
             if rp[0] != 0 || rp[1] != 0 {
                 let ob = viberden_gpu_vk::global_outside_break_diag();
                 let dsh = viberden_gpu_vk::global_draw_ssbo_hot_diag();
+                let fb_shapes: Vec<String> = viberden_gpu_vk::global_fb_top_shapes()
+                    .into_iter()
+                    .filter(|&(_, _, _, _, c)| c != 0)
+                    .map(|(sw, sh, dw, dh, c)| format!("{sw}x{sh}->{dw}x{dh}:{c}"))
+                    .collect();
                 writer.write_config_line(&format!(
-                    "[Stop] render_pass_diag: begins={} reuses={} zeta_ro_kept={} zeta_ro_fb_break={} zeta_up_break={} outside_break={} end=(bar:{} cp:{} list:{} swr:{} supd:{} rt:{} comp:{}) ob=(ubo:{} rt_up:{} z_up:{} rsi_up:{} rsi_bar:{} fb:{} mc:{} dtex:{} tsimg:{}) fbc=(cor:{} fmt:{} stale:{} miss:{}) dsh=(lgen:{} surf:{} beh:{} cap:{} dis:{} oth:{})",
+                    "[Stop] render_pass_diag: begins={} reuses={} zeta_ro_kept={} zeta_ro_fb_break={} zeta_up_break={} outside_break={} end=(bar:{} cp:{} list:{} swr:{} supd:{} rt:{} comp:{}) ob=(ubo:{} rt_up:{} z_up:{} rsi_up:{} rsi_bar:{} fb:{} mc:{} dtex:{} tsimg:{}) fbc=(cor:{} fmt:{} stale:{} miss:{}) dsh=(lgen:{} surf:{} beh:{} cap:{} dis:{} oth:{}) fb_shapes=[{}]",
                     rp[0], rp[1], rp[2], rp[3], rp[4], rp[5],
                     rp[6], rp[7], rp[8], rp[9], rp[10], rp[11], rp[12],
                     ob[0], ob[1], ob[2], ob[3], ob[4], ob[5], ob[6], ob[7], ob[8],
                     ob[9], ob[10], ob[11], ob[12],
                     dsh[0], dsh[1], dsh[2], dsh[3], dsh[4], dsh[5],
+                    fb_shapes.join(" "),
                 ))?;
             }
             let gc = viberden_gpu_vk::global_gpu_cond_diag();

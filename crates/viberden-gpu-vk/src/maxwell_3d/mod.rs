@@ -89,7 +89,9 @@ pub(crate) use copy_images::TexelsBeside;
 pub use descriptors::{
     Maxwell3dStorageImageInput, global_desc_diag, global_desc_pm_diag, global_desc_ubo_np_split,
 };
-pub use resident_draw::{global_outside_break_diag, global_render_pass_diag};
+pub use resident_draw::{
+    global_fb_top_shapes, global_outside_break_diag, global_render_pass_diag,
+};
 pub use zpass_counter::{
     global_gpu_cond_diag, record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast,
 };
@@ -624,8 +626,11 @@ pub(super) struct LocalPipelineCacheEntry {
     pipe: Arc<Maxwell3dVkPipeline>,
 }
 
-/// Source surface, width, height and format of a copy.
-type FeedbackCopyKey = (ImageHandle, u32, u32, vk::Format);
+/// Source physical backing span `(start, len)`, width, height and format of a copy.
+/// Keyed by physical span rather than ephemeral `ImageHandle` (matching `MipChainCacheKey`) so
+/// surface hand-overs at the same physical address reuse the existing `vk::Image`/`vk::ImageView`
+/// instead of churning `feedback_image_pool` and invalidating descriptor caches.
+type FeedbackCopyKey = ((u64, u64), u32, u32, vk::Format);
 /// Keyed by the first slice's physical backing span `(start, len)` rather than ephemeral `image_id`
 /// so hand-overs at the same physical texture address reuse the existing `vk::Image`/`vk::ImageView`
 /// (avoiding redundant copies and `BindlessHeap` churn); per-slice `(image_id, producer_gen)` checks

@@ -44,6 +44,17 @@
     <string name="state_load">Carregar estado</string>
     <string name="state_of">Salvo em %s</string>
     <string name="state_none">Nenhum salvo ainda</string>
+    <string name="state_delete">Excluir este estado?</string>
+    <string name="delete">Excluir</string>
+    <string name="state_deleted">Estado excluído</string>
+    <string name="state_not_deleted">O estado não foi excluído</string>
+    <string name="state_empty">vazia</string>
+    <string name="state_place">Posição %s</string>
+    <string name="state_backup">Backup</string>
+    <string name="state_backup_of">O que o último salvar substituiu, de %s</string>
+    <string name="state_places">Posições: %d</string>
+    <string name="state_how_many">Posições por jogo</string>
+    <string name="cancel">Cancelar</string>
     <string name="state_saving">Salvando o estado…</string>
     <string name="state_saved">Estado salvo</string>
     <string name="state_loading">Carregando o estado…</string>

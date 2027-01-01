@@ -49,7 +49,7 @@ import java.util.concurrent.TimeUnit;
  * BUTTON_L1+BUTTON_R1`, pauses, resumes and closes it. `-e at 14:BUTTON_A,24:DPAD_UP` presses these
  * keys of a gamepad once, each at its second, and nothing else. `rate` in the answer says how many
  * frames came in every second. `-e save_at 40` keeps the state of the game at that second, and `-e
- * load true` goes on from there. The phone must be awake, or that display is off too.
+ * load true` goes on from there; the states of the player stay as they are. The phone must be awake, or that display is off too.
  * Without `game` it only draws the list of games; with `-e keys <file> -e driver <file> -e folder
  * <path>` it first adds the files and picks the folder through the buttons, as on a new phone.
  * `-e press <text>` presses whatever starts with this text before the list is drawn, and with
@@ -132,7 +132,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         StringBuilder rate = new StringBuilder();
         long lastReceived = 0;
         long lastCount = start;
-        File state = emulator.stateOf(game);
+        File state = new States(getTargetContext(), game).ofCheck();
         boolean loads = Boolean.parseBoolean(arguments.getString("load", "false"));
         long saveAt = Long.parseLong(arguments.getString("save_at", "-1"));
         session.start(game, Boolean.parseBoolean(arguments.getString("docked", "false")),
@@ -154,7 +154,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
             if (saveAt >= 0 && secondsSince(start) >= saveAt) {
                 saveAt = -1;
                 long asked = SystemClock.elapsedRealtime();
-                emulator.saveState(state);
+                emulator.saveState(state, null);
                 report.putLong("state_ms", SystemClock.elapsedRealtime() - asked);
                 report.putLong("state_bytes", state.length());
             }

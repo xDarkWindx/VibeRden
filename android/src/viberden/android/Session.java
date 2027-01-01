@@ -95,14 +95,14 @@ final class Session {
      * end wait for it; a game that is paused already cannot be kept. `ended` is called from another
      * thread with what went wrong, or null.
      */
-    void saveState(File state, Consumer<String> ended) {
+    void saveState(File state, File backup, Consumer<String> ended) {
         synchronized (lock) {
             isSaving = true;
         }
         new Thread(() -> {
             String problem = null;
             try {
-                emulator.saveState(state);
+                emulator.saveState(state, backup);
             } catch (IOException e) {
                 problem = e.getMessage();
             }

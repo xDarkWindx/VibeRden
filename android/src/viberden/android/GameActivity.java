@@ -19,8 +19,6 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.nio.ByteBuffer;
-import java.text.DateFormat;
-import java.util.Date;
 
 /** The screen of a running game. */
 public final class GameActivity extends Activity implements Session.Listener {
@@ -41,15 +39,15 @@ public final class GameActivity extends Activity implements Session.Listener {
     private TextView fpsLine;
     private TextView leaveLine;
     private Emulator emulator;
-    private File state;
+    private States states;
     private Session session;
     private boolean isShown;
     private boolean isPlaying;
     private boolean isPaused;
     private boolean hidesPad;
     private boolean isSaving;
-    /** Whether the game goes on from its state once it has closed. */
-    private boolean loadsNext;
+    /** The state that the game goes on from once it has closed, or null. */
+    private File next;
     private boolean hasEnded;
 
     // Only the thread that receives the frames uses this.
@@ -84,8 +82,8 @@ public final class GameActivity extends Activity implements Session.Listener {
         menu.setTitle(getIntent().getStringExtra(TITLE), getString(R.string.system));
         pauseLine = menu.add(this::switchPause);
         padLine = menu.add(this::switchPad);
-        saveLine = menu.add(this::saveState);
-        loadLine = menu.add(this::loadState);
+        saveLine = menu.add(() -> states.chooseToSave(this::saveState, this::updateMenu));
+        loadLine = menu.add(() -> states.chooseToLoad(this::loadState, this::updateMenu));
         fpsLine = menu.add(() -> FpsView.choose(this, () -> {
             fps.place();
             updateMenu();
@@ -95,7 +93,7 @@ public final class GameActivity extends Activity implements Session.Listener {
         getWindow().setDecorFitsSystemWindows(false);
 
         emulator = new Emulator(this);
-        state = emulator.stateOf(getIntent().getStringExtra(GAME));
+        states = new States(this, getIntent().getStringExtra(GAME));
         play(null);
     }
 
@@ -111,7 +109,6 @@ public final class GameActivity extends Activity implements Session.Listener {
 
     private void updateMenu() {
         boolean isReady = isPlaying && !isSaving;
-        boolean hasState = state.isFile();
         menu.tell(pauseLine, isPaused ? R.drawable.menu_play : R.drawable.menu_pause,
             getString(isPaused ? R.string.go_on : R.string.pause), "", isReady);
         menu.tell(padLine, R.drawable.menu_pad,
@@ -122,11 +119,8 @@ public final class GameActivity extends Activity implements Session.Listener {
         menu.tell(fpsLine, R.drawable.menu_fps, getString(R.string.fps_title),
             FpsView.placeName(this), true);
         menu.tell(leaveLine, R.drawable.menu_leave, getString(R.string.leave_game), "", true);
-        menu.tell(loadLine, R.drawable.menu_load, getString(R.string.state_load), hasState
-            ? getString(R.string.state_of, DateFormat
-                .getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-                .format(new Date(state.lastModified())))
-            : getString(R.string.state_none), isReady && hasState);
+        menu.tell(loadLine, R.drawable.menu_load, getString(R.string.state_load),
+            states.describe(), isReady && !states.toLoad().isEmpty());
     }
 
     private void switchPause() {
@@ -143,13 +137,17 @@ public final class GameActivity extends Activity implements Session.Listener {
         updateMenu();
     }
 
-    private void saveState() {
+    private void saveState(File state) {
+        // The game may have ended while the player was choosing.
+        if (!isPlaying) {
+            return;
+        }
         isSaving = true;
         updateMenu();
         say(R.string.state_saving);
         Intent service = new Intent(this, SavingService.class);
         startService(service);
-        session.saveState(state, problem -> runOnUiThread(() -> {
+        session.saveState(state, states.backup(), problem -> runOnUiThread(() -> {
             stopService(service);
             isSaving = false;
             updateMenu();
@@ -165,8 +163,11 @@ public final class GameActivity extends Activity implements Session.Listener {
         }));
     }
 
-    private void loadState() {
-        loadsNext = true;
+    private void loadState(File state) {
+        if (!isPlaying) {
+            return;
+        }
+        next = state;
         close(R.string.state_loading);
     }
 
@@ -237,7 +238,7 @@ public final class GameActivity extends Activity implements Session.Listener {
             .setMessage(R.string.leave_text)
             .setNegativeButton(R.string.stay, null)
             .setPositiveButton(R.string.leave, (dialog, which) -> {
-                loadsNext = false;
+                next = null;
                 close(R.string.closing);
             })
             .show();
@@ -297,9 +298,10 @@ public final class GameActivity extends Activity implements Session.Listener {
         runOnUiThread(() -> {
             isPlaying = false;
             updateMenu();
-            if (loadsNext && !isDestroyed()) {
-                loadsNext = false;
-                play(state);
+            if (next != null && !isDestroyed()) {
+                File from = next;
+                next = null;
+                play(from);
                 return;
             }
             hasEnded = true;

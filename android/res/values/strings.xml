@@ -44,6 +44,17 @@
     <string name="state_load">Load state</string>
     <string name="state_of">Saved on %s</string>
     <string name="state_none">None saved yet</string>
+    <string name="state_delete">Delete this state?</string>
+    <string name="delete">Delete</string>
+    <string name="state_deleted">State deleted</string>
+    <string name="state_not_deleted">The state was not deleted</string>
+    <string name="state_empty">empty</string>
+    <string name="state_place">Place %s</string>
+    <string name="state_backup">Backup</string>
+    <string name="state_backup_of">What the last save replaced, from %s</string>
+    <string name="state_places">Places: %d</string>
+    <string name="state_how_many">Places for each game</string>
+    <string name="cancel">Cancel</string>
     <string name="state_saving">Saving the state…</string>
     <string name="state_saved">State saved</string>
     <string name="state_loading">Loading the state…</string>

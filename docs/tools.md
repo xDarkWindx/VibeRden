@@ -748,6 +748,8 @@ python android/build.py --driver <vulkan.so> --ffmpeg <pasta> --install
   `/sdcard/Android/data/viberden.android/files/games`.
 - **Menu da partida** (`SideMenu.java`): abre arrastando da borda esquerda ou com o botão voltar. Tem pausa, controle na tela,
   estado, FPS e fechar. O estado (§7) termina de ser gravado mesmo que o jogador saia do app na hora (`SavingService.java`).
+  As posições e o backup são os do PC; o número delas muda em "Salvar estado", e um toque longo numa exclui o arquivo
+  (`States.java`). O `SessionCheck` usa um arquivo próprio (`check.vrstate`).
 - "FPS" mostra, no canto escolhido, os quadros que chegam à tela por segundo e, se o jogo fizer mais, também os dele.
 - O log da última partida fica em `files/log.txt`. "Salvar log" o copia para a pasta Download, com o modelo do telefone e as
   mensagens que o Android guardou.

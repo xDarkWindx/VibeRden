@@ -42,7 +42,6 @@ final class Emulator {
     private final File importedDriver;
     private final File user;
     private final File sdCard;
-    private final File states;
     private final File temporary;
 
     Emulator(Context context) {
@@ -61,7 +60,6 @@ final class Emulator {
         importedDriver = new File(files, "driver/vulkan.so");
         user = new File(files, "user");
         sdCard = new File(files, "sd");
-        states = new File(files, "states");
         temporary = context.getCacheDir();
         for (File folder : new File[] {
             ownGames, library, user, sdCard, keys.getParentFile(), importedDriver.getParentFile(),
@@ -163,11 +161,6 @@ final class Emulator {
         return start(List.of("library-scan", "--keys", keys.getPath(), "--out", library.getPath()));
     }
 
-    /** Where the state of this game is kept. */
-    File stateOf(String game) {
-        return new File(states, new File(game).getName() + ".vrstate");
-    }
-
     /** @param state what the game goes on from, or null to start it */
     ProcessBuilder run(String game, int framePort, boolean docked, File state) {
         List<String> arguments = new ArrayList<>(List.of("run", game));
@@ -240,11 +233,15 @@ final class Emulator {
         command(method, "", 2000);
     }
 
-    /** Keeps the running game as it is now, in place of the state before. Ends when it is written. */
-    void saveState(File state) throws IOException {
-        Files.createDirectories(states.toPath());
+    /**
+     * Keeps the running game as it is now in `state`. What was there becomes `backup`, or is gone if
+     * that is null. Ends when it is written.
+     */
+    void saveState(File state, File backup) throws IOException {
         String path = JSONObject.quote(state.getPath());
-        command("save_state", ",\"params\":{\"path\":" + path + "}", 60_000);
+        String kept = backup == null ? ""
+            : ",\"backup\":" + JSONObject.quote(backup.getPath());
+        command("save_state", ",\"params\":{\"path\":" + path + kept + "}", 60_000);
     }
 
     private void command(String method, String more, int patienceMs) throws IOException {

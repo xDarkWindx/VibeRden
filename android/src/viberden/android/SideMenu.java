@@ -35,6 +35,8 @@ final class SideMenu extends FrameLayout {
     /** From this speed on, in dp per second, the direction counts and not how far it went. */
     private static final int FLING = 400;
     private static final int SLIDE_MS = 180;
+    /** Of what stands below the text of a line, against that text. */
+    static final float NOTE_SIZE = 0.75f;
 
     private final float dp;
     private final int slop;
@@ -101,7 +103,7 @@ final class SideMenu extends FrameLayout {
         head.setTextSize(24);
         head.setTextColor(getContext().getColor(R.color.text));
         head.setPadding(px(24), 0, px(20), px(12));
-        head.setText(withNote(title, note, 0.6f));
+        head.setText(withNote(getContext(), title, note, 0.6f));
         lines.addView(head, 0);
     }
 
@@ -129,19 +131,20 @@ final class SideMenu extends FrameLayout {
     /** What a line shows, and whether it can be chosen. */
     void tell(TextView line, int icon, String text, String note, boolean isEnabled) {
         line.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0);
-        line.setText(withNote(text, note, 0.75f));
+        line.setText(withNote(getContext(), text, note, NOTE_SIZE));
         line.setEnabled(isEnabled);
         line.setAlpha(isEnabled ? 1 : 0.4f);
     }
 
-    private CharSequence withNote(String text, String note, float size) {
+    /** `text` and below it the `note`, which is that much smaller. */
+    static CharSequence withNote(Context context, String text, String note, float size) {
         SpannableStringBuilder all = new SpannableStringBuilder(text);
         if (!note.isEmpty()) {
             int start = all.append('\n').length();
             all.append(note);
             all.setSpan(new RelativeSizeSpan(size), start, all.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            all.setSpan(new ForegroundColorSpan(getContext().getColor(R.color.text_dim)), start,
+            all.setSpan(new ForegroundColorSpan(context.getColor(R.color.text_dim)), start,
                 all.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         return all;

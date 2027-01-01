@@ -4323,17 +4323,94 @@ impl SsboContentCache {
                 let region_ok = !entry.region_epochs.is_empty()
                     && entry.region_epochs.is_valid_or_settle(bus);
                 if !region_ok {
-                    // Rescues false 2 MiB region collisions on small-to-medium RO windows without
-                    // falling back to `fetch_stage_ssbos`.
-                    let stamps_ok = entry.page_stamps.len() <= 64
-                        && bus.validate_gpu_page_epochs(&entry.page_stamps);
+                    // Rescues false 2 MiB region collisions on small-to-medium RO windows, or
+                    // isolated dirty 64 KiB subregions on large 16 MiB windows whose dirty check
+                    // proves zero modified non-hot/non-self-written pages, without falling back
+                    // to `get_or_probe_window` (`SSBO_P_PATCH` / `SSBO_P_DIRTY_REF`).
+                    let stamps_ok = if entry.page_stamps.len() <= 64 {
+                        if bus.validate_gpu_page_epochs(&entry.page_stamps) {
+                            entry.region_epochs =
+                                ArmedRegionEpochs::capture(bus, &entry.page_stamps);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if !entry.region_epochs.is_empty()
+                        && entry.left_out.is_empty()
+                        && entry.gpu_invalidated_pages.is_empty()
+                    {
+                        self.scratch_dirty_regs.clear();
+                        self.scratch_dirty_updates.clear();
+                        self.scratch_dirty_sub_updates.clear();
+                        let dirty_scope = entry.region_epochs.collect_dirty_scope_with_updates(
+                            bus,
+                            &mut self.scratch_dirty_regs,
+                            &mut self.scratch_dirty_updates,
+                            &mut self.scratch_dirty_sub_updates,
+                        );
+                        let can_scan_inline = match dirty_scope {
+                            Some(DirtyEpochScope::SubRegions) => self.scratch_dirty_regs.len() <= 16,
+                            Some(DirtyEpochScope::Regions) => self.scratch_dirty_regs.len() <= 2,
+                            None => false,
+                        };
+                        if can_scan_inline {
+                            self.scratch_dirty_pages.clear();
+                            let found_ok = match dirty_scope {
+                                Some(_) if self.scratch_dirty_regs.is_empty() => true,
+                                Some(DirtyEpochScope::SubRegions) => {
+                                    bus.find_dirty_gpu_pages_in_subregions(
+                                        &entry.page_stamps,
+                                        &self.scratch_dirty_regs,
+                                        &mut self.scratch_dirty_pages,
+                                    )
+                                }
+                                Some(DirtyEpochScope::Regions) => find_dirty_pages_in_regions(
+                                    &*bus,
+                                    &entry.page_stamps,
+                                    &self.scratch_dirty_regs,
+                                    &mut self.scratch_dirty_pages,
+                                ),
+                                None => false,
+                            };
+                            if found_ok {
+                                if !self.scratch_dirty_pages.is_empty()
+                                    && !entry.hot_pages.is_empty()
+                                {
+                                    self.scratch_dirty_pages.retain(|p| !entry.is_hot_page(*p));
+                                }
+                                if entry.gpu_dirty
+                                    && !self.scratch_dirty_pages.is_empty()
+                                    && !entry.gpu_written_pages.is_empty()
+                                {
+                                    self.scratch_dirty_pages
+                                        .retain(|p| !entry.gpu_written_pages.contains(p));
+                                }
+                                if self.scratch_dirty_pages.is_empty() {
+                                    entry.region_epochs.settle(
+                                        None,
+                                        true,
+                                        &self.scratch_dirty_updates,
+                                        &self.scratch_dirty_sub_updates,
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
                     if !stamps_ok {
                         if count_draw_misses {
                             DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
                         }
                         return None;
                     }
-                    entry.region_epochs = ArmedRegionEpochs::capture(bus, &entry.page_stamps);
                 }
                 entry.armed_invalidation_epoch = Some(armed);
             }
@@ -4359,11 +4436,23 @@ impl SsboContentCache {
             }
             let surf_ok = dirty_surfaces.is_none_or(|s| {
                 let g = s.generation();
-                g == entry.hot_surfaces_checked_gen
-                    || (!s.may_overlap_pa_bounds(entry.hot_phys_min, entry.hot_phys_max) && {
-                        entry.hot_surfaces_checked_gen = g;
-                        true
-                    })
+                if g == entry.hot_surfaces_checked_gen {
+                    return true;
+                }
+                let disjoint = !s.may_overlap_pa_bounds(entry.hot_phys_min, entry.hot_phys_max)
+                    || (entry.hot_pages.len() <= 128
+                        && !entry.hot_pages.iter().any(|hp| {
+                            s.may_overlap_pa_bounds(
+                                hp.phys_addr,
+                                hp.phys_addr.saturating_add(hp.len as u64),
+                            )
+                        }));
+                if disjoint {
+                    entry.hot_surfaces_checked_gen = g;
+                    true
+                } else {
+                    false
+                }
             });
             let inl = entry.hot_inline_hit_gen == self.hot_inline_hit_gen;
             let ni_global_ok = inl
@@ -5111,16 +5200,15 @@ impl SsboContentCache {
                 } else {
                     SSBO_SELF_MARK_FAIL_PRE.fetch_add(1, Ordering::Relaxed);
                 }
-                let changed = stamps_updated
-                    || regs_updated
-                    || entry.armed_invalidation_epoch != prev_armed_ep;
-                if changed {
-                    if !removed_any_hot {
+                let meta_changed =
+                    stamps_updated || entry.armed_invalidation_epoch != prev_armed_ep;
+                if meta_changed || regs_updated {
+                    if meta_changed && !removed_any_hot {
                         entry.bump_meta_header_rev();
                     }
                     self.bump_refresh_gen();
                 }
-                (changed || removed_any_hot, removed_any_hot)
+                (meta_changed || removed_any_hot, removed_any_hot)
             } else if !non_hot_partials_ok {
                 SSBO_SELF_MARK_FAIL_PART.fetch_add(1, Ordering::Relaxed);
                 if stamps_updated {
@@ -6262,25 +6350,6 @@ impl SsboContentCache {
                     }
                 }
                 entry.last_validated_fast = (0, None, None, None, None, 0, 0);
-                if landed_regions.is_empty() {
-                    entry.region_epochs = ArmedRegionEpochs::NONE;
-                } else if !landed_pages.is_empty() {
-                    // `landed_pages` is sorted ascending, so shifted subregion indices are
-                    // non-decreasing and O(1) dedup against `last()` avoids O(N^2) scans.
-                    let mut landed_subs: Vec<usize> = Vec::new();
-                    for &pg in &landed_pages {
-                        if let Ok(sub) = usize::try_from(
-                            pg.get() >> viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT,
-                        ) && landed_subs.last() != Some(&sub)
-                        {
-                            landed_subs.push(sub);
-                        }
-                    }
-                    entry.region_epochs.invalidate_subregions(&landed_subs);
-                } else {
-                    entry.region_epochs.invalidate_regions(&landed_regions);
-                }
-                entry.armed_invalidation_epoch = None;
                 // When the host atomically re-armed newly unowned landed pages to RO inside
                 // `commit_ssbo_producer_landing_batch_with_rearm` and `entry.bytes` is not
                 // retained, any non-hot page whose stamp still equals `pre_ep` had zero
@@ -6304,6 +6373,34 @@ impl SsboContentCache {
                         rearmed_clean_pages.sort_unstable();
                     }
                 }
+                if landed_regions.is_empty() {
+                    entry.region_epochs = ArmedRegionEpochs::NONE;
+                } else if !landed_pages.is_empty() {
+                    // Only invalidate subregions containing landed pages that were NOT cleanly
+                    // re-armed into `entry.page_stamps` above. `landed_pages` is sorted ascending,
+                    // so shifted subregion indices are non-decreasing and O(1) dedup against
+                    // `last()` avoids O(N^2) scans.
+                    let mut landed_subs: Vec<usize> = Vec::new();
+                    for &pg in &landed_pages {
+                        if !rearmed_clean_pages.is_empty()
+                            && rearmed_clean_pages.binary_search(&pg).is_ok()
+                        {
+                            continue;
+                        }
+                        if let Ok(sub) = usize::try_from(
+                            pg.get() >> viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT,
+                        ) && landed_subs.last() != Some(&sub)
+                        {
+                            landed_subs.push(sub);
+                        }
+                    }
+                    if !landed_subs.is_empty() {
+                        entry.region_epochs.invalidate_subregions(&landed_subs);
+                    }
+                } else {
+                    entry.region_epochs.invalidate_regions(&landed_regions);
+                }
+                entry.armed_invalidation_epoch = None;
                 for &pg in &landed_pages {
                     if !rearmed_clean_pages.is_empty()
                         && rearmed_clean_pages.binary_search(&pg).is_ok()

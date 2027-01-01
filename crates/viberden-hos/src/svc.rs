@@ -31,12 +31,17 @@ use crate::page_table::{
 use crate::published_table::{MappingChangeBatch, PublishedPageTable, VaMappingUpdate};
 use crate::result::ResultCode;
 use crate::scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
+use crate::services::FramesShown;
 use crate::user_mutex::{
     ArbitrateLockRequest, ArbitrationType, HANDLE_WAIT_MASK, SignalType, UserWordMemory,
     WaitForAddressParams, WaitProcessWideKeyParams, arbitrate_lock_with_owner, arbitrate_unlock,
     signal_process_wide_key_with_handles, signal_to_address, wait_for_address,
     wait_process_wide_key_atomic,
 };
+
+mod reply_delay;
+
+use reply_delay::FrameWait;
 
 /// Bounded maximum number of recorded `svcBreak` events retained by [`KernelState`].
 pub const MAX_BREAK_EVENTS: usize = 64;
@@ -1094,6 +1099,13 @@ pub struct KernelState {
     mapped_transfer_memories: BTreeMap<KernelObjectHandle, GuestVAddr>,
     pending_reclaim_batches: Vec<MappingChangeBatch>,
     pending_reply_tick: Option<u64>,
+    #[state(skip, reason = "no call is in the middle when the state is saved")]
+    pending_reply_frame: Option<(u64, FramesShown)>,
+    #[state(
+        skip,
+        reason = "the services show their frames before the state is saved"
+    )]
+    frame_waits: Vec<FrameWait>,
 }
 
 impl KernelState {
@@ -1138,6 +1150,8 @@ impl KernelState {
             mapped_transfer_memories: BTreeMap::new(),
             pending_reclaim_batches: Vec::new(),
             pending_reply_tick: None,
+            pending_reply_frame: None,
+            frame_waits: Vec::new(),
         })
     }
 
@@ -1521,29 +1535,6 @@ impl KernelState {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    /// Makes the caller of the IPC request being handled see its reply only at `tick`.
-    pub const fn delay_reply_until(&mut self, tick: u64) {
-        self.pending_reply_tick = Some(tick);
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn pending_reply_tick(&self) -> Option<u64> {
-        self.pending_reply_tick
-    }
-
-    /// Puts `caller` to sleep if the request just handled asked for a later reply.
-    pub(crate) fn apply_reply_delay(&mut self, caller: KernelObjectHandle) {
-        if let Some(tick) = self.pending_reply_tick.take()
-            && tick > self.system_tick
-            && let Err(rc) = self
-                .scheduler
-                .sleep_thread_until(&mut self.objects, caller, tick)
-        {
-            self.debug_log
-                .push(format!("delayed IPC reply dropped: {rc:?}"));
-        }
     }
 
     /// Drains any [`MappingChangeBatch`]es produced by IPC/service page-table mutations (such as

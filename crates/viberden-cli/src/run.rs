@@ -27887,7 +27887,7 @@ fn install_vi_present_hook(
         let syncpoint_notify = nvdrv_state.lock().ok().map(|nv| nv.syncpoint_notify());
         let queue_handle = direct_present.clone();
         if let Ok(mut vi_guard) = vi_state.lock() {
-            let (present_completed_frame, present_sync) = vi_guard.set_async_present_mode(true);
+            let present_completed_frame = vi_guard.set_async_present_mode(true);
             let (tx, rx) = std::sync::mpsc::sync_channel::<PresentQueueJob>(4);
             let worker_notify = syncpoint_notify.clone();
             let spawn_res = std::thread::Builder::new()
@@ -27913,12 +27913,6 @@ fn install_vi_present_hook(
                         drop(job.on_its_way);
                         let completed_frame = job.info.frame_number;
                         present_completed_frame.store(completed_frame, Ordering::Release);
-                        if let Ok(mut guard) = present_sync.0.lock() {
-                            if *guard < completed_frame {
-                                *guard = completed_frame;
-                            }
-                            present_sync.1.notify_all();
-                        }
                         if let Some(ref notify) = worker_notify {
                             notify.end_in_flight();
                             notify.bump_and_notify();

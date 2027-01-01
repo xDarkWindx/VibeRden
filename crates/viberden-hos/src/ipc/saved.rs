@@ -6,14 +6,19 @@
 //! finds the same parts ([`viberden_state::SaveShared`]).
 
 use std::ops::ControlFlow;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 
 use super::{IpcRouter, RefCountedHandler, ServiceHandler};
-use crate::services::ServiceSet;
 use crate::services::fsp_srv::FileSystemProxy;
 use crate::services::stubs::DECLARED_SERVICES;
 use crate::services::vi::PREPOPULATED_DISPLAYS;
+use crate::services::{ServiceSet, deadline_after};
+
+/// Longest wait for the frames on their way to the screen.
+const FRAMES_LIMIT: Duration = Duration::from_secs(5);
 
 /// Puts the service in the save state. Belongs into its `impl ServiceHandler`, and the type into
 /// the list of [`load_service`]. Without it a session that has one open cannot be saved, and the
@@ -331,12 +336,36 @@ impl IpcRouter {
 
     /// Has every service stop, or go on with, what it does beside the calls of the guest.
     pub fn stand_still(&self, still: bool) {
+        if still {
+            self.finish_frames();
+        }
         let _ = self.handlers.try_for_each(|_, entry| {
             if let Some(handler) = &entry.handler {
                 handler.stand_still(still);
             }
             ControlFlow::<()>::Continue(())
         });
+    }
+
+    /// Waits for the thread that shows the frames. Nothing in the file says that a thread of the guest
+    /// waits for one of them, and the program that loads it has none to show.
+    fn finish_frames(&self) {
+        let (Some(vi), Some(notify)) = (&self.vi_state, &self.nvdrv_syncpoint_notify) else {
+            return;
+        };
+        let (shown, last) = {
+            let vi = vi.lock().unwrap_or_else(PoisonError::into_inner);
+            (vi.frames_shown(), vi.total_queued_frames())
+        };
+        let deadline = deadline_after(FRAMES_LIMIT);
+        loop {
+            let seen = notify.generation();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if shown.has(last) || left.is_zero() {
+                return;
+            }
+            notify.wait_for_change(seen, Some(left));
+        }
     }
 
     /// Replaces the services of a session that has not run yet by those in the file.

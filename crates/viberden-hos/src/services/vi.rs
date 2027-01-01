@@ -16,8 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 
 use viberden_types::KernelObjectHandle;
 
@@ -1385,9 +1384,34 @@ pub struct ViState {
     last_native_frame: Option<PresentedFrameInfo>,
     async_present_active: Arc<AtomicBool>,
     present_completed_frame: Arc<AtomicU64>,
-    #[state(skip, reason = "the window of the program")]
-    present_sync: Arc<(Mutex<u64>, Condvar)>,
     vi2_slot_diag: Arc<Vi2SlotDiagAtomics>,
+}
+
+/// How far the program is with the frames that a thread of it shows beside the guest.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FramesShown {
+    beside_the_guest: Arc<AtomicBool>,
+    last: Arc<AtomicU64>,
+}
+
+impl FramesShown {
+    /// Whether the program does not read the memory of `frame` any more.
+    pub(crate) fn has(&self, frame: u64) -> bool {
+        !self.beside_the_guest.load(Ordering::Acquire) || self.last.load(Ordering::Acquire) >= frame
+    }
+}
+
+/// What a binder transaction gives the guest, and when.
+#[derive(Debug)]
+pub struct BinderReply {
+    /// The parcel.
+    pub parcel: Vec<u8>,
+    /// The status that is also in the parcel.
+    pub status: BinderStatus,
+    /// The guest must not see the reply before this tick: the buffer it got is on screen until then.
+    pub not_before: Option<u64>,
+    /// Nor before the program is done with this frame, which was the last one in that buffer.
+    pub after_frame: Option<u64>,
 }
 
 impl Default for ViState {
@@ -1428,7 +1452,6 @@ impl ViState {
             last_native_frame: None,
             async_present_active: Arc::new(AtomicBool::new(false)),
             present_completed_frame: Arc::new(AtomicU64::new(0)),
-            present_sync: Arc::new((Mutex::new(0), Condvar::new())),
             vi2_slot_diag: Arc::new(Vi2SlotDiagAtomics::default()),
         }
     }
@@ -1474,30 +1497,24 @@ impl ViState {
     }
 
     /// Enables or disables async `PresentQueue` slot-release backpressure, returning the shared
-    /// completion counter and condvar signaled by the compositor/presenter thread after each frame
-    /// finishes reading or presenting its backing framebuffer.
-    pub fn set_async_present_mode(
-        &mut self,
-        active: bool,
-    ) -> (Arc<AtomicU64>, Arc<(Mutex<u64>, Condvar)>) {
+    /// counter that the compositor/presenter thread advances after it finishes reading or presenting
+    /// the backing framebuffer of a frame. It then wakes the machine with
+    /// [`SyncpointNotify::bump_and_notify`](super::nvdrv::SyncpointNotify::bump_and_notify).
+    pub fn set_async_present_mode(&mut self, active: bool) -> Arc<AtomicU64> {
         if active {
-            let cur = self.total_queued_frames;
-            self.present_completed_frame.store(cur, Ordering::Release);
-            if let Ok(mut guard) = self.present_sync.0.lock() {
-                *guard = cur;
-            }
-            self.async_present_active.store(true, Ordering::Release);
-        } else {
-            self.async_present_active.store(false, Ordering::Release);
-            if let Ok(mut guard) = self.present_sync.0.lock() {
-                *guard = u64::MAX;
-                self.present_sync.1.notify_all();
-            }
+            self.present_completed_frame
+                .store(self.total_queued_frames, Ordering::Release);
         }
-        (
-            Arc::clone(&self.present_completed_frame),
-            Arc::clone(&self.present_sync),
-        )
+        self.async_present_active.store(active, Ordering::Release);
+        Arc::clone(&self.present_completed_frame)
+    }
+
+    /// The frames that the program is done with, for who has no lock on `self`.
+    pub(crate) fn frames_shown(&self) -> FramesShown {
+        FramesShown {
+            beside_the_guest: Arc::clone(&self.async_present_active),
+            last: Arc::clone(&self.present_completed_frame),
+        }
     }
 
     /// Returns lock-free handles `(async_present_active, present_completed_frame)` used by Switch 2
@@ -1519,33 +1536,6 @@ impl ViState {
     #[must_use]
     pub fn vi2_slot_diag_snapshot(&self) -> Vi2SlotDiagSnapshot {
         self.vi2_slot_diag.snapshot()
-    }
-
-    fn wait_for_present_frame(&self, frame_number: u64) {
-        if frame_number == 0
-            || !self.async_present_active.load(Ordering::Acquire)
-            || self.present_completed_frame.load(Ordering::Acquire) >= frame_number
-        {
-            return;
-        }
-        let deadline = super::deadline_after(Duration::from_secs(5));
-        let (lock, cvar) = &*self.present_sync;
-        let Ok(mut guard) = lock.lock() else {
-            return;
-        };
-        while self.async_present_active.load(Ordering::Acquire)
-            && self.present_completed_frame.load(Ordering::Acquire) < frame_number
-        {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let rem = deadline.saturating_duration_since(now);
-            let Ok((next_guard, _)) = cvar.wait_timeout(guard, rem) else {
-                break;
-            };
-            guard = next_guard;
-        }
     }
 
     /// Presents a Switch 2 native `IVi2Session` frame directly through `ViState`, incrementing
@@ -1794,27 +1784,24 @@ impl ViState {
         parcel_data: &[u8],
     ) -> Option<(Vec<u8>, BinderStatus)> {
         self.transact_binder_at(binder_id, code, parcel_data, 0)
-            .map(|(reply, status, _)| (reply, status))
+            .map(|reply| (reply.parcel, reply.status))
     }
 
     /// Dispatches a binder parcel transaction on `binder_id`, updating `total_queued_frames`
     /// whenever a frame is queued.
-    ///
-    /// Also returns the tick before which the guest must not see the reply: the buffer it got is on
-    /// screen until then.
     pub fn transact_binder_at(
         &mut self,
         binder_id: i32,
         code: u32,
         parcel_data: &[u8],
         now_tick: u64,
-    ) -> Option<(Vec<u8>, BinderStatus, Option<u64>)> {
+    ) -> Option<BinderReply> {
         let binder = self.binders.get_mut(&binder_id)?;
         binder.now_tick = now_tick;
         let before = binder.queued_frames();
-        let (reply, status) = binder.transact_with_status(code, parcel_data);
-        let ready_tick = binder.dequeue_ready_tick.take();
-        let wait_present_frame = binder.last_dequeued_global_frame.take();
+        let (parcel, status) = binder.transact_with_status(code, parcel_data);
+        let not_before = binder.dequeue_ready_tick.take();
+        let after_frame = binder.last_dequeued_global_frame.take();
         let delta = binder.queued_frames().saturating_sub(before);
         let presented_info = binder.last_presented_frame_info();
         self.total_queued_frames = self.total_queued_frames.saturating_add(delta);
@@ -1837,10 +1824,12 @@ impl ViState {
                 (hook.0)(info);
             }
         }
-        if let Some(req_frame) = wait_present_frame {
-            self.wait_for_present_frame(req_frame);
-        }
-        Some((reply, status, ready_tick))
+        Some(BinderReply {
+            parcel,
+            status,
+            not_before,
+            after_frame,
+        })
     }
 
     /// Registers a display `VSync` event handle for periodic 60 Hz signaling, arming the first
@@ -2890,21 +2879,25 @@ impl HosBinderDriver {
         };
 
         let now_tick = ctx.as_ref().map_or(0, |ctx| ctx.system_tick());
-        let (reply, status, ready_tick) = {
+        let (out, shown) = {
             let Ok(mut guard) = self.state.lock() else {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
             };
             let Some(out) = guard.transact_binder_at(binder_id, code, in_parcel, now_tick) else {
                 return IpcResponse::ok();
             };
-            out
+            (out, guard.frames_shown())
         };
+        let reply = out.parcel;
         if let Some(ctx) = ctx {
-            if status == BinderStatus::InvalidOperation {
+            if out.status == BinderStatus::InvalidOperation {
                 ctx.record_binder_unimplemented(code, req);
             }
-            if let Some(tick) = ready_tick {
+            if let Some(tick) = out.not_before {
                 ctx.delay_reply_until(tick);
+            }
+            if let Some(frame) = out.after_frame {
+                ctx.delay_reply_until_shown(frame, shown);
             }
         }
 
@@ -3113,9 +3106,10 @@ mod tests {
     use super::*;
     use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
     use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::kernel_objects::ThreadState;
     use crate::services::test_harness::{
         BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, MockGuestMem, build_cmif_req, make_kernel,
-        open_direct_session, resolve_move_session, send_cmif,
+        open_direct_session, resolve_move_session, send_cmif, start_thread,
     };
 
     /// Builds an Android `InputParcel` carrying an ASCII interface token (`"android.gui.IGraphicBufferProducer"`)
@@ -5387,6 +5381,101 @@ mod tests {
         // Reclaiming display session unregisters the vsync event and clears next_vsync_tick.
         router.reclaim_session(&mut kernel, disp_sess);
         assert_eq!(state.lock().expect("lock").next_vsync_tick(0), None);
+    }
+
+    #[test]
+    fn a_thread_that_wants_a_buffer_which_is_still_read_sleeps_alone() {
+        let set = crate::services::ServiceSet::new();
+        let mut router = IpcRouter::new().unwrap();
+        router.attach_service_set(&set);
+        let vi_state = set.vi_state();
+        let (binder_id, last_shown) = {
+            let mut vi = vi_state.lock().unwrap();
+            let (_, binder_id) = vi.create_stray_layer(DEFAULT_DISPLAY_ID).unwrap();
+            (binder_id, vi.set_async_present_mode(true))
+        };
+        let driver = move || Box::new(HosBinderDriver::new("vi:m", Arc::clone(&vi_state))) as _;
+        (router.registry_mut().register("binder", driver)).unwrap();
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let thread = start_thread(&mut kernel, caller);
+        let (_, session) = open_direct_session(&mut kernel, &mut router, "binder");
+        let mut mem = MockGuestMem::new();
+        let mut call =
+            |router: &mut IpcRouter, kernel: &mut KernelState, code: u32, body: &[u8]| {
+                let parcel = build_input_parcel(body);
+                mem.write_raw(BUF_A0_VA, &parcel);
+                let desc = |size: usize, address| BufferDescriptorABW {
+                    size: u64::try_from(size).unwrap(),
+                    address,
+                    flags: 0,
+                };
+                let (a, b) = (desc(parcel.len(), BUF_A0_VA), desc(0x100, BUF_B0_VA));
+                let raw = [binder_id.to_le_bytes(), code.to_le_bytes(), [0; 4]].concat();
+                let request = build_cmif_req(false, &[], &[], &[a], &[b], &[], 0, &raw);
+                let resp = send_cmif(router, kernel, thread, session, &mut mem, &request);
+                assert_eq!(resp.result, ResultCode::SUCCESS);
+                kernel.apply_reply_delay(thread);
+                read_i32_le(&mem.read_raw(BUF_B0_VA, 20), PARCEL_HEADER_SIZE).unwrap()
+            };
+        let state = |kernel: &KernelState| {
+            let object = kernel.objects().get(thread).unwrap();
+            crate::kernel_objects::KObject::as_thread(object)
+                .unwrap()
+                .state
+        };
+        let dequeue = [0_u32, 1280, 720, 1, 0].map(u32::to_le_bytes).concat();
+        for frame in 0..2 {
+            let slot = call(&mut router, &mut kernel, 3, &dequeue);
+            assert_eq!((slot, state(&kernel)), (frame, ThreadState::Running));
+            call(&mut router, &mut kernel, 1, &slot.to_le_bytes());
+            let queue = [&slot.to_le_bytes()[..], &build_queue_buffer_input(1, 0)].concat();
+            call(&mut router, &mut kernel, 7, &queue);
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(call(&mut router, &mut kernel, 3, &dequeue), 0);
+        assert!(started.elapsed().as_secs() < 4, "the service waited itself");
+        // Long after the buffer left the screen, but the program still reads it.
+        let _ = kernel.set_system_tick(u64::from(kernel.platform().cntfrq_hz));
+        let now = kernel.system_tick();
+        router.advance_periodic_events(now, &mut kernel);
+        assert_eq!(state(&kernel), ThreadState::Sleeping);
+        last_shown.store(1, Ordering::Release);
+        router.advance_periodic_events(now, &mut kernel);
+        assert_eq!(state(&kernel), ThreadState::Running);
+    }
+
+    #[test]
+    fn a_session_stands_still_once_its_last_frame_was_shown() {
+        let set = crate::services::ServiceSet::new();
+        let mut router = IpcRouter::new().unwrap();
+        router.attach_service_set(&set);
+        let last_shown = {
+            let vi_state = set.vi_state();
+            let mut vi = vi_state.lock().unwrap();
+            let (_, binder_id) = vi.create_stray_layer(DEFAULT_DISPLAY_ID).unwrap();
+            let last_shown = vi.set_async_present_mode(true);
+            let slot = 0_i32.to_le_bytes();
+            let dequeue = [0_u32, 1280, 720, 1, 0].map(u32::to_le_bytes).concat();
+            let queue = [&slot[..], &build_queue_buffer_input(1, 0)].concat();
+            for (code, body) in [(3, dequeue), (1, slot.to_vec()), (7, queue)] {
+                let parcel = build_input_parcel(&body);
+                vi.transact_binder(binder_id, code, &parcel).unwrap();
+            }
+            assert_eq!(vi.total_queued_frames(), 1);
+            last_shown
+        };
+        let notify = set.nvdrv_state().lock().unwrap().syncpoint_notify();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                last_shown.store(1, Ordering::Release);
+                notify.bump_and_notify();
+            });
+            let started = std::time::Instant::now();
+            router.stand_still(true);
+            assert_eq!(last_shown.load(Ordering::Acquire), 1);
+            assert!(started.elapsed().as_secs() < 4, "it waited for the limit");
+        });
     }
 
     #[test]

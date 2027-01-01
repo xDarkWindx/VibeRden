@@ -567,6 +567,29 @@ impl KernelScheduler {
         Ok(())
     }
 
+    /// Has a sleeping thread wake at guest tick `wake_tick`, at once if that is over. A thread that
+    /// does not sleep (any more) stays as it is.
+    pub(crate) fn wake_sleeper_at(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+        wake_tick: u64,
+    ) {
+        let Ok(thread) = get_thread_mut(objects, handle) else {
+            return;
+        };
+        if thread.state != ThreadState::Sleeping {
+            return;
+        }
+        self.untrack_timed_waiter(handle);
+        if wake_tick > self.last_tick {
+            thread.wake_tick = Some(wake_tick);
+            self.track_timed_waiter(handle, wake_tick);
+        } else {
+            let _ = self.wake_thread(objects, handle, ResultCode::SUCCESS);
+        }
+    }
+
     /// Advances virtual kernel time to `now_tick`, waking expired sleepers and timed waiters, and
     /// ending any active IPC core loan that has exceeded the 1 ms cap.
     ///

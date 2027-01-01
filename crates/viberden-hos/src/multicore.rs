@@ -450,6 +450,23 @@ fn lock_shared_measured<'a, T>(
     }
 }
 
+/// Runs `step` without the kernel, so that the other cores get on with their calls meanwhile. How
+/// late the reply to the request of this core is to come waits here: in the kernel, the next request
+/// of another core would get it.
+fn without_the_kernel<'a, S, R>(
+    (shared, bucket): (&'a Mutex<S>, &LockBucketAtomics),
+    mut st: MutexGuard<'a, S>,
+    kernel: impl Fn(&mut S) -> &mut KernelState,
+    step: impl FnOnce() -> R,
+) -> (MutexGuard<'a, S>, R) {
+    let reply_delay = kernel(&mut st).take_reply_delay();
+    drop(st);
+    let result = step();
+    let mut st = lock_shared_measured(shared, bucket);
+    kernel(&mut st).put_reply_delay(reply_delay);
+    (st, result)
+}
+
 struct SharedMultiCoreState<P, I, H> {
     kernel: KernelState,
     publisher: P,
@@ -2001,8 +2018,7 @@ fn run_core_worker<C, E, P, I, H>(
                                         ) {
                                             wakes.wake(&mut st);
                                         }
-                                        drop(st);
-                                        let step3_outcome =
+                                        let step3 = || {
                                             if let Some(core_mem) = env.unlocked_ipc_memory() {
                                                 execute_step3_unlocked(
                                                     msg_va,
@@ -2016,8 +2032,15 @@ fn run_core_worker<C, E, P, I, H>(
                                                     storage_write_bytes: None,
                                                     partial_write_fault: false,
                                                 }
-                                            };
-                                        st = lock_shared_measured(shared, &lock_metrics.svc);
+                                            }
+                                        };
+                                        let step3_outcome;
+                                        (st, step3_outcome) = without_the_kernel(
+                                            (shared, &lock_metrics.svc),
+                                            st,
+                                            |st| &mut st.kernel,
+                                            step3,
+                                        );
                                         before_svc = st.snapshot_running_cores();
                                         let state = &mut *st;
                                         state.ipc.finish_unlocked_sync_request(
@@ -2590,6 +2613,24 @@ mod tests {
         let paced_50 = SharedGuestClock::new_paced(31_250_000, 0, Some(50));
         assert!(paced_50.is_real_time_paced());
         assert_eq!(paced_50.effective_ticks_per_sec(), 15_625_000);
+    }
+
+    #[test]
+    fn how_late_a_reply_comes_is_nothing_to_the_request_of_another_core() {
+        let facts = viberden_hw_spec::PlatformFacts::SWITCH1;
+        let (mut kernel, _) = crate::services::test_harness::make_kernel(facts);
+        kernel.delay_reply_until(1_000);
+        let shared = Mutex::new(kernel);
+        let metrics = SharedLockMetrics::default();
+        let st = shared.lock().unwrap();
+        let (st, seen_by_other) = without_the_kernel(
+            (&shared, &metrics.svc),
+            st,
+            |kernel| kernel,
+            || shared.try_lock().unwrap().pending_reply_tick(),
+        );
+        assert_eq!(seen_by_other, None);
+        assert_eq!(st.pending_reply_tick(), Some(1_000));
     }
 
     #[test]

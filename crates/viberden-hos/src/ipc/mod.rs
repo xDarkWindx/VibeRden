@@ -36,7 +36,7 @@ use crate::services::ro::PendingRoOp;
 use crate::services::romfs::VirtualStorage;
 use crate::services::sd_fs::{MemorySdFs, SdFileId, VirtualSdFs};
 use crate::services::time::{SessionClock, SystemClockState, TIME_SHARED_MEMORY_SIZE};
-use crate::services::{AppletState, AudioPcmSink, AudioState};
+use crate::services::{AppletState, AudioPcmSink, AudioState, FramesShown};
 use crate::services::{
     NvDrvState, ServiceSet, ViState,
     graphics_supervisor::{PendingVideo, VideoWait, ready_native_waits},
@@ -1132,6 +1132,11 @@ impl IpcContext<'_> {
     /// Delivers the reply of the current request only at guest tick `tick`.
     pub const fn delay_reply_until(&mut self, tick: u64) {
         self.kernel.delay_reply_until(tick);
+    }
+
+    /// Delivers the reply of the current request only once the program is done with `frame`.
+    pub(crate) fn delay_reply_until_shown(&mut self, frame: u64, shown: FramesShown) {
+        self.kernel.delay_reply_until_shown(frame, shown);
     }
 
     /// Returns the monotonic guest system tick (`CNTPCT_EL0`).
@@ -4727,6 +4732,7 @@ impl IpcBridge for IpcRouter {
     }
 
     fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
+        kernel.release_shown_frames();
         if let Some(st) = &self.vi_state {
             let hooks = {
                 let mut guard = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

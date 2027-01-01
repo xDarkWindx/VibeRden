@@ -315,10 +315,11 @@ pub use time::{
     posix_to_utc_calendar_bytes, utc_calendar_bytes_to_posix,
 };
 pub use time_zone::TIME_ZONE_RULE_SIZE;
+pub(crate) use vi::FramesShown;
 pub use vi::{
     APPLICATION_DISPLAY_SERVICE_COMMANDS, ApplicationDisplayService, BUFFER_HISTORY_CAPACITY,
-    BUFFER_HISTORY_INFO_SIZE, BinderBufferQueue, BinderStatus, BufferHistoryInfo, BufferSlotState,
-    ConvertedScaleMode, DEFAULT_DISPLAY_ID, DISPLAY_INFO_SIZE, DISPLAY_MODE_SIZE,
+    BUFFER_HISTORY_INFO_SIZE, BinderBufferQueue, BinderReply, BinderStatus, BufferHistoryInfo,
+    BufferSlotState, ConvertedScaleMode, DEFAULT_DISPLAY_ID, DISPLAY_INFO_SIZE, DISPLAY_MODE_SIZE,
     DisplayResolution, FENCE_SIZE, HEADLESS_BUFFER_QUEUE_MODE, HOS_BINDER_DRIVER_COMMANDS,
     HosBinderDriver, INDIRECT_LAYER_IMAGE_ALIGNMENT, InputParcel, MANAGER_DISPLAY_SERVICE_COMMANDS,
     ManagerDisplayService, NATIVE_WINDOW_PARCEL_SIZE, NATIVE_WINDOW_SIZE, NUM_BUFFER_SLOTS,
@@ -1350,6 +1351,34 @@ pub(crate) mod test_harness {
             .create_event_object(false)
             .expect("dummy caller object");
         (kernel, caller)
+    }
+
+    /// A thread of the guest that runs on core 0.
+    pub(crate) fn start_thread(
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+    ) -> KernelObjectHandle {
+        let params = crate::scheduler::ThreadCreateParams {
+            entry: GuestVAddr::new(0x1000),
+            arg: 0,
+            stack_top: GuestVAddr::new(0x2000),
+            tls_addr: GuestVAddr::new(0x3000),
+            priority: 44,
+            ideal_core: 0,
+            affinity_mask: 0,
+        };
+        let made = kernel.dispatch_svc(caller, crate::svc::SvcRequest::CreateThread(params), None);
+        let crate::svc::SvcPayload::Handle(handle) = made.payload else {
+            panic!("{made:?}");
+        };
+        let handle = handle.raw();
+        let table = kernel.handle_table();
+        let thread = table.resolve_without_pseudo(handle).expect("thread");
+        let started =
+            kernel.dispatch_svc(caller, crate::svc::SvcRequest::StartThread { handle }, None);
+        assert!(started.result.is_success());
+        assert_eq!(kernel.scheduler().running_thread(0), Some(thread));
+        thread
     }
 
     pub(crate) fn open_direct_session(

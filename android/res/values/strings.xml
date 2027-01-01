@@ -8,6 +8,10 @@
     <string name="driver_of_file">Another one (.zip or .so)…</string>
     <string name="missing">%s: missing</string>
     <string name="docked">TV mode</string>
+    <string name="show_fps">Show FPS</string>
+    <string name="hide_fps">Hide FPS</string>
+    <string name="fps">%1$d FPS</string>
+    <string name="fps_of_both">%1$d FPS (game: %2$d)</string>
     <string name="save_log">Save log</string>
     <string name="use_folder">Use this folder</string>
     <string name="log_saved">Log saved in the download folder: viberden-log.txt</string>

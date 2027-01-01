@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
-import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -23,19 +22,17 @@ import java.nio.ByteBuffer;
 public final class GameActivity extends Activity implements Session.Listener {
     private static final String GAME = "game";
     private static final String DOCKED = "docked";
-    private static final long RATE_PERIOD_MS = 1000;
 
     private final Pad pad = new Pad();
     private FrameView frames;
     private TouchPad touchPad;
     private TextView status;
-    private TextView rate;
+    private FpsView fps;
     private Session session;
     private boolean hasEnded;
 
-    // Only the thread that receives the frames uses these.
-    private long rateSince;
-    private long rateFrame;
+    // Only the thread that receives the frames uses this.
+    private boolean hasFrame;
 
     static Intent open(Context context, String game, boolean docked) {
         return new Intent(context, GameActivity.class)
@@ -49,32 +46,23 @@ public final class GameActivity extends Activity implements Session.Listener {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         frames = new FrameView(this);
         touchPad = new TouchPad(this, this::sendInput);
-        status = text(18, getString(R.string.starting));
-        rate = text(12, "");
+        status = new TextView(this);
+        status.setText(R.string.starting);
+        status.setTextSize(18);
+        status.setTextColor(Color.WHITE);
+        status.setShadowLayer(4, 0, 0, Color.BLACK);
+        fps = new FpsView(this);
         FrameLayout root = new FrameLayout(this);
         root.addView(frames);
         root.addView(touchPad);
-        root.addView(status, place(Gravity.CENTER));
-        root.addView(rate, place(Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        int wrap = FrameLayout.LayoutParams.WRAP_CONTENT;
+        root.addView(status, new FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER));
+        root.addView(fps);
         setContentView(root);
 
         session = new Session(new Emulator(this), this);
         session.start(getIntent().getStringExtra(GAME),
             getIntent().getBooleanExtra(DOCKED, false));
-    }
-
-    private TextView text(int size, String content) {
-        TextView view = new TextView(this);
-        view.setText(content);
-        view.setTextSize(size);
-        view.setTextColor(Color.WHITE);
-        view.setShadowLayer(4, 0, 0, Color.BLACK);
-        return view;
-    }
-
-    private static FrameLayout.LayoutParams place(int gravity) {
-        int wrap = FrameLayout.LayoutParams.WRAP_CONTENT;
-        return new FrameLayout.LayoutParams(wrap, wrap, gravity);
     }
 
     @Override
@@ -116,9 +104,14 @@ public final class GameActivity extends Activity implements Session.Listener {
             finish();
             return;
         }
+        boolean isShown = FpsView.isWanted(this);
         new AlertDialog.Builder(this)
             .setTitle(R.string.leave_title)
             .setMessage(R.string.leave_text)
+            .setNeutralButton(isShown ? R.string.hide_fps : R.string.show_fps, (dialog, which) -> {
+                FpsView.setWanted(this, !isShown);
+                fps.setVisibility(isShown ? View.GONE : View.VISIBLE);
+            })
             .setNegativeButton(R.string.stay, null)
             .setPositiveButton(R.string.leave, (dialog, which) -> {
                 status.setText(R.string.closing);
@@ -164,16 +157,10 @@ public final class GameActivity extends Activity implements Session.Listener {
     @Override
     public void onFrame(ByteBuffer pixels, int width, int height, long guestFrame) {
         frames.show(pixels, width, height);
-        long now = SystemClock.elapsedRealtime();
-        if (rateSince == 0) {
-            rateSince = now;
-            rateFrame = guestFrame;
+        fps.onFrame(guestFrame);
+        if (!hasFrame) {
+            hasFrame = true;
             runOnUiThread(() -> status.setVisibility(View.GONE));
-        } else if (now - rateSince >= RATE_PERIOD_MS) {
-            long perSecond = Math.round((guestFrame - rateFrame) * 1000.0 / (now - rateSince));
-            rateSince = now;
-            rateFrame = guestFrame;
-            runOnUiThread(() -> rate.setText(perSecond + " FPS"));
         }
     }
 

@@ -47,6 +47,7 @@ import java.util.concurrent.TimeUnit;
  * off too.
  * Without `game` it only draws the list of games; with `-e keys <file> -e driver <file> -e folder
  * <path>` it first adds the files and picks the folder through the buttons, as on a new phone.
+ * `-e press <text>` presses whatever starts with this text before the list is drawn.
  */
 public final class SessionCheck extends Instrumentation implements Session.Listener {
     private static final int SCREEN_WIDTH = 2340;
@@ -65,6 +66,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
     private Bundle arguments;
     private File pictures;
     private FrameView frames;
+    private FpsView fps;
     private final Pad pad = new Pad();
     private TouchPad touchPad;
     private FrameLayout screen;
@@ -104,7 +106,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
 
         if (game == null) {
             return drawList(arguments.getString("keys"), arguments.getString("driver"),
-                arguments.getString("folder"));
+                arguments.getString("folder"), arguments.getString("press"));
         }
 
         Emulator emulator = new Emulator(getTargetContext());
@@ -148,6 +150,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         long before = guestFrame;
         Thread.sleep(PAUSE_MS);
         long whilePaused = guestFrame - before;
+        takePicture(screen, "paused.jpg");
         session.setPaused(false);
         Thread.sleep(PAUSE_MS);
         long afterResume = guestFrame - before - whilePaused;
@@ -180,6 +183,8 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         screen = new FrameLayout(context);
         screen.addView(frames);
         screen.addView(touchPad);
+        fps = new FpsView(context);
+        screen.addView(fps);
         Presentation window = new Presentation(context, display.getDisplay(), R.style.Game);
         window.setContentView(screen);
         window.show();
@@ -200,7 +205,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         }
     }
 
-    private boolean drawList(String keys, String driver, String folder)
+    private boolean drawList(String keys, String driver, String folder, String press)
             throws IOException, InterruptedException {
         Activity list = startActivitySync(new Intent(getTargetContext(), MainActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -230,6 +235,9 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
             press(at.getName());
             press(getTargetContext().getString(R.string.use_folder));
             press(getTargetContext().getString(R.string.save_log));
+        }
+        if (press != null) {
+            press(press);
         }
         Thread.sleep(LIST_MS);
         Bitmap screen = Bitmap.createBitmap(SCREEN_HEIGHT, SCREEN_WIDTH, Bitmap.Config.ARGB_8888);
@@ -276,7 +284,9 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         }
         if (view instanceof TextView label && view.isClickable()
                 && label.getText().toString().startsWith(text)) {
-            return view.performClick();
+            // A box to tick says false, although it changed.
+            view.performClick();
+            return true;
         }
         if (view instanceof ViewGroup group) {
             for (int at = 0; at < group.getChildCount(); at++) {
@@ -353,6 +363,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         received++;
         guestFrame = number;
         frames.show(pixels, width, height);
+        fps.onFrame(number);
     }
 
     @Override

@@ -63,6 +63,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences settings;
     private Button keys;
     private Button driver;
+    private CheckBox fps;
     private TextView message;
 
     @Override
@@ -80,7 +81,11 @@ public final class MainActivity extends Activity {
         docked.setChecked(settings.getBoolean(DOCKED, false));
         docked.setOnCheckedChangeListener((view, isChecked) ->
             settings.edit().putBoolean(DOCKED, isChecked).apply());
-        LinearLayout top = row(name, docked, button(getString(R.string.save_log), this::saveLog));
+        fps = new CheckBox(this);
+        fps.setText(R.string.show_fps);
+        fps.setOnCheckedChangeListener((view, isChecked) -> FpsView.setWanted(this, isChecked));
+        LinearLayout top = row(name, button(getString(R.string.save_log), this::saveLog));
+        LinearLayout options = row(docked, fps);
 
         Button folder = button(getString(R.string.games_folder), this::pickFolder);
         keys = button("", () -> pickFile(PICK_KEYS));
@@ -108,6 +113,7 @@ public final class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.addView(top);
+        root.addView(options);
         root.addView(setup);
         root.addView(list, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
@@ -127,6 +133,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // The player may have changed it in a game.
+        fps.setChecked(FpsView.isWanted(this));
         refresh();
     }
 

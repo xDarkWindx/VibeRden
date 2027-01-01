@@ -735,6 +735,10 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
    (3) só então chamar `take_*` e falar com o `VulkanWorker`. Se `last_op_seq` cresceu durante a
    espera porque `Dados` seguiu em frente, **não** persiga o novo valor (evita inanição da CPU):
    pouse na posição já alcançada (`images_seq`) e mantenha a página como produtora, como na regra 4.
+   **Ordem das perguntas de quem vai ler a RAM:** primeiro os registros (`DirtyRecords`), depois os pousos em
+   andamento (`LandsInFlight`), e só então os bytes. Um pouso entra na lista antes de o registro sair do
+   índice, então nessa ordem um dos dois sempre responde. Na ordem contrária, o pouso que começa entre as duas
+   perguntas passa por "nada pendente" e a leitura pega bytes velhos.
    **Mesma regra do diário para qualquer pouso:** os três casos da regra 3 (descartar GPU sob
    `start_op <= P` apenas quando o `Patch` ainda não estava aplicado na leitura do `VulkanWorker`,
    gravar GPU sob `start_op > P` na primeira entrada `> P` do `UndoJournal` sem tocar a RAM, gravar

@@ -767,6 +767,14 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.overlaps_report_exact_phys(phys_ranges)
     }
 
+    /// Whether another thread is bringing bytes of `phys_ranges` to memory. Ask this after the
+    /// questions about what the GPU still has, and before memory is read.
+    #[inline]
+    #[must_use]
+    pub fn another_thread_lands_ssbos(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_ssbos.another_thread_lands(phys_ranges)
+    }
+
     /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any
     /// GPU-dirty resident SSBO (used for read-only bus accesses to avoid sub-page false sharing).
     #[inline]

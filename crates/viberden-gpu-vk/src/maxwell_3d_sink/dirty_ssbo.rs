@@ -2868,25 +2868,25 @@ impl DirtySsboIndex {
     /// once per batch so per-cbuf loops avoid repeating 4 atomic `Acquire` loads per binding.
     #[inline]
     pub(super) fn phys_bbox_snapshot_lockfree(&self) -> (bool, bool, u64, u64) {
-        let has_in_flight = self.in_flight.count() != 0;
         let has_records = self.count.load(Ordering::Acquire) != 0;
-        if has_records {
+        let (first, last) = if has_records {
             (
-                true,
-                has_in_flight,
                 self.phys_bbox_min.load(Ordering::Acquire),
                 self.phys_bbox_max.load(Ordering::Acquire),
             )
         } else {
-            (false, has_in_flight, u64::MAX, 0)
-        }
+            (u64::MAX, 0)
+        };
+        // Records first: a landing is registered before its record leaves the index.
+        (has_records, self.in_flight.count() != 0, first, last)
     }
 
     /// Lock-free physical bloom check for a range already confirmed to fall within
-    /// `[phys_bbox_min, phys_bbox_max)`.
+    /// `[phys_bbox_min, phys_bbox_max)`. A record that left the index since that was asked may still
+    /// be on its way to memory, so any landing counts.
     #[inline]
     pub(super) fn pa_bloom_may_overlap_lockfree(&self, start: u64, len: u64) -> bool {
-        len > 0 && self.pa_bloom.may_overlap_range(start, len)
+        len > 0 && (self.pa_bloom.may_overlap_range(start, len) || self.in_flight.count() != 0)
     }
 
     pub(super) fn overlaps_record_pages(&self, phys_ranges: &[(u64, u64)]) -> bool {
@@ -2910,9 +2910,15 @@ impl DirtySsboIndex {
         &self,
         phys_ranges: &[(u64, u64)],
     ) -> ReportPhysOverlap {
+        // Records first: a landing is registered before its record leaves the index.
+        let in_records = self.classify_report_records(phys_ranges);
         if self.in_flight.overlaps_other_thread(phys_ranges, true) {
             return ReportPhysOverlap::NonReportOrInFlight;
         }
+        in_records
+    }
+
+    fn classify_report_records(&self, phys_ranges: &[(u64, u64)]) -> ReportPhysOverlap {
         if !self.may_overlap_phys(phys_ranges) {
             return ReportPhysOverlap::None;
         }
@@ -2948,22 +2954,26 @@ impl DirtySsboIndex {
         &self,
         phys_ranges: &[(u64, u64)],
     ) -> bool {
-        if self.in_flight.overlaps_other_thread(phys_ranges, true) {
-            return true;
-        }
-        if !self.may_overlap_phys(phys_ranges) {
-            return false;
-        }
-        let guard = self.records();
-        guard.pages().any_id_on(phys_ranges, |id| {
-            guard.get(id).is_some_and(|rec| {
-                if is_report_page_id(id) {
-                    rec.has_undelivered_overlays() && rec.exact_phys_overlaps(phys_ranges)
-                } else {
-                    rec.exact_phys_overlaps(phys_ranges)
-                }
+        // Records first: a landing is registered before its record leaves the index.
+        let in_records = self.may_overlap_phys(phys_ranges) && {
+            let guard = self.records();
+            guard.pages().any_id_on(phys_ranges, |id| {
+                guard.get(id).is_some_and(|rec| {
+                    if is_report_page_id(id) {
+                        rec.has_undelivered_overlays() && rec.exact_phys_overlaps(phys_ranges)
+                    } else {
+                        rec.exact_phys_overlaps(phys_ranges)
+                    }
+                })
             })
-        })
+        };
+        in_records || self.in_flight.overlaps_other_thread(phys_ranges, true)
+    }
+
+    /// Whether another thread is bringing bytes of `phys_ranges` to memory. Ask this after the
+    /// questions about records: a landing is registered before its record leaves the index.
+    pub(super) fn another_thread_lands(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.in_flight.overlaps_other_thread(phys_ranges, true)
     }
 
     /// Returns `true` if `phys_ranges` overlaps the exact written byte spans of any active GPU
@@ -3028,6 +3038,8 @@ impl DirtySsboIndex {
             return;
         }
         let env = [(env_min, env_max.saturating_sub(env_min))];
+        // Records first: a landing is registered before its record leaves the index.
+        self.mark_overlaps_exact_records_hot_batch(&env, items);
         if self.in_flight.overlaps_other_thread(&env, true) {
             for item in items.iter_mut() {
                 if matches!(
@@ -3041,7 +3053,14 @@ impl DirtySsboIndex {
                 }
             }
         }
-        if !self.may_overlap_phys(&env) {
+    }
+
+    fn mark_overlaps_exact_records_hot_batch(
+        &self,
+        env: &[(u64, u64)],
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+    ) {
+        if !self.may_overlap_phys(env) {
             return;
         }
         let guard = self.records();
@@ -3100,9 +3119,16 @@ impl DirtySsboIndex {
         if phys_ranges.is_empty() {
             return Some((Vec::new(), None));
         }
-        if self.in_flight.overlaps_other_thread(phys_ranges, true) {
-            return None;
-        }
+        // Records first: a landing is registered before its record leaves the index.
+        let in_records = self.future_ssbo_producers_in_records(cur_op, phys_ranges)?;
+        (!self.in_flight.overlaps_other_thread(phys_ranges, true)).then_some(in_records)
+    }
+
+    fn future_ssbo_producers_in_records(
+        &self,
+        cur_op: u64,
+        phys_ranges: &[(u64, u64)],
+    ) -> Option<(Vec<u64>, Option<u64>)> {
         if !self.may_overlap_phys(phys_ranges) {
             return Some((Vec::new(), None));
         }
@@ -3659,12 +3685,12 @@ fn regions_from_segments(segments: &[(u64, u64, u64)]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::{
         ByteLen, DirtySsboIndex, DirtySurfaceIndex, EarlyLandRequest, EarlyLandTarget,
         EarlyLandWriteSeqStatus, FxHashMap, GpuMemoryBus, GpuVAddr, PIECE_BYTES, REPORT_PAGE_BYTES,
-        TexelWindow, WrittenBufferMeta, ZPassNarrowReason,
+        ReportPhysOverlap, TexelWindow, WrittenBufferMeta, ZPassNarrowReason,
     };
     use crate::maxwell_3d::report_page_id;
 
@@ -3828,6 +3854,67 @@ mod tests {
         assert!(seen);
         drop(taken);
         assert_eq!(idx.count(), 0);
+    }
+
+    #[test]
+    fn a_landing_that_begins_between_two_questions_is_seen() {
+        // Whoever hears that nothing is on its way to memory reads memory next.
+        type IsOwed = fn(&DirtySsboIndex, &[(u64, u64)]) -> bool;
+        const BYTES: [(u64, u64); 1] = [(0x50_0080, 4)];
+        const ROUNDS: u64 = 30_000;
+        let questions: [(&str, IsOwed); 6] = [
+            ("the bounds and the filter", |idx, at| {
+                let (records, landings, first, last) = idx.phys_bbox_snapshot_lockfree();
+                let (start, len) = at[0];
+                let inside = start < last && first < start + len;
+                landings || (records && inside && idx.pa_bloom_may_overlap_lockfree(start, len))
+            }),
+            ("a render condition", |idx, at| {
+                idx.classify_report_phys_overlap(at) != ReportPhysOverlap::None
+            }),
+            ("the bytes of no report", |idx, at| {
+                idx.overlaps_non_report_exact_phys_or_in_flight(at)
+            }),
+            ("a page that is compared", |idx, at| {
+                let mut shadow = [0_u8; 4];
+                let mut items = [viberden_gpu_core::maxwell::HotPageDiffItem {
+                    phys_addr: at[0].0,
+                    shadow: &mut shadow,
+                    outcome: viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending,
+                }];
+                idx.mark_overlaps_exact_phys_hot_batch(at[0].0, at[0].0 + at[0].1, &mut items);
+                items[0].outcome == viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped
+            }),
+            ("an image that is watched", |idx, at| {
+                idx.future_ssbo_producers_for_image_read(u64::MAX, at).is_none()
+            }),
+            ("the exact bytes", |idx, at| idx.overlaps_exact_phys(at)),
+        ];
+        for (name, is_owed) in questions {
+            let idx = DirtySsboIndex::default();
+            let (by_gpu, memory) = (AtomicU64::new(0), AtomicU64::new(0));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for round in 1..=ROUNDS {
+                        dirty_page(&idx);
+                        by_gpu.store(round, Ordering::SeqCst);
+                        let taken = idx.take_overlapping_phys(&BYTES);
+                        for _ in 0..50 {
+                            std::hint::spin_loop();
+                        }
+                        memory.store(round, Ordering::SeqCst);
+                        drop(taken);
+                    }
+                });
+                while memory.load(Ordering::SeqCst) < ROUNDS {
+                    let written = by_gpu.load(Ordering::SeqCst);
+                    if !is_owed(&idx, &BYTES) {
+                        let read = memory.load(Ordering::SeqCst);
+                        assert!(read >= written, "{name}: {read} read, {written} written");
+                    }
+                }
+            });
+        }
     }
 
     #[test]

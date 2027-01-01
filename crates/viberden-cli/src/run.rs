@@ -12559,6 +12559,12 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         if any_pending_gpu {
             return Ok(NonblockingReportRead::PendingZPass { pa: start });
         }
+        // The slots were looked up one by one: a report that left the GPU's list since may not be in
+        // memory yet.
+        if (self.inner.land_handle).is_some_and(|h| h.another_thread_lands_ssbos(val_spans)) {
+            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+            return Ok(NonblockingReportRead::MustBlock);
+        }
         if !read_memory(reports) {
             viberden_gpu_vk::record_gpu_cond_cpu_fallback();
             return Ok(NonblockingReportRead::MustBlock);

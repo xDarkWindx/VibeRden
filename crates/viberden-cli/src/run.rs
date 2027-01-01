@@ -40873,6 +40873,14 @@ mod tests {
             keys: [1 << 4, 0, 0, 0],
         };
         let hh_idx = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
+        // The console's own controller is not there beside the player's: it would be the same one.
+        let player_of = |published: &[u8]| {
+            assert_eq!(
+                read_hid_entry_style_and_latest_state(published, hh_idx, 1),
+                (0, 0, 0)
+            );
+            read_npad_lifo_snapshot(published, 0, 0)
+        };
 
         // 1. NPad neutral Ok -> press A Err -> release A + keyboard-only Ok must not leak A.
         let mut hub = make_hub();
@@ -40881,12 +40889,9 @@ mod tests {
             published = buf.to_vec();
             Ok::<(), ()>(())
         });
-        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
-            let (tail, count, buttons, sticks, all_buttons) =
-                read_npad_lifo_snapshot(&published, entry, lifo);
-            assert_eq!((tail, count, buttons, sticks), (2, 3, 0, [0; 4]));
-            assert!(all_buttons.iter().all(|&b| b == 0));
-        }
+        let (tail, count, buttons, sticks, all_buttons) = player_of(&published);
+        assert_eq!((tail, count, buttons, sticks), (2, 3, 0, [0; 4]));
+        assert!(all_buttons.iter().all(|&b| b == 0));
         let neutral_snapshot = published.clone();
 
         hub.apply_polled_samples_with_writer(Some(local_a), None, None, |_| Err::<(), ()>(()));
@@ -40904,12 +40909,9 @@ mod tests {
             (kb_tail, kb_count, kb_mod, kb_keys),
             (2, 3, 0x02, kb_sample.keys)
         );
-        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
-            let (tail, count, buttons, sticks, all_buttons) =
-                read_npad_lifo_snapshot(&published, entry, lifo);
-            assert_eq!((tail, count, buttons, sticks), (2, 3, 0, [0; 4]));
-            assert!(all_buttons.iter().all(|&b| b == 0));
-        }
+        let (tail, count, buttons, sticks, all_buttons) = player_of(&published);
+        assert_eq!((tail, count, buttons, sticks), (2, 3, 0, [0; 4]));
+        assert!(all_buttons.iter().all(|&b| b == 0));
         let mut extra_writes = 0_u32;
         hub.apply_polled_samples_with_writer(Some(neutral_npad), None, Some(kb_sample), |_| {
             extra_writes += 1;
@@ -40938,14 +40940,11 @@ mod tests {
             read_keyboard_lifo_snapshot(&published);
         assert_eq!((kb_tail, kb_count, kb_mod, kb_keys), (2, 3, 0, [0; 4]));
         assert!(all_kb_keys.iter().all(|&k| k == [0; 4]));
-        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
-            let (tail, count, buttons, sticks, _) =
-                read_npad_lifo_snapshot(&published, entry, lifo);
-            assert_eq!(
-                (tail, count, buttons, sticks),
-                (2, 3, viberden_hos::npad_button::A, [10_000, 0, 0, 0])
-            );
-        }
+        let (tail, count, buttons, sticks, _) = player_of(&published);
+        assert_eq!(
+            (tail, count, buttons, sticks),
+            (2, 3, viberden_hos::npad_button::A, [10_000, 0, 0, 0])
+        );
         assert!(!kb_hub.active_sources.remote_kb && kb_hub.active_sources.xinput);
 
         // 2b. Initial clean KB -> first keypress Err -> remote EOF + local NPad Ok stays initial.
@@ -40963,14 +40962,11 @@ mod tests {
             read_keyboard_lifo_snapshot(&published);
         assert_eq!((kb_tail, kb_count, kb_mod, kb_keys), (1, 2, 0, [0; 4]));
         assert!(all_kb_keys.iter().all(|&k| k == [0; 4]));
-        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
-            let (tail, count, buttons, sticks, _) =
-                read_npad_lifo_snapshot(&published, entry, lifo);
-            assert_eq!(
-                (tail, count, buttons, sticks),
-                (2, 3, viberden_hos::npad_button::A, [10_000, 0, 0, 0])
-            );
-        }
+        let (tail, count, buttons, sticks, _) = player_of(&published);
+        assert_eq!(
+            (tail, count, buttons, sticks),
+            (2, 3, viberden_hos::npad_button::A, [10_000, 0, 0, 0])
+        );
 
         // 3. Disconnect neutralization Err then Ok advances LIFO cleanly by exactly one slot.
         let mut disc_hub = make_hub();
@@ -40989,11 +40985,8 @@ mod tests {
         });
         assert!(!disc_hub.active_sources.xinput);
         assert_eq!(disc_hub.publisher.last_published_npad, Some(neutral_npad));
-        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
-            let (tail, count, buttons, sticks, _) =
-                read_npad_lifo_snapshot(&published, entry, lifo);
-            assert_eq!((tail, count, buttons, sticks), (3, 4, 0, [0; 4]));
-        }
+        let (tail, count, buttons, sticks, _) = player_of(&published);
+        assert_eq!((tail, count, buttons, sticks), (3, 4, 0, [0; 4]));
     }
 
     #[test]
@@ -41772,6 +41765,23 @@ mod tests {
         let hh = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
         let conn = viberden_hos::services::hid::HID_NPAD_ATTR_CONNECTED_WIRED;
 
+        // 0. A program that takes only the console's own controller gets it instead of player 1's.
+        let (handheld, its_id) = (2_u32.to_le_bytes(), 0x20_u32.to_le_bytes());
+        for (cmd, raw, ids) in [
+            (100, &handheld[..], None),
+            (102, &[0; 8], Some(&its_id[..])),
+        ] {
+            assert_eq!(
+                send_hid_ipc_cmd(&host, &mut booted, hid_obj, cmd, raw, ids),
+                viberden_hos::ResultCode::SUCCESS
+            );
+        }
+        assert!(
+            standalone
+                .sync_config(host.as_ref(), booted.hid_shmem_paddr, hid_state.as_ref())
+                .unwrap()
+        );
+
         // 1. No-TCP / --gamepad off: standalone sync_config reflects Fullkey-only in physical SHM.
         assert_eq!(
             send_hid_ipc_cmd(&host, &mut booted, hid_obj, 100, &1_u32.to_le_bytes(), None),
@@ -41907,8 +41917,9 @@ mod tests {
         booted.ipc.attach_port_session(hid_obj, "hid").unwrap();
         let hid_state = booted.service_set.hid_state();
         let hid_paddr = booted.hid_shmem_paddr;
+        // Not the controller that is there from the start, so that there is something to write.
         assert_eq!(
-            send_hid_ipc_cmd(host, &mut booted, hid_obj, 100, &1_u32.to_le_bytes(), None),
+            send_hid_ipc_cmd(host, &mut booted, hid_obj, 100, &2_u32.to_le_bytes(), None),
             viberden_hos::ResultCode::SUCCESS
         );
         assert_eq!(
@@ -41918,7 +41929,7 @@ mod tests {
                 hid_obj,
                 102,
                 &[0_u8; 8],
-                Some(&0_u32.to_le_bytes())
+                Some(&0x20_u32.to_le_bytes())
             ),
             viberden_hos::ResultCode::SUCCESS
         );
@@ -42046,7 +42057,7 @@ mod tests {
         }
         teardown_host_memory(&host).unwrap();
 
-        // Case 2: standalone happy path -> Ok(report) with total_steps > 0 and Fullkey-only SHM.
+        // Case 2: standalone happy path -> Ok(report) with total_steps > 0 and Handheld-only SHM.
         let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
         {
             let (mut machine, hid_state, hid_paddr) =
@@ -42070,7 +42081,8 @@ mod tests {
             let mut rb = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
             host.read_physical_bytes(hid_paddr, &mut rb).unwrap();
             let hh = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
-            assert_eq!(read_hid_entry_style_and_latest_state(&rb, hh, 1), (0, 0, 0));
+            assert_eq!(read_hid_entry_style_and_latest_state(&rb, 0, 0), (0, 0, 0));
+            assert_eq!(read_hid_entry_style_and_latest_state(&rb, hh, 1), (2, 0, 0x3F));
         }
         teardown_host_memory(&host).unwrap();
 
@@ -42165,13 +42177,14 @@ mod tests {
         booted.ipc.attach_port_session(hid_obj, "hid").unwrap();
         let hid_state = booted.service_set.hid_state();
         let hid_paddr = booted.hid_shmem_paddr;
+        // Not the controller that is there from the start, so that there is something to write.
         assert_eq!(
             send_hid_ipc_cmd(
                 host_a,
                 &mut booted,
                 hid_obj,
                 100,
-                &1_u32.to_le_bytes(),
+                &2_u32.to_le_bytes(),
                 None
             ),
             viberden_hos::ResultCode::SUCCESS
@@ -42183,7 +42196,7 @@ mod tests {
                 hid_obj,
                 102,
                 &[0_u8; 8],
-                Some(&0_u32.to_le_bytes())
+                Some(&0x20_u32.to_le_bytes())
             ),
             viberden_hos::ResultCode::SUCCESS
         );
@@ -42323,7 +42336,7 @@ mod tests {
             teardown_host_memory(&host_b).unwrap();
         }
 
-        // Case 3: happy path -> production helper returns Ok(Matched), both hosts see Fullkey-only.
+        // Case 3: happy path -> production helper returns Ok(Matched), both hosts see Handheld-only.
         {
             let (host_a, host_b) = (
                 create_host_memory(TEST_DRAM_BYTES).unwrap(),
@@ -42357,8 +42370,12 @@ mod tests {
                 assert_eq!(rb_a, rb_b);
                 let hh = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
                 assert_eq!(
-                    read_hid_entry_style_and_latest_state(&rb_a, hh, 1),
+                    read_hid_entry_style_and_latest_state(&rb_a, 0, 0),
                     (0, 0, 0)
+                );
+                assert_eq!(
+                    read_hid_entry_style_and_latest_state(&rb_a, hh, 1),
+                    (2, 0, 0x3F)
                 );
             }
             teardown_host_memory(&host_a).unwrap();
@@ -47887,7 +47904,8 @@ mod tests {
             }),
             Ok(true)
         );
-        assert_eq!(inc_spans.len(), 3);
+        // Player 1 and the keyboard.
+        assert_eq!(inc_spans.len(), 2);
         let inc_bytes: usize = inc_spans.iter().map(|&(_, len)| len).sum();
         assert!(inc_bytes > 0 && inc_bytes < 4096, "inc_bytes={inc_bytes}");
         pub_full

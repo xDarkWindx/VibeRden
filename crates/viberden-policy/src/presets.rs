@@ -26,6 +26,9 @@ pub const FAST_PRESET: &[(&str, &str)] = &[
     ("gpu_pointer_read", "known"),
     ("heap_texture_read", "known"),
     ("video_decode", "ahead"),
+    // The GPU of a phone is never far from busy, and the dispatches that hold its clock cost it a
+    // sixth of the frames (Adreno 640, Echoes of Wisdom: 25 FPS with them, 29 without).
+    #[cfg(not(target_os = "android"))]
     ("gpu_clock", "held"),
     ("unmapped_access", "zero"),
 ];

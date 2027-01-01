@@ -4,7 +4,6 @@
 //! (`unmapped_access=zero`) such a read gives zeros, such a write goes nowhere, and the sink hears
 //! of each one.
 
-use std::fmt;
 use std::sync::OnceLock;
 
 use viberden_types::cpu::{CpuMemoryFault, MemoryFaultKind};
@@ -33,14 +32,6 @@ impl UnmappedAccesses {
             }
             _ => Err(fault),
         }
-    }
-}
-
-impl fmt::Debug for UnmappedAccesses {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnmappedAccesses")
-            .field("pass", &self.sink.get().is_some())
-            .finish()
     }
 }
 

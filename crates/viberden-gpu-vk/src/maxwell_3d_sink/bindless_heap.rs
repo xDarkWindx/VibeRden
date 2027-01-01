@@ -1716,9 +1716,9 @@ pub(super) struct CachedBindlessHeapState {
     /// Guest memory also has the bytes of some surface under a texture, so a change of the mirror
     /// that keeps the set of surfaces may change what the texture is read from.
     pub(super) follows_mirror: bool,
-    /// Exact keys of clean (`!dirty_on_gpu`) surfaces under a texture when `follows_mirror` is
-    /// true (empty if > 32 or unpopulated, falling back to `seen_surfaces.follow`).
-    pub(super) followed_clean_keys: Vec<ResidentSurfaceKey>,
+    /// Image IDs of clean (`!dirty_on_gpu`) surfaces under a texture when `follows_mirror` is
+    /// true (empty if > 512 or unpopulated, falling back to `seen_surfaces.follow`).
+    pub(super) followed_clean_ids: Vec<u64>,
     pub(super) seen_surfaces: SeenSurfaces,
     /// What `mark_crop_dirty_for_ranges` was last told, while nothing that it marked was cleared.
     pub(super) last_drawn: Vec<(u64, u64)>,
@@ -2169,16 +2169,20 @@ impl CachedBindlessHeapState {
         mirror_epoch: u64,
         topology_epoch: u64,
         land_epoch: u64,
-        is_still_clean: impl Fn(&ResidentSurfaceKey) -> bool,
+        is_still_clean: impl Fn(u64) -> bool,
         bus: &dyn GpuMemoryBus,
     ) {
         if self.follows_mirror
             && self.mirror_epoch != mirror_epoch
             && self.topology_epoch == topology_epoch
             && self.land_epoch == land_epoch
-            && !self.followed_clean_keys.is_empty()
+            && !self.followed_clean_ids.is_empty()
             && self.seen_surfaces.armed_clean(bus)
-            && self.followed_clean_keys.iter().all(is_still_clean)
+            && self
+                .followed_clean_ids
+                .iter()
+                .copied()
+                .all(is_still_clean)
         {
             self.mirror_epoch = mirror_epoch;
         }
@@ -4110,7 +4114,7 @@ mod tests {
             topology_epoch: 1,
             land_epoch: 1,
             follows_mirror: false,
-            followed_clean_keys: Vec::new(),
+            followed_clean_ids: Vec::new(),
             seen_surfaces: SeenSurfaces::default(),
             last_drawn: Vec::new(),
             deferred_dirty_writes: Vec::new(),
@@ -6179,7 +6183,7 @@ mod tests {
             .collect();
         heap.refresh_followed_clean_keys(&dirty_only);
         assert!(!heap.follows_mirror);
-        assert_eq!(heap.followed_clean_keys, [] as [ResidentSurfaceKey; 0]);
+        assert_eq!(heap.followed_clean_ids, [] as [u64; 0]);
 
         let clean_partial: SurfaceList = [make_snap(
             11,
@@ -6191,13 +6195,13 @@ mod tests {
         .collect();
         heap.refresh_followed_clean_keys(&clean_partial);
         assert!(!heap.follows_mirror);
-        assert_eq!(heap.followed_clean_keys, [] as [ResidentSurfaceKey; 0]);
+        assert_eq!(heap.followed_clean_ids, [] as [u64; 0]);
 
         let clean_whole: SurfaceList = [make_snap(10, &key_plain, false, None)]
             .into_iter()
             .collect();
         heap.refresh_followed_clean_keys(&clean_whole);
         assert!(heap.follows_mirror);
-        assert_eq!(heap.followed_clean_keys, vec![key_plain]);
+        assert_eq!(heap.followed_clean_ids, vec![10]);
     }
 }

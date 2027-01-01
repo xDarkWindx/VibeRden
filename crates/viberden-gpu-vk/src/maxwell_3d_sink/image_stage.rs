@@ -92,6 +92,27 @@ pub(super) struct RecycledComputeScratch {
     pub(super) early_copies: Option<Vec<EarlyCopy>>,
 }
 
+/// Per-submit 32-byte validated TIC/TSC descriptor word slot used by `StageTexBankMemo`'s
+/// `slow_coh` descriptor validation path.
+#[derive(Clone, Copy)]
+pub(super) struct ValidatedDescWordSlot {
+    pub(super) phys: u64,
+    pub(super) submit_seq: u64,
+    pub(super) non_inline_epoch: u64,
+    pub(super) inline_seq: u64,
+    pub(super) bytes: [u8; 32],
+}
+
+impl ValidatedDescWordSlot {
+    pub(super) const EMPTY: Self = Self {
+        phys: u64::MAX,
+        submit_seq: u64::MAX,
+        non_inline_epoch: u64::MAX,
+        inline_seq: u64::MAX,
+        bytes: [0; 32],
+    };
+}
+
 /// Image-phase state of [`super::VkMaxwell3dSink`], isolated from `DataStage` caches and stream
 /// sequence counters.
 #[expect(
@@ -249,12 +270,14 @@ pub(super) struct ImageStage {
         FxHashMap<ResidentSurfaceKey, super::draw::PartialCleanSurfaceWatch>,
     pub(super) draw_seq: u64,
     pub(super) stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
-    /// Most recently valid `StageTexBankMemo` hashes per shader (2-slot MRU) for 1..=2-slot
+    /// Most recently valid `StageTexBankMemo` hashes per shader (4-slot MRU) for 1..=4-slot
     /// delta-patch reuse.
-    pub(super) last_stage_tex_memo: [FxHashMap<ShaderCacheKey, [u64; 2]>; 2],
+    pub(super) last_stage_tex_memo: [FxHashMap<ShaderCacheKey, [u64; 4]>; 2],
     /// Last hit/inserted `stage_memo_hash` per stage (`[VS, FS]`) skipping `last_stage_tex_memo`
     /// hash-map lookups on repeated consecutive hits for the same shader+handles.
     pub(super) last_stage_tex_hit_mh: [u64; 2],
+    /// 1024-slot per-submit cache of validated 32-byte TIC/TSC descriptor words.
+    pub(super) validated_desc_words: Box<[ValidatedDescWordSlot]>,
     pub(super) changed_mappings: stage_memory::ChangedMappings,
     pub(super) stage_tex_bank_seen: [Box<[u64]>; 2],
     pub(super) cpu_copies: Arc<CpuCopies>,

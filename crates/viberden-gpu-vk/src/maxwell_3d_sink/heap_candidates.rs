@@ -33,6 +33,11 @@ impl<T: HeapTexture> HeapCandidates<T> {
         self.by_first_phys.is_empty()
     }
 
+    #[inline]
+    pub(super) fn has_first_phys(&self, first: u64) -> bool {
+        self.by_first_phys.contains_key(&first)
+    }
+
     pub(super) fn new(textures: Vec<T>) -> Self {
         let mut candidates = Self::default();
         for texture in textures {

@@ -405,6 +405,8 @@ pub(super) struct LastDrawShadersCache {
     pub(super) with_tables: ShadersWithTables,
     pub(super) vs: CachedStageTranslation,
     pub(super) fs: CachedStageTranslation,
+    pub(super) vs_cpu_read_cbuf: (u32, bool),
+    pub(super) fs_cpu_read_cbuf: (u32, bool),
 }
 
 impl LastDrawShadersCache {
@@ -1492,7 +1494,15 @@ impl ImageStage {
                 {
                     false
                 } else if m.resident_bindings.is_empty()
-                    || (clean_ok && m.resident_bounds.iter().copied().all(untouched))
+                    || (clean_ok
+                        && (m.resident_bounds.iter().copied().all(untouched)
+                            || m.seen_changes.is_some_and(|seen| {
+                                m.resident_bindings.iter().all(|rb| {
+                                    rb.source.surfaces().all(|key| {
+                                        !changes.any_since_ranges(seen, &key.phys_ranges)
+                                    })
+                                })
+                            })))
                 {
                     if !m.all_resident_dirty && m.res_armed_epoch.is_some() {
                         m.res_armed_epoch = cur_armed_tex;
@@ -1902,7 +1912,44 @@ impl ImageStage {
                                             m.inline_page_seq,
                                         ))
                                         || m.desc_region_epochs.is_valid(bus)))
+                                    || (cur_non_inline_tex.is_some_and(|cur_ni| {
+                                        !m.desc_words.is_empty()
+                                            && m.desc_words.iter().all(|&(_, pa_opt, expected)| {
+                                                let Some(pa) = pa_opt else {
+                                                    return false;
+                                                };
+                                                let slot_idx = ((pa >> 5) as usize) & 1023;
+                                                let slot = self.validated_desc_words[slot_idx];
+                                                slot.phys == pa
+                                                    && slot.submit_seq == self.submit_seq
+                                                    && slot.non_inline_epoch == cur_ni
+                                                    && slot.bytes == expected
+                                                    && self.image_inline_page_epochs.span_clean(
+                                                        pa >> 12,
+                                                        1,
+                                                        slot.inline_seq,
+                                                    )
+                                            })
+                                    }) && {
+                                        m.desc_region_epochs.follow(writes_seen, bus);
+                                        true
+                                    })
                                     || (validate_desc_words(&m.desc_words, bus) && {
+                                        if let Some(cur_ni) = cur_non_inline_tex {
+                                            for &(_, pa_opt, expected) in &m.desc_words {
+                                                if let Some(pa) = pa_opt {
+                                                    let slot_idx = ((pa >> 5) as usize) & 1023;
+                                                    self.validated_desc_words[slot_idx] =
+                                                        super::image_stage::ValidatedDescWordSlot {
+                                                            phys: pa,
+                                                            submit_seq: self.submit_seq,
+                                                            non_inline_epoch: cur_ni,
+                                                            inline_seq: cur_inline_seq_tex,
+                                                            bytes: expected,
+                                                        };
+                                                }
+                                            }
+                                        }
                                         m.desc_region_epochs.follow(writes_seen, bus);
                                         true
                                     }));
@@ -2153,17 +2200,21 @@ impl ImageStage {
                     && *last_hit_mh != mh
                 {
                     *last_hit_mh = mh;
-                    let pair = last_memo.entry(*sk).or_insert([0, 0]);
-                    if pair[0] != mh {
-                        pair[1] = pair[0];
-                        pair[0] = mh;
+                    let mru = last_memo.entry(*sk).or_insert([0; 4]);
+                    if mru[0] != mh {
+                        if let Some(pos) = mru.iter().position(|&x| x == mh) {
+                            mru[..=pos].rotate_right(1);
+                        } else {
+                            mru.rotate_right(1);
+                            mru[0] = mh;
+                        }
                     }
                 }
                 continue;
             }
             // 2-strike admission filter: only capture & allocate a `StageTexBankMemo` entry once a
             // `(shader_key, stage_handles)` pair has been seen at least twice, while strike-1
-            // misses use the 1..=2-slot delta-patch fast path below.
+            // misses use the 1..=4-slot delta-patch fast path below.
             let admit_memo = if let Some(mh) = stage_memo_hash {
                 if bank_memo.contains_key(&mh) {
                     true
@@ -2184,10 +2235,10 @@ impl ImageStage {
             } else {
                 false
             };
-            // 1..=2-slot delta-patch fast path: on non-admitted misses for multi-texture stages
-            // (>= 4 bindings) whose handles differ from the shader's last valid `StageTexBankMemo`
-            // in only 1 or 2 slots, reuse all unchanged slots in O(1) and fetch ONLY the 1..=2
-            // changed bindings instead of re-resolving all 10..16 bindings.
+            // 1..=4-slot delta-patch fast path: on non-admitted misses for multi-texture stages
+            // (>= 4 bindings) whose handles differ from one of the shader's 4 most recent valid
+            // `StageTexBankMemo` entries in <= 4 slots (and <= half the bindings), reuse all
+            // unchanged slots in O(1) and fetch ONLY the changed bindings.
             if !admit_memo
                 && !is_verify_mode
                 && bindings.len() >= 4
@@ -2197,7 +2248,8 @@ impl ImageStage {
                     (shader_key_opt, mapping_counts, cur_global_tex)
                 && let Some(&prev_mhs) = last_memo.get(sk)
             {
-                let mut delta_patch: Option<([usize; 2], usize)> = None;
+                let max_diff = (bindings.len() / 2).clamp(2, 4);
+                let mut delta_patch: Option<([usize; 4], usize)> = None;
                 for prev_mh in prev_mhs {
                     if prev_mh == 0 {
                         continue;
@@ -2216,14 +2268,14 @@ impl ImageStage {
                     {
                         continue;
                     }
-                    let mut diff_idxs = [0_usize; 2];
+                    let mut diff_idxs = [0_usize; 4];
                     let mut diff_cnt = 0_usize;
                     let mut too_many = false;
                     for (bi, (&old_h, &new_h)) in
                         m.handles.iter().zip(stage_handles.iter()).enumerate()
                     {
                         if old_h != new_h {
-                            if diff_cnt < 2 {
+                            if diff_cnt < max_diff {
                                 diff_idxs[diff_cnt] = bi;
                                 diff_cnt += 1;
                             } else {
@@ -2235,19 +2287,23 @@ impl ImageStage {
                     if !too_many && diff_cnt > 0 {
                         let base_binding =
                             viberden_shader::texture_2d_descriptor_binding(stage, 0);
-                        let s0 = bindings[diff_idxs[0]].binding.checked_sub(base_binding);
-                        let s1 = if diff_cnt == 2 {
-                            bindings[diff_idxs[1]].binding.checked_sub(base_binding)
-                        } else {
-                            Some(u32::MAX)
-                        };
-                        if let (Some(slot0), Some(slot1)) = (s0, s1) {
+                        let mut diff_slots = [u32::MAX; 4];
+                        let mut slots_ok = true;
+                        for (di_pos, &bi) in diff_idxs[..diff_cnt].iter().enumerate() {
+                            if let Some(s) = bindings[bi].binding.checked_sub(base_binding) {
+                                diff_slots[di_pos] = s;
+                            } else {
+                                slots_ok = false;
+                                break;
+                            }
+                        }
+                        if slots_ok {
+                            let active_diff_slots = &diff_slots[..diff_cnt];
                             let slots_disjoint = bindings.iter().enumerate().all(|(bi, b)| {
-                                bi == diff_idxs[0]
-                                    || (diff_cnt == 2 && bi == diff_idxs[1])
+                                diff_idxs[..diff_cnt].contains(&bi)
                                     || b.binding
                                         .checked_sub(base_binding)
-                                        .is_some_and(|s| s != slot0 && s != slot1)
+                                        .is_some_and(|s| !active_diff_slots.contains(&s))
                             });
                             let changes = self.mirror.changes();
                             let untouched = |bounds: (u64, u64)| {
@@ -2359,7 +2415,7 @@ impl ImageStage {
                                 m.last_used_draw = cur_draw_seq;
                                 m.seen_changes = Some(changes.now());
                                 for t in m.normal_textures.iter() {
-                                    if t.slot != slot0 && t.slot != slot1 {
+                                    if !active_diff_slots.contains(&t.slot) {
                                         normal_textures.push(t.clone());
                                     }
                                 }
@@ -2369,7 +2425,7 @@ impl ImageStage {
                                     .iter()
                                     .zip(m.resident_normalized.iter().copied())
                                 {
-                                    if rb.slot != slot0 && rb.slot != slot1 {
+                                    if !active_diff_slots.contains(&rb.slot) {
                                         res_tex_ctx.out_bindings.push(rb.clone());
                                         res_tex_ctx.out_normalized.push(norm);
                                         kept_any_res = true;
@@ -2947,10 +3003,14 @@ impl ImageStage {
                         }
                         bank_memo.insert(mh, memo_entry);
                         *last_hit_mh = mh;
-                        let pair = last_memo.entry(*sk).or_insert([0, 0]);
-                        if pair[0] != mh {
-                            pair[1] = pair[0];
-                            pair[0] = mh;
+                        let mru = last_memo.entry(*sk).or_insert([0; 4]);
+                        if mru[0] != mh {
+                            if let Some(pos) = mru.iter().position(|&x| x == mh) {
+                                mru[..=pos].rotate_right(1);
+                            } else {
+                                mru.rotate_right(1);
+                                mru[0] = mh;
+                            }
                         }
                         TEX_ABS_INSERTED.fetch_add(1, Ordering::Relaxed);
                     } else if capture_memo {
@@ -3025,10 +3085,10 @@ impl ImageStage {
                         listed.mirror,
                         listed.topology,
                         listed.land,
-                        |key| {
+                        |image_id| {
                             res_tex_ctx
                                 .surfaces
-                                .get(key)
+                                .get_by_id(image_id)
                                 .is_some_and(|s| !s.dirty_on_gpu)
                         },
                         bus,
@@ -3853,7 +3913,7 @@ impl ImageStage {
                                 land_epoch: listed.land,
                                 follows_mirror: res_tex_ctx.any_clean_resident_hit
                                     || res_tex_ctx.skipped_stale_resident,
-                                followed_clean_keys: Vec::new(),
+                                followed_clean_ids: Vec::new(),
                                 seen_surfaces,
                                 last_drawn: Vec::new(),
                                 deferred_dirty_writes: Vec::new(),

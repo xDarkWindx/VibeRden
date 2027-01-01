@@ -1410,12 +1410,18 @@ impl Maxwell3dVkSession {
                 self.fill_hand_over_image(&dev, cb, run.buffer, target_key, &copies)?;
                 if let Some((submit, span)) = prof_span {
                     self.gpu_profiler.end(&dev, cb, span);
+                    let named = |part: &Part| {
+                        let key = &part.key;
+                        let layers = key.array_layers;
+                        let format = key.canonical_format;
+                        format!("{}x{}x{layers} {format:?}", key.width, key.height)
+                    };
+                    let from: Vec<String> = use_plan.sources.iter().map(named).collect();
                     let label = format!(
-                        "HO bytes={} target={}x{} fill=true sources={} rest=0 staged=0",
+                        "HO bytes={} target={} from={}",
                         use_plan.buffer_bytes,
-                        target_key.width,
-                        target_key.height,
-                        images.len(),
+                        named(&use_plan.target),
+                        from.join("+"),
                     );
                     self.gpu_profiler.label(submit, span, label);
                 }

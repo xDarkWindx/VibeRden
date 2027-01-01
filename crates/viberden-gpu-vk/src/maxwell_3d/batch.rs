@@ -413,6 +413,10 @@ impl Maxwell3dVkSession {
         }
         if popped_any {
             self.recompute_oldest_in_flight_ubo_ref();
+            // A game that keeps the GPU busy never lets the whole queue go by.
+            if self.gpu_profiler.has_all_up_to(completed) {
+                self.flush_gpu_prof_timestamps();
+            }
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
@@ -753,6 +757,7 @@ impl Maxwell3dVkSession {
             );
             let submit = self.perf.vk_submits.load(Ordering::Relaxed);
             self.gpu_profiler.label(submit, span, label);
+            self.gpu_profiler.last_fence = self.fence_seq.get().saturating_add(1);
         }
     }
 

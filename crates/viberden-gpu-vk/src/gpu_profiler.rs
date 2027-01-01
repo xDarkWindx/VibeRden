@@ -28,6 +28,8 @@ pub(crate) struct GpuProfiler {
     pub(crate) command_buffer_span: Option<ProfileSpan>,
     /// The open render pass, how many draws it holds and its size.
     pub(crate) pass_span: Option<(ProfileSpan, u32, vk::Extent2D)>,
+    /// Fence of the last submit with spans; zero before the first.
+    pub(crate) last_fence: u64,
 }
 
 impl GpuProfiler {
@@ -41,7 +43,13 @@ impl GpuProfiler {
             dropped: 0,
             command_buffer_span: None,
             pass_span: None,
+            last_fence: 0,
         }
+    }
+
+    /// Whether a GPU that reached `completed` has written every span so far.
+    pub(crate) fn has_all_up_to(&self, completed: u64) -> bool {
+        !self.entries.is_empty() && self.last_fence <= completed
     }
 
     /// One past the last profiled submit.

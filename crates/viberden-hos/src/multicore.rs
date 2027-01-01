@@ -303,6 +303,9 @@ struct FastYieldState {
     sched_gen: AtomicU64,
     next_wake_tick: AtomicU64,
     slow_gate: AtomicBool,
+    /// Single-spinner claim for sub-250 us guest timer deadlines (`u64::MAX` = unclaimed),
+    /// ensuring at most one idle core (or the timer thread) spins for an imminent wakeup.
+    short_sleep_spinner_tick: AtomicU64,
     fast_yield_hits: AtomicU64,
     fast_core_num_hits: AtomicU64,
 }
@@ -313,9 +316,33 @@ impl FastYieldState {
             sched_gen: AtomicU64::new(1),
             next_wake_tick: AtomicU64::new(u64::MAX),
             slow_gate: AtomicBool::new(true),
+            short_sleep_spinner_tick: AtomicU64::new(u64::MAX),
             fast_yield_hits: AtomicU64::new(0),
             fast_core_num_hits: AtomicU64::new(0),
         }
+    }
+
+    /// Claims exclusive spinning responsibility for `wake_tick` if nobody else is spinning on an
+    /// equal-or-earlier deadline. Returns `true` if the caller should spin until `wake_tick`.
+    #[inline]
+    fn try_claim_short_sleep(&self, wake_tick: u64) -> bool {
+        let cur = self.short_sleep_spinner_tick.load(Ordering::Acquire);
+        if cur <= wake_tick {
+            return false;
+        }
+        self.short_sleep_spinner_tick
+            .compare_exchange(cur, wake_tick, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[inline]
+    fn release_short_sleep(&self, wake_tick: u64) {
+        let _ = self.short_sleep_spinner_tick.compare_exchange(
+            wake_tick,
+            u64::MAX,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 
     #[inline]
@@ -1444,9 +1471,45 @@ where
                     st = lock_shared_measured(&shared, &lock_metrics.timer);
                     continue;
                 }
-                let wait_dur = tick_interval
+                // Clamp host timer wait to the earliest pending guest timer deadline, and spin
+                // tightly on sub-200 us deadlines when no idle core already claimed the spin
+                // (prevents 1-2 ms OS Condvar overshoot on `svcSleepThread(20 us)` spin-waits
+                // even while all guest cores are busy running lower-priority threads).
+                const TIMER_SHORT_SPIN_NS: u64 = 200_000;
+                let mut wait_dur = tick_interval
                     .saturating_sub(last_observer_poll.elapsed())
                     .max(Duration::from_micros(50));
+                if let Some(wake_tick) = st.kernel.next_wake_tick() {
+                    let cur = clock.now_ticks();
+                    if wake_tick <= cur {
+                        continue;
+                    }
+                    let rem_ticks = u128::from(wake_tick.saturating_sub(cur));
+                    let tps = clock.effective_ticks_per_sec().max(1);
+                    let rem_ns = u64::try_from(rem_ticks.saturating_mul(1_000_000_000) / tps)
+                        .unwrap_or(u64::MAX);
+                    if rem_ns <= TIMER_SHORT_SPIN_NS
+                        && !st.in_guest.is_empty()
+                        && fast_yield.try_claim_short_sleep(wake_tick)
+                    {
+                        let wake_gen = st.kernel.scheduler().sched_gen();
+                        st.sync_fast_yield(&fast_yield);
+                        drop(st);
+                        while clock.now_ticks() < wake_tick {
+                            if fast_yield.sched_gen.load(Ordering::Acquire) != wake_gen
+                                || fast_yield.slow_gate.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        fast_yield.release_short_sleep(wake_tick);
+                        st = lock_shared_measured(&shared, &lock_metrics.timer);
+                        coalesced_gpu_polls = 0;
+                        continue;
+                    }
+                    wait_dur = wait_dur.min(Duration::from_nanos(rem_ns.max(50_000)));
+                }
                 st.sync_fast_yield(&fast_yield);
                 let (guard, _) = timer_cv
                     .wait_timeout(st, wait_dur)
@@ -1691,11 +1754,62 @@ fn run_core_worker<C, E, P, I, H>(
                         st = lock_shared_measured(shared, &lock_metrics.other);
                         continue;
                     }
-                    let wait_dur = if clock.is_real_time_paced() {
+                    // Precision sub-250 us wake for short guest sleeps / timeouts while other
+                    // cores are active: avoids 1-2 ms OS Condvar overshoot (up to 50x longer than
+                    // requested `svcSleepThread(20 us)` pauses) using a single claimed spinner.
+                    const CORE_SHORT_SPIN_NS: u64 = 250_000;
+                    let mut wait_dur = if clock.is_real_time_paced() {
                         Duration::from_millis(1)
                     } else {
                         Duration::from_millis(2)
                     };
+                    if let Some(wake_tick) = st.kernel.next_wake_tick() {
+                        let cur = clock.now_ticks();
+                        if wake_tick <= cur {
+                            let before = st.snapshot_running_cores();
+                            let _ = st.kernel.set_system_tick(cur);
+                            if st.notify_changed_cores(before.as_slice(), Some(core_idx), interrupts)
+                            {
+                                wakes.wake(&mut st);
+                            }
+                            is_idle = false;
+                            continue;
+                        }
+                        let rem_ticks = u128::from(wake_tick.saturating_sub(cur));
+                        let tps = clock.effective_ticks_per_sec().max(1);
+                        let rem_ns = u64::try_from(rem_ticks.saturating_mul(1_000_000_000) / tps)
+                            .unwrap_or(u64::MAX);
+                        if rem_ns <= CORE_SHORT_SPIN_NS
+                            && fast_yield.try_claim_short_sleep(wake_tick)
+                        {
+                            let wake_gen = st.kernel.scheduler().sched_gen();
+                            st.sync_fast_yield(fast_yield);
+                            drop(st);
+                            while clock.now_ticks() < wake_tick {
+                                if fast_yield.sched_gen.load(Ordering::Acquire) != wake_gen
+                                    || fast_yield.slow_gate.load(Ordering::Acquire)
+                                    || interrupts
+                                        .get(core_idx)
+                                        .is_some_and(|ih| !ih.pending().is_empty())
+                                {
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                            fast_yield.release_short_sleep(wake_tick);
+                            st = lock_shared_measured(shared, &lock_metrics.other);
+                            let fresh_tick = clock.now_ticks();
+                            let before = st.snapshot_running_cores();
+                            let _ = st.kernel.set_system_tick(fresh_tick);
+                            if st.notify_changed_cores(before.as_slice(), Some(core_idx), interrupts)
+                            {
+                                wakes.wake(&mut st);
+                            }
+                            is_idle = false;
+                            continue;
+                        }
+                        wait_dur = wait_dur.min(Duration::from_nanos(rem_ns.max(50_000)));
+                    }
                     let since = Instant::now();
                     st.sync_fast_yield(fast_yield);
                     st = wakes.wait(st, core_idx, CoreWait::Thread, wait_dur);
@@ -2405,6 +2519,10 @@ fn run_core_worker<C, E, P, I, H>(
                         pending_set_ctx = Some(ctx);
                     }
                 } else {
+                    let short_sleep_notify = imm == u16::from(SvcId::SleepThread.as_u8()) && {
+                        let timeout_ns = ctx.gpr(0).unwrap_or(0).cast_signed();
+                        timeout_ns > 0 && timeout_ns <= 250_000
+                    };
                     last_noop_yield = None;
                     st.unload(core_idx);
                     if let Some(ts) = st.threads.get_mut(&run_handle) {
@@ -2418,6 +2536,13 @@ fn run_core_worker<C, E, P, I, H>(
                         };
                     }
                     wakes.wake(&mut st);
+                    if short_sleep_notify
+                        && st.kernel.scheduler().running_thread(core_id).is_some()
+                    {
+                        // Another thread immediately took this core, so wake `viberden-timer`
+                        // to honor the short sleep deadline promptly.
+                        timer_cv.notify_one();
+                    }
                 }
 
                 if st.notify_changed_cores(before_svc.as_slice(), Some(core_idx), interrupts) {

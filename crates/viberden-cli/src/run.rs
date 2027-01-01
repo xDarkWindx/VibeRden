@@ -11750,8 +11750,18 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         };
         self.wait_rule2_for_phys(pr_slice, "wr")?;
         if let Some(h) = self.inner.land_handle {
-            if h.may_overlap_whole_page_report_phys(pr_slice)
-                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(pr_slice))
+            let (ssbo_has_records, ssbo_in_flight, ssbo_min, ssbo_max) =
+                h.dirty_ssbo_phys_bbox_snapshot_lockfree();
+            let maybe_ssbo = ssbo_in_flight
+                || (ssbo_has_records
+                    && pr_slice.iter().any(|&(s, l)| {
+                        s < ssbo_max
+                            && ssbo_min < s.saturating_add(l)
+                            && h.dirty_ssbo_pa_bloom_may_overlap_lockfree(s, l)
+                    }));
+            if maybe_ssbo
+                && (h.may_overlap_whole_page_report_phys(pr_slice)
+                    || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(pr_slice)))
             {
                 return Ok(None);
             }

@@ -3550,7 +3550,19 @@ impl MaxwellFrontExecutor {
                 stats.cbuf_updates = stats.cbuf_updates.saturating_add(1);
                 continue;
             }
-            if !pending_cbuf.is_empty() {
+            let skip_cbuf_flush = match &op_3d {
+                Front3dOp::ZPassCounter { .. } | Front3dOp::Barrier { .. } => true,
+                Front3dOp::SemaphoreReport {
+                    operation: 0 | 2,
+                    addr,
+                    ..
+                } if addr.get() == 0 => true,
+                Front3dOp::RenderCondition { addr, .. } => {
+                    !pending_cbuf.may_overlap(addr.get(), 24)
+                }
+                _ => false,
+            };
+            if !skip_cbuf_flush && !pending_cbuf.is_empty() {
                 pending_cbuf.flush(sink)?;
             }
             match op_3d {
@@ -3931,7 +3943,14 @@ impl MaxwellFrontExecutor {
         sink: &mut S,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        let is_3d_method = matches!(
+        let is_3d_or_noop = matches!(
+            op.kind,
+            MaxwellOpKind::BindSubchannel { .. }
+                | MaxwellOpKind::WaitForIdle
+                | MaxwellOpKind::WriteCacheFlush
+                | MaxwellOpKind::DmaInterrupt { .. }
+                | MaxwellOpKind::DmaFlush
+        ) || matches!(
             op.kind,
             MaxwellOpKind::EngineMethod(dispatch)
                 if matches!(
@@ -3939,7 +3958,7 @@ impl MaxwellFrontExecutor {
                     MaxwellEngineClass::Maxwell3d | MaxwellEngineClass::Ampere3d
                 )
         );
-        if !is_3d_method {
+        if !is_3d_or_noop {
             pending_cbuf.flush(sink)?;
         }
         match op.kind {

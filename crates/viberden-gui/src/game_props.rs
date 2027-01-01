@@ -23,6 +23,7 @@ pub(crate) enum GameMenuAction {
     LaunchWithoutCustomConfig,
     /// Starts the game where its newest save state left it.
     LaunchFromState,
+    ToggleFavorite,
     OpenSaveDir,
     OpenModDir,
     CopyTitleId,
@@ -31,18 +32,26 @@ pub(crate) enum GameMenuAction {
 }
 
 /// Attaches the per-game context menu to a library row and reports the picked entry.
-pub(crate) fn game_context_menu(resp: &egui::Response, game: &GameEntry) -> Option<GameMenuAction> {
+pub(crate) fn game_context_menu(
+    resp: &egui::Response,
+    game: &GameEntry,
+    is_favorite: bool,
+) -> Option<GameMenuAction> {
     let mut picked = None;
     resp.context_menu(|ui| {
         ui.label(RichText::new(&game.title).strong());
         ui.separator();
-        picked = game_menu_items(ui, game);
+        picked = game_menu_items(ui, game, is_favorite);
     });
     picked
 }
 
 /// The per-game entries, for any menu that acts on `game`.
-pub(crate) fn game_menu_items(ui: &mut egui::Ui, game: &GameEntry) -> Option<GameMenuAction> {
+pub(crate) fn game_menu_items(
+    ui: &mut egui::Ui,
+    game: &GameEntry,
+    is_favorite: bool,
+) -> Option<GameMenuAction> {
     let mut picked = None;
     let has_tid = game.title_id.is_some();
     menu_item(
@@ -65,6 +74,17 @@ pub(crate) fn game_menu_items(ui: &mut egui::Ui, game: &GameEntry) -> Option<Gam
         made.is_some(),
         &format!("Continuar do último estado{}", made.unwrap_or_default()),
         GameMenuAction::LaunchFromState,
+        &mut picked,
+    );
+    menu_item(
+        ui,
+        true,
+        if is_favorite {
+            "Remover dos favoritos"
+        } else {
+            "Favoritar"
+        },
+        GameMenuAction::ToggleFavorite,
         &mut picked,
     );
     ui.separator();
@@ -658,7 +678,7 @@ mod tests {
             };
             ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    picked = picked.or(game_menu_items(ui, game));
+                    picked = picked.or(game_menu_items(ui, game, false));
                 });
             })
         };

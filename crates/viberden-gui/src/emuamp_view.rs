@@ -850,7 +850,7 @@ fn render_emuamp_playlist(
                             *selected_idx = Some(idx);
                             actions.push(EmuAmpCommand::LaunchIndex(idx));
                         }
-                        if let Some(action) = game_context_menu(&resp, game) {
+                        if let Some(action) = game_context_menu(&resp, game, false) {
                             *selected_idx = Some(idx);
                             actions.push(EmuAmpCommand::GameMenu(idx, action));
                         }

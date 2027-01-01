@@ -20,7 +20,7 @@ use viberden_types::Platform;
 use crate::flex::{Item, distribute};
 use crate::game_props::{GameMenuAction, game_context_menu, game_menu_items};
 use crate::library::{GameEntry, platform_label};
-use crate::playtime::{PlayTimes, format_play_time};
+use crate::playtime::{PlayTimes, format_play_time, play_key};
 use crate::skin::{
     FULL_UV, Face, MAIN_WINDOW, Skin, corner, named, outer_size, paint_box, paint_gradient,
     text_size,
@@ -79,6 +79,7 @@ pub(crate) struct ThemedState {
 pub(crate) struct ThemedInput<'a> {
     pub(crate) games: &'a [GameEntry],
     pub(crate) play_times: &'a PlayTimes,
+    pub(crate) favorites: &'a BTreeSet<String>,
     pub(crate) sort: LibrarySort,
     pub(crate) card_size: CardSize,
     /// `(id, name)` of the installed interface themes.
@@ -111,12 +112,17 @@ fn visible_games(input: &ThemedInput<'_>, platform: Option<Platform>, search: &s
         .filter(|(_, g)| platform.is_none() || g.platform == platform)
         .filter(|(_, g)| needle.is_empty() || g.title.to_lowercase().contains(&needle))
         .collect();
-    // Stable: ties keep the library's alphabetical order.
+    // Stable: favorites stay pinned at top, and ties keep alphabetical order.
+    let is_fav = |g: &GameEntry| input.favorites.contains(&play_key(g));
     let played = |g: &GameEntry| input.play_times.get(g);
     match input.sort {
-        LibrarySort::Title => {}
-        LibrarySort::Recent => shown.sort_by_key(|(_, g)| std::cmp::Reverse(played(g).last)),
-        LibrarySort::PlayTime => shown.sort_by_key(|(_, g)| std::cmp::Reverse(played(g).seconds)),
+        LibrarySort::Title => shown.sort_by_key(|(_, g)| !is_fav(g)),
+        LibrarySort::Recent => {
+            shown.sort_by_key(|(_, g)| (!is_fav(g), std::cmp::Reverse(played(g).last)));
+        }
+        LibrarySort::PlayTime => {
+            shown.sort_by_key(|(_, g)| (!is_fav(g), std::cmp::Reverse(played(g).seconds)));
+        }
     }
     shown.into_iter().map(|(idx, _)| idx).collect()
 }
@@ -192,9 +198,11 @@ pub(crate) fn window_buttons(
     state: &mut ThemedState,
     bar: Rect,
 ) -> Vec<ThemedCommand> {
+    let empty_favs = BTreeSet::new();
     let input = &ThemedInput {
         games: &[],
         play_times: &PlayTimes::default(),
+        favorites: &empty_favs,
         sort: LibrarySort::default(),
         card_size: CardSize::default(),
         themes: &[],
@@ -701,7 +709,9 @@ impl View<'_, '_> {
         else {
             return;
         };
-        if let Some(action) = button_menu(button, |ui| game_menu_items(ui, game)).flatten() {
+        let is_fav = self.input.favorites.contains(&play_key(game));
+        if let Some(action) = button_menu(button, |ui| game_menu_items(ui, game, is_fav)).flatten()
+        {
             self.commands.push(ThemedCommand::GameMenu(idx, action));
         }
     }
@@ -938,7 +948,8 @@ impl View<'_, '_> {
         if resp.double_clicked() {
             self.commands.push(ThemedCommand::Launch(idx));
         }
-        if let Some(action) = game_context_menu(&resp, game) {
+        let is_fav = self.input.favorites.contains(&play_key(game));
+        if let Some(action) = game_context_menu(&resp, game, is_fav) {
             self.commands.push(ThemedCommand::GameMenu(idx, action));
         }
         resp.on_hover_text(&game.title);
@@ -1336,9 +1347,12 @@ mod tests {
     }
 
     fn input<'a>(games: &'a [GameEntry], play_times: &'a PlayTimes) -> ThemedInput<'a> {
+        static EMPTY_FAVS: std::sync::LazyLock<BTreeSet<String>> =
+            std::sync::LazyLock::new(BTreeSet::new);
         ThemedInput {
             games,
             play_times,
+            favorites: &EMPTY_FAVS,
             sort: LibrarySort::Title,
             card_size: CardSize::Medium,
             themes: &[],

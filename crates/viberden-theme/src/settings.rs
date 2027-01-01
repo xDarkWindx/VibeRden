@@ -1,6 +1,6 @@
 //! Zero-bloat `GuiSettings` model, platform/RAM compatibility validation, and `key=value` codec.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use viberden_policy::{FAST_PRESET, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicySet};
@@ -589,6 +589,8 @@ pub struct GuiSettings {
     pub metadata_dir: Option<String>,
     /// Game search directories scanned for `.nro` and `ExeFS` folders.
     pub game_dirs: Vec<String>,
+    /// Favorited game keys (`Title ID` or fallback path) pinned to the top of the library.
+    pub favorite_games: BTreeSet<String>,
     /// Last opened `.nro` file or `ExeFS` folder.
     pub last_file: Option<String>,
     /// Selected CPU execution backend.
@@ -648,6 +650,7 @@ impl Default for GuiSettings {
             custom_themes_dir: None,
             metadata_dir: None,
             game_dirs: Vec::new(),
+            favorite_games: BTreeSet::new(),
             last_file: None,
             cpu_backend: GuiCpuBackend::Dynarmic,
             platform: None,
@@ -674,6 +677,22 @@ impl Default for GuiSettings {
 }
 
 impl GuiSettings {
+    /// Returns whether `key` (Title ID or path) is pinned as a favorite game.
+    #[must_use]
+    pub fn is_favorite_game(&self, key: &str) -> bool {
+        self.favorite_games.contains(key)
+    }
+
+    /// Toggles `key` in `favorite_games`, returning `true` if now favorited.
+    pub fn toggle_favorite_game(&mut self, key: String) -> bool {
+        if self.favorite_games.remove(&key) {
+            false
+        } else {
+            self.favorite_games.insert(key);
+            true
+        }
+    }
+
     /// Returns whether a `LOG_GROUP_*` bitflag is enabled.
     #[must_use]
     pub const fn has_log_group(&self, flag: u8) -> bool {
@@ -963,6 +982,9 @@ impl GuiSettings {
         for dir in &self.game_dirs {
             let _ = writeln!(out, "game_dir={dir}");
         }
+        for fav in &self.favorite_games {
+            let _ = writeln!(out, "favorite_game={fav}");
+        }
         if let Some(ref file) = self.last_file {
             let _ = writeln!(out, "last_file={file}");
         }
@@ -1120,6 +1142,11 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
         "game_dir" => {
             if !val.is_empty() {
                 cfg.game_dirs.push(val.to_owned());
+            }
+        }
+        "favorite_game" => {
+            if !val.is_empty() {
+                cfg.favorite_games.insert(val.to_owned());
             }
         }
         "last_file" => cfg.last_file = opt_nonempty(val),

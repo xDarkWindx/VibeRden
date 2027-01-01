@@ -871,6 +871,10 @@ impl VibeRdenApp {
                 self.launch_game(idx, ctx, true, true);
                 Ok(())
             }
+            GameMenuAction::ToggleFavorite => {
+                self.toggle_favorite_at(idx);
+                Ok(())
+            }
             GameMenuAction::OpenSaveDir => open_in_file_manager(&game_save_dir(
                 &self.settings,
                 &self.runtime_settings,
@@ -1092,6 +1096,7 @@ impl VibeRdenApp {
                 StandardCommand::ToggleLog => self.show_console_log = !self.show_console_log,
                 StandardCommand::DismissNotice => self.dismiss_notice(),
                 StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
+                StandardCommand::ToggleFavorite(idx) => self.toggle_favorite_at(idx),
                 StandardCommand::GameMenu(idx, action) => {
                     self.handle_game_menu(idx, action, ctx);
                 }
@@ -1135,6 +1140,15 @@ impl VibeRdenApp {
         out.video_rect
     }
 
+    fn toggle_favorite_at(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx) else {
+            return;
+        };
+        let key = play_key(game);
+        self.settings.toggle_favorite_game(key);
+        self.persist_settings();
+    }
+
     fn show_standard(
         &mut self,
         ctx: &egui::Context,
@@ -1152,6 +1166,7 @@ impl VibeRdenApp {
             &layers.library,
             &mut self.assets,
             &self.games,
+            &self.play_times,
             &mut self.selected_idx,
             &mut self.search,
             &running,
@@ -1194,6 +1209,7 @@ impl VibeRdenApp {
         let input = ThemedInput {
             games: &self.games,
             play_times: &self.play_times,
+            favorites: &self.settings.favorite_games,
             sort: self.settings.library_sort,
             card_size: self.settings.card_size,
             themes: &themes,

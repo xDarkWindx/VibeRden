@@ -1,10 +1,12 @@
 //! Clean, friendly Portuguese UI for standard Vibeden themes (`classic`, `studio`, `lounge`, `terialemen`, custom).
 
+use std::time::{Duration, UNIX_EPOCH};
+
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use viberden_session::DockedMode;
 use viberden_theme::{
-    GuiSettings, LayoutNode, LayoutNodeKind, LibraryViewMode, ResolvedLibrary, ResolvedUi,
-    ThemeCatalog,
+    GuiSettings, LayoutNode, LayoutNodeKind, LibrarySort, LibraryViewMode, ResolvedLibrary,
+    ResolvedUi, ThemeCatalog,
 };
 
 use crate::assets::ThemeAssetCache;
@@ -16,6 +18,7 @@ use crate::game_props::{GameMenuAction, game_context_menu};
 use crate::game_view::show_game;
 use crate::library::{GameEntry, format_size, platform_label};
 use crate::nine_slice::{paint_contained_art, to_color32};
+use crate::playtime::{PlayTimes, ago, play_key};
 use crate::runner::{CliRunner, LiveTelemetry, RuntimeSettings};
 use crate::settings_ui::library_view_label;
 use crate::state_bar::{BAR_ROOM, show_state_bar};
@@ -36,6 +39,7 @@ pub(crate) enum StandardCommand {
     AddFolder,
     OpenSettings,
     LaunchIndex(usize),
+    ToggleFavorite(usize),
     GameMenu(usize, GameMenuAction),
     StopGame,
     RestartGame,
@@ -158,6 +162,7 @@ pub(crate) fn show_standard_view(
     lib_resolved: &ResolvedLibrary,
     assets: &mut ThemeAssetCache,
     games: &[GameEntry],
+    play_times: &PlayTimes,
     selected_idx: &mut Option<usize>,
     search: &mut String,
     running: &RunningInput<'_>,
@@ -208,11 +213,12 @@ pub(crate) fn show_standard_view(
         )
         .show(ctx, |ui| {
             let needle = search.trim().to_lowercase();
-            let filtered: Vec<(usize, &GameEntry)> = games
+            let mut filtered: Vec<(usize, &GameEntry)> = games
                 .iter()
                 .enumerate()
                 .filter(|(_, g)| needle.is_empty() || g.title.to_lowercase().contains(&needle))
                 .collect();
+            sort_library_entries(&mut filtered, settings, play_times);
             if filtered.is_empty() {
                 render_empty(ui, games.is_empty(), &pal);
                 return;
@@ -241,6 +247,7 @@ pub(crate) fn show_standard_view(
                     &filtered,
                     selected_idx,
                     settings,
+                    play_times,
                     show_details,
                     reveal,
                     assets,
@@ -248,7 +255,16 @@ pub(crate) fn show_standard_view(
                     actions,
                 ),
                 LibraryViewMode::Grid => {
-                    render_grid_view(ui, &filtered, selected_idx, reveal, assets, &pal, actions);
+                    render_grid_view(
+                        ui,
+                        &filtered,
+                        selected_idx,
+                        settings,
+                        reveal,
+                        assets,
+                        &pal,
+                        actions,
+                    );
                 }
                 LibraryViewMode::Carousel => {
                     render_carousel_view(
@@ -256,6 +272,7 @@ pub(crate) fn show_standard_view(
                         &filtered,
                         selected_idx,
                         settings,
+                        play_times,
                         assets,
                         &pal,
                         actions,
@@ -372,6 +389,24 @@ fn render_top_bar(
                             actions.push(StandardCommand::SaveSettings);
                         }
                     }
+                    ui.separator();
+                    let recent_on = settings.library_sort == LibrarySort::Recent;
+                    if ui
+                        .selectable_label(recent_on, "Recentes")
+                        .on_hover_text(if recent_on {
+                            "Ordenado por jogados recentemente (clique para voltar para A–Z)"
+                        } else {
+                            "Ordenar por jogados recentemente"
+                        })
+                        .clicked()
+                    {
+                        settings.library_sort = if recent_on {
+                            LibrarySort::Title
+                        } else {
+                            LibrarySort::Recent
+                        };
+                        actions.push(StandardCommand::SaveSettings);
+                    }
                     ui.add_space(6.0);
                     let width = ui.available_width().clamp(60.0, 320.0);
                     ui.add(
@@ -445,6 +480,7 @@ fn render_list_view(
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
     settings: &GuiSettings,
+    play_times: &PlayTimes,
     show_details: bool,
     reveal: Option<usize>,
     assets: &mut ThemeAssetCache,
@@ -475,6 +511,7 @@ fn render_list_view(
                     filtered,
                     selected_idx,
                     settings,
+                    play_times,
                     reveal,
                     assets,
                     pal,
@@ -494,6 +531,7 @@ fn render_list_view(
                         filtered,
                         *selected_idx,
                         settings,
+                        play_times,
                         assets,
                         pal,
                         actions,
@@ -504,11 +542,105 @@ fn render_list_view(
     });
 }
 
+/// Orders `filtered` with favorited games pinned first, then by `settings.library_sort`.
+fn sort_library_entries(
+    filtered: &mut [(usize, &GameEntry)],
+    settings: &GuiSettings,
+    play_times: &PlayTimes,
+) {
+    let is_fav = |g: &GameEntry| settings.is_favorite_game(&play_key(g));
+    let played = |g: &GameEntry| play_times.get(g);
+    match settings.library_sort {
+        LibrarySort::Title => filtered.sort_by_key(|(_, g)| !is_fav(g)),
+        LibrarySort::Recent => {
+            filtered.sort_by_key(|(_, g)| (!is_fav(g), std::cmp::Reverse(played(g).last)));
+        }
+        LibrarySort::PlayTime => {
+            filtered.sort_by_key(|(_, g)| (!is_fav(g), std::cmp::Reverse(played(g).seconds)));
+        }
+    }
+}
+
+/// Draws a crisp 5-pointed vector star (gold filled when favorited, clean outline otherwise).
+fn paint_star(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    filled: bool,
+    color: Color32,
+) {
+    let inner = radius * 0.43;
+    let mut pts = [egui::Pos2::ZERO; 10];
+    for (k, pt) in pts.iter_mut().enumerate() {
+        let r = if k % 2 == 0 { radius } else { inner };
+        let step = f32::from(u8::try_from(k).unwrap_or(0));
+        let angle = -std::f32::consts::FRAC_PI_2 + step * (std::f32::consts::TAU / 10.0);
+        *pt = egui::pos2(center.x + r * angle.cos(), center.y + r * angle.sin());
+    }
+    if filled {
+        for k in 0..10 {
+            let next = (k + 1) % 10;
+            painter.add(egui::Shape::convex_polygon(
+                vec![center, pts[k], pts[next]],
+                color,
+                Stroke::NONE,
+            ));
+        }
+    } else {
+        painter.add(egui::Shape::closed_line(
+            pts.to_vec(),
+            Stroke::new(1.3_f32, color),
+        ));
+    }
+}
+
+fn star_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    favorite: bool,
+    bordered: bool,
+    pal: &StdPalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let gold = Color32::from_rgb(245, 195, 65);
+    let radius = CornerRadius::same(pal.radius.min(6));
+    if bordered {
+        let fill = if resp.hovered() {
+            pal.accent.gamma_multiply(0.18)
+        } else {
+            pal.surface
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, if favorite { gold } else { pal.border }),
+            egui::StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, radius, pal.accent.gamma_multiply(0.16));
+    }
+    let color = if favorite || resp.hovered() {
+        gold
+    } else {
+        pal.muted.gamma_multiply(0.7)
+    };
+    let star_r = (rect.width().min(rect.height()) * 0.33).max(5.5);
+    paint_star(ui.painter(), rect.center(), star_r, favorite, color);
+    resp.on_hover_text(if favorite {
+        "Remover dos favoritos"
+    } else {
+        "Favoritar (fixar no topo da lista)"
+    })
+}
+
 /// Selects, starts or opens the menu of the game whose row or card is `resp`.
 fn use_entry(
     resp: &egui::Response,
     idx: usize,
     game: &GameEntry,
+    is_favorite: bool,
     selected_idx: &mut Option<usize>,
     actions: &mut Vec<StandardCommand>,
 ) {
@@ -518,7 +650,7 @@ fn use_entry(
     if resp.double_clicked() {
         actions.push(StandardCommand::LaunchIndex(idx));
     }
-    if let Some(action) = game_context_menu(resp, game) {
+    if let Some(action) = game_context_menu(resp, game, is_favorite) {
         actions.push(StandardCommand::GameMenu(idx, action));
     }
 }
@@ -595,6 +727,7 @@ fn render_list_rows(
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
     settings: &GuiSettings,
+    play_times: &PlayTimes,
     reveal: Option<usize>,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
@@ -611,6 +744,7 @@ fn render_list_rows(
             let Some(&(idx, game)) = filtered.get(row) else {
                 return;
             };
+            let is_fav = settings.is_favorite_game(&play_key(game));
             let size = Vec2::new(ui.available_width() - 4.0, LIST_ROW);
             let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
             paint_entry(ui, &resp, *selected_idx == Some(idx), pal);
@@ -631,7 +765,15 @@ fn render_list_rows(
                 game.kind.label(),
                 pal.muted,
             );
+            let mut star_interacted = false;
             row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let star_resp = star_button(ui, Vec2::splat(26.0), is_fav, false, pal);
+                if star_resp.clicked() {
+                    actions.push(StandardCommand::ToggleFavorite(idx));
+                    star_interacted = true;
+                } else if star_resp.hovered() {
+                    star_interacted = true;
+                }
                 let kind = RichText::new(game.kind.label()).small().strong();
                 ui.add(line(kind, pal.accent));
                 let size = RichText::new(format_size(game.size_bytes)).small();
@@ -639,11 +781,14 @@ fn render_list_rows(
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.add(line(RichText::new(&game.title).strong(), pal.text));
-                    let sub = RichText::new(format_row_subtitle(game, settings)).small();
+                    let sub =
+                        RichText::new(format_row_subtitle(game, settings, play_times)).small();
                     ui.add(line(sub, pal.muted));
                 });
             });
-            use_entry(&resp, idx, game, selected_idx, actions);
+            if !star_interacted {
+                use_entry(&resp, idx, game, is_fav, selected_idx, actions);
+            }
         },
     );
 }
@@ -663,10 +808,15 @@ fn grid_columns(width: f32) -> (usize, f32) {
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grid view renders thumbnail cards with favorite indicators and selection"
+)]
 fn render_grid_view(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
+    settings: &GuiSettings,
     reveal: Option<usize>,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
@@ -686,6 +836,7 @@ fn render_grid_view(
             ui.horizontal(|ui| {
                 let start = row.saturating_mul(columns);
                 for &(idx, game) in filtered.iter().skip(start).take(columns) {
+                    let is_fav = settings.is_favorite_game(&play_key(game));
                     let (rect, resp) = ui.allocate_exact_size(card, egui::Sense::click());
                     paint_entry(ui, &resp, *selected_idx == Some(idx), pal);
                     let mut inner = ui.new_child(
@@ -709,18 +860,41 @@ fn render_grid_view(
                     inner.add(line(RichText::new(&game.title).strong(), pal.text));
                     let about = format!("{} • {}", game.kind.label(), format_size(game.size_bytes));
                     inner.add(line(RichText::new(about).small(), pal.muted));
-                    use_entry(&resp, idx, game, selected_idx, actions);
+                    let mut star_interacted = false;
+                    if is_fav || resp.hovered() {
+                        let star_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.right() - 32.0, rect.top() + 8.0),
+                            Vec2::splat(24.0),
+                        );
+                        let mut badge_ui = ui.new_child(egui::UiBuilder::new().max_rect(star_rect));
+                        let star_resp =
+                            star_button(&mut badge_ui, Vec2::splat(24.0), is_fav, true, pal);
+                        if star_resp.clicked() {
+                            actions.push(StandardCommand::ToggleFavorite(idx));
+                            star_interacted = true;
+                        } else if star_resp.hovered() {
+                            star_interacted = true;
+                        }
+                    }
+                    if !star_interacted {
+                        use_entry(&resp, idx, game, is_fav, selected_idx, actions);
+                    }
                 }
             });
         },
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carousel view renders details sidebar alongside horizontal cover strip"
+)]
 fn render_carousel_view(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
     settings: &GuiSettings,
+    play_times: &PlayTimes,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
@@ -732,7 +906,16 @@ fn render_carousel_view(
         *selected_idx = Some(idx);
     }
 
-    render_details_sidebar(ui, filtered, *selected_idx, settings, assets, pal, actions);
+    render_details_sidebar(
+        ui,
+        filtered,
+        *selected_idx,
+        settings,
+        play_times,
+        assets,
+        pal,
+        actions,
+    );
     ui.add_space(12.0);
 
     egui::ScrollArea::horizontal()
@@ -741,6 +924,7 @@ fn render_carousel_view(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 for (pos, &(idx, game)) in filtered.iter().enumerate() {
+                    let is_fav = settings.is_favorite_game(&play_key(game));
                     let is_center = pos == active_pos;
                     let art_side = if is_center { 128.0_f32 } else { 96.0_f32 };
                     let card_w = art_side + 16.0;
@@ -787,7 +971,7 @@ fn render_carousel_view(
                     if resp.double_clicked() {
                         actions.push(StandardCommand::LaunchIndex(idx));
                     }
-                    if let Some(action) = game_context_menu(&resp, game) {
+                    if let Some(action) = game_context_menu(&resp, game, is_fav) {
                         *selected_idx = Some(idx);
                         actions.push(StandardCommand::GameMenu(idx, action));
                     }
@@ -796,11 +980,16 @@ fn render_carousel_view(
         });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "details sidebar renders preview art, metadata, play record, and action buttons"
+)]
 fn render_details_sidebar(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: Option<usize>,
     settings: &GuiSettings,
+    play_times: &PlayTimes,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
@@ -811,6 +1000,8 @@ fn render_details_sidebar(
     let Some((idx, game)) = selected else {
         return;
     };
+    let is_fav = settings.is_favorite_game(&play_key(game));
+    let played = play_times.get(game);
     egui::Frame::NONE
         .fill(pal.surface_alt)
         .stroke(Stroke::new(1.0_f32, pal.border))
@@ -860,6 +1051,10 @@ fn render_details_sidebar(
                 if let Some(ref genre) = game.metadata.genre {
                     ui.label(RichText::new(format!("• {genre}")).color(pal.muted));
                 }
+                if played.last > 0 {
+                    let when = ago(UNIX_EPOCH + Duration::from_secs(played.last));
+                    ui.label(RichText::new(format!("• Jogado {when}")).color(pal.muted));
+                }
             });
             if let Some(ref desc) = game.metadata.description {
                 ui.add_space(6.0);
@@ -892,21 +1087,34 @@ fn render_details_sidebar(
                 if ui.add(properties).clicked() {
                     actions.push(StandardCommand::GameMenu(idx, GameMenuAction::Configure));
                 }
+                if star_button(ui, Vec2::splat(30.0), is_fav, true, pal).clicked() {
+                    actions.push(StandardCommand::ToggleFavorite(idx));
+                }
             });
         });
 }
 
-fn format_row_subtitle(game: &GameEntry, settings: &GuiSettings) -> String {
-    let mut parts: Vec<&str> = Vec::new();
+fn format_row_subtitle(
+    game: &GameEntry,
+    settings: &GuiSettings,
+    play_times: &PlayTimes,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
     if let Some(ref dev) = game.metadata.developer {
-        parts.push(dev.as_str());
+        parts.push(dev.clone());
     }
     if let Some(ref genre) = game.metadata.genre {
-        parts.push(genre.as_str());
+        parts.push(genre.clone());
     }
-    parts.push(platform_label(game.platform.or(settings.platform)));
+    parts.push(platform_label(game.platform.or(settings.platform)).to_owned());
     if let Some(ref version) = game.version {
-        parts.push(version.as_str());
+        parts.push(version.clone());
+    }
+    if settings.library_sort == LibrarySort::Recent {
+        let last = play_times.get(game).last;
+        if last > 0 {
+            parts.push(ago(UNIX_EPOCH + Duration::from_secs(last)));
+        }
     }
     parts.join(" • ")
 }

@@ -9518,7 +9518,8 @@ mod tests {
         // Of the two, only the single write is not one of constants.
         assert_eq!(host.non_inline_write_epoch(), not_inline + 1);
         assert_eq!(host.settled_write_epoch(), host.begun_write_epoch());
-        assert!(host.begun_write_epoch() >= 3);
+        // One for the batch and one for the single write.
+        assert_eq!(host.begun_write_epoch(), 2);
     }
 
     #[test]

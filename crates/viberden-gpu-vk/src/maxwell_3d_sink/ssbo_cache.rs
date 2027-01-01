@@ -1108,6 +1108,10 @@ pub(crate) struct SsboContentCache {
     pub(super) last_entry: (u64, u64, WindowEnd, usize),
     pub(super) lookup_cache: Box<[(u64, u64, WindowEnd, usize, u32)]>,
     pub(super) lookup_clear_gen: u32,
+    /// 16-slot MRU window cache for compute SSBO bindings (both RO and RW under resident mode),
+    /// mirroring `DataStage::ro_ssbo_windows` for 3D draws.
+    pub(super) compute_ssbo_windows: [RoSsboWindowHint; RO_SSBO_WINDOW_SLOTS],
+    pub(super) compute_ssbo_windows_len: usize,
     /// 2 KiB (16,384-bit, 2-hash) L1-resident bloom filter of physical 4 KiB pages currently in
     /// `hot_pages` across all entries, used to ignore unrelated `InlineCbufBatch` writes in O(1).
     pub(super) hot_pages_bloom: Box<[u64; SSBO_HOT_BLOOM_WORDS]>,
@@ -1961,6 +1965,8 @@ impl Default for SsboContentCache {
             lookup_cache: vec![(0, 0, WindowEnd::Unmapped, usize::MAX, 0); SSBO_LOOKUP_CACHE_SLOTS]
                 .into_boxed_slice(),
             lookup_clear_gen: 1,
+            compute_ssbo_windows: [RoSsboWindowHint::default(); RO_SSBO_WINDOW_SLOTS],
+            compute_ssbo_windows_len: 0,
             hot_pages_bloom: Box::new([0; SSBO_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
@@ -2489,6 +2495,7 @@ impl SsboContentCache {
     #[inline]
     fn invalidate_lookup(&mut self) {
         self.last_entry = NO_WINDOW;
+        self.compute_ssbo_windows_len = 0;
         self.lookup_clear_gen = self.lookup_clear_gen.wrapping_add(1);
         if self.lookup_clear_gen == 0 {
             self.lookup_clear_gen = 1;
@@ -4057,6 +4064,10 @@ impl SsboContentCache {
         clippy::too_many_arguments,
         reason = "hot-path per-binding resolver sharing draw-wide epoch snapshots"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path fast SSBO window lookup passes pre-captured per-draw epochs without cloning"
+    )]
     pub(super) fn resolve_ro_window_binding(
         &mut self,
         windows: &mut [RoSsboWindowHint; RO_SSBO_WINDOW_SLOTS],
@@ -4078,6 +4089,115 @@ impl SsboContentCache {
         eff_epochs: &mut Option<(Option<u64>, Option<u64>)>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<(SsboBytes, bool)> {
+        self.resolve_window_binding_inner(
+            Some((windows, windows_len)),
+            validated_mask,
+            aligned_base,
+            min_aligned,
+            reach,
+            align,
+            false,
+            true,
+            gmmu_raw,
+            host_raw,
+            armed,
+            cur_global,
+            cur_non_inline,
+            has_pending_syncs,
+            maybe_overlays,
+            cur_dirty_ssbo_land_gen,
+            dirty_surfaces,
+            eff_epochs,
+            bus,
+        )
+    }
+
+    /// Fast O(1) window lookup for compute SSBO bindings (both RO and RW under resident mode),
+    /// reusing the same validated-window MRU and inline hot-page diff path as 3D draw RO SSBOs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path compute SSBO window lookup passes pre-captured per-dispatch epochs"
+    )]
+    pub(super) fn resolve_compute_window_binding(
+        &mut self,
+        validated_mask: &mut u16,
+        aligned_base: u64,
+        min_aligned: u64,
+        reach: BindingReach,
+        align: u64,
+        writable: bool,
+        gmmu_raw: u64,
+        host_raw: Option<u64>,
+        armed: u64,
+        cur_global: Option<u64>,
+        cur_non_inline: Option<u64>,
+        has_pending_syncs: bool,
+        maybe_overlays: bool,
+        cur_dirty_ssbo_land_gen: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        eff_epochs: &mut Option<(Option<u64>, Option<u64>)>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<(SsboBytes, bool)> {
+        // Writable SSBOs always require `host_cached` (even in `Resident` mode) so `vk-worker`
+        // keeps a shadow buffer for sparse readback diffing (`diff_dirty_from_staging`).
+        let need_host_cached = writable;
+        self.resolve_window_binding_inner(
+            None,
+            validated_mask,
+            aligned_base,
+            min_aligned,
+            reach,
+            align,
+            need_host_cached,
+            false,
+            gmmu_raw,
+            host_raw,
+            armed,
+            cur_global,
+            cur_non_inline,
+            has_pending_syncs,
+            maybe_overlays,
+            cur_dirty_ssbo_land_gen,
+            dirty_surfaces,
+            eff_epochs,
+            bus,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "shared validated-window fast path for 3D RO SSBOs and compute RO/RW SSBOs"
+    )]
+    fn resolve_window_binding_inner(
+        &mut self,
+        external_windows: Option<(&mut [RoSsboWindowHint; RO_SSBO_WINDOW_SLOTS], &mut usize)>,
+        validated_mask: &mut u16,
+        aligned_base: u64,
+        min_aligned: u64,
+        reach: BindingReach,
+        align: u64,
+        need_host_cached: bool,
+        count_draw_misses: bool,
+        gmmu_raw: u64,
+        host_raw: Option<u64>,
+        armed: u64,
+        cur_global: Option<u64>,
+        cur_non_inline: Option<u64>,
+        has_pending_syncs: bool,
+        maybe_overlays: bool,
+        cur_dirty_ssbo_land_gen: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        eff_epochs: &mut Option<(Option<u64>, Option<u64>)>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<(SsboBytes, bool)> {
+        let (windows, windows_len) = match external_windows {
+            Some(ext) => ext,
+            None => (
+                &mut self.compute_ssbo_windows,
+                &mut self.compute_ssbo_windows_len,
+            ),
+        };
         let wanted = reach.wanted();
         let mut match_idx = None;
         for (i, w) in windows.iter().take(*windows_len).enumerate() {
@@ -4152,16 +4272,22 @@ impl SsboContentCache {
             }
         }
         let Some(idx) = match_idx else {
-            DRAW_SSBO_MISS_NO_WIN.fetch_add(1, Ordering::Relaxed);
+            if count_draw_misses {
+                DRAW_SSBO_MISS_NO_WIN.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         };
         let w = windows[idx];
         let Some(entry) = self.entries.get_slot_mut(w.slab_slot) else {
-            DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+            if count_draw_misses {
+                DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         };
-        if entry.content_id != w.content_id {
-            DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+        if entry.content_id != w.content_id || (need_host_cached && !entry.host_cached) {
+            if count_draw_misses {
+                DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
         let bit = 1_u16 << idx;
@@ -4170,13 +4296,17 @@ impl SsboContentCache {
                 || (entry.gpu_dirty && has_pending_syncs)
                 || (maybe_overlays && self.dirty_ssbos.has_pending_overlays_for(w.content_id))
             {
-                DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                if count_draw_misses {
+                    DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                }
                 return None;
             }
             let (cur_gmmu, cur_host) = if entry.end.is_cap() {
                 let (eg, eh) = *eff_epochs.get_or_insert_with(|| effective_mapping_epochs(bus));
                 let Some(g) = eg else {
-                    DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                    if count_draw_misses {
+                        DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                    }
                     return None;
                 };
                 (g, eh)
@@ -4184,7 +4314,9 @@ impl SsboContentCache {
                 (gmmu_raw, host_raw)
             };
             if entry.gmmu_mapping_gen != cur_gmmu || entry.host_mapping_epoch != cur_host {
-                DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                if count_draw_misses {
+                    DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                }
                 return None;
             }
             if entry.armed_invalidation_epoch != Some(armed) {
@@ -4196,7 +4328,9 @@ impl SsboContentCache {
                     let stamps_ok = entry.page_stamps.len() <= 64
                         && bus.validate_gpu_page_epochs(&entry.page_stamps);
                     if !stamps_ok {
-                        DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                        if count_draw_misses {
+                            DRAW_SSBO_MISS_VAL.fetch_add(1, Ordering::Relaxed);
+                        }
                         return None;
                     }
                     entry.region_epochs = ArmedRegionEpochs::capture(bus, &entry.page_stamps);
@@ -4209,7 +4343,9 @@ impl SsboContentCache {
         let avail_len = entry.byte_len.checked_sub(rel_off)?;
         let asked = reach.within(rel_off, rel_off.saturating_add(avail_len));
         if entry.left_out.overlaps(&asked) {
-            DRAW_SSBO_MISS_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+            if count_draw_misses {
+                DRAW_SSBO_MISS_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
         if !entry.hot_pages.is_empty() && entry.hot_overlaps(&asked) {
@@ -4638,6 +4774,36 @@ impl SsboContentCache {
             let idx = m.trailing_zeros() as usize;
             m &= m.wrapping_sub(1);
             if let Some(w) = windows.get(idx)
+                && let Some(entry) = self.entries.get_slot_mut(w.slab_slot)
+            {
+                entry.last_used = seq;
+            }
+        }
+        self.hits = self.hits.saturating_add(hit_count);
+        for _ in 0..hit_count {
+            self.local_fast_ro_hits.bump();
+            if let Some(p) = perf {
+                bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
+            }
+        }
+    }
+
+    /// Marks `validated_mask` compute windows as recently used and updates hit counters after
+    /// compute bindings resolved via [`Self::resolve_compute_window_binding`].
+    #[inline]
+    pub(super) fn note_compute_window_hit(
+        &mut self,
+        validated_mask: u16,
+        hit_count: u64,
+        perf: Option<&Vk3dPerfAtomics>,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let mut m = validated_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m.wrapping_sub(1);
+            if let Some(w) = self.compute_ssbo_windows.get(idx)
                 && let Some(entry) = self.entries.get_slot_mut(w.slab_slot)
             {
                 entry.last_used = seq;

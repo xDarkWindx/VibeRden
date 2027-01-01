@@ -4,6 +4,7 @@ import android.os.SystemClock;
 
 import java.io.BufferedReader;
 import java.io.EOFException;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
@@ -62,8 +63,9 @@ final class Session {
         this.listener = listener;
     }
 
-    void start(String game, boolean docked) {
-        new Thread(() -> run(game, docked), "session").start();
+    /** @param state what the game goes on from, or null to start it */
+    void start(String game, boolean docked, File state) {
+        new Thread(() -> run(game, docked, state), "session").start();
     }
 
     /** Buttons of both count; a stick that the gamepad leaves alone is the drawn one. */
@@ -94,7 +96,7 @@ final class Session {
         }
     }
 
-    private void run(String game, boolean docked) {
+    private void run(String game, boolean docked, File state) {
         int exitCode = -1;
         try (ServerSocketChannel server = ServerSocketChannel.open()) {
             server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
@@ -102,7 +104,7 @@ final class Session {
             emulator.clearLeftovers();
             emulator.keepLog();
             Process started = emulator
-                .run(game, server.socket().getLocalPort(), docked)
+                .run(game, server.socket().getLocalPort(), docked, state)
                 .start();
             started.getOutputStream().close();
             synchronized (lock) {

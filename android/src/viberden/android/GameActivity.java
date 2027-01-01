@@ -62,7 +62,7 @@ public final class GameActivity extends Activity implements Session.Listener {
 
         session = new Session(new Emulator(this), this);
         session.start(getIntent().getStringExtra(GAME),
-            getIntent().getBooleanExtra(DOCKED, false));
+            getIntent().getBooleanExtra(DOCKED, false), null);
     }
 
     @Override

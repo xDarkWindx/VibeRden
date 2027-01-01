@@ -42,6 +42,7 @@ final class Emulator {
     private final File importedDriver;
     private final File user;
     private final File sdCard;
+    private final File states;
     private final File temporary;
 
     Emulator(Context context) {
@@ -60,6 +61,7 @@ final class Emulator {
         importedDriver = new File(files, "driver/vulkan.so");
         user = new File(files, "user");
         sdCard = new File(files, "sd");
+        states = new File(files, "states");
         temporary = context.getCacheDir();
         for (File folder : new File[] {
             ownGames, library, user, sdCard, keys.getParentFile(), importedDriver.getParentFile(),
@@ -161,7 +163,13 @@ final class Emulator {
         return start(List.of("library-scan", "--keys", keys.getPath(), "--out", library.getPath()));
     }
 
-    ProcessBuilder run(String game, int framePort, boolean docked) {
+    /** Where the state of this game is kept. */
+    File stateOf(String game) {
+        return new File(states, new File(game).getName() + ".vrstate");
+    }
+
+    /** @param state what the game goes on from, or null to start it */
+    ProcessBuilder run(String game, int framePort, boolean docked, File state) {
         List<String> arguments = new ArrayList<>(List.of("run", game));
         if (needsKeys(game)) {
             arguments.addAll(List.of("--keys", keys.getPath()));
@@ -175,6 +183,9 @@ final class Emulator {
             "--frame-tcp", "127.0.0.1:" + framePort,
             "--control-pipe", control.getPath(),
             "--log-file", log.getPath()));
+        if (state != null) {
+            arguments.addAll(List.of("--load-state", state.getPath()));
+        }
         return start(arguments);
     }
 
@@ -226,9 +237,20 @@ final class Emulator {
 
     /** Sends one command to the running game. Throws while nobody listens or if it says no. */
     void command(String method) throws IOException {
+        command(method, "", 2000);
+    }
+
+    /** Keeps the running game as it is now, in place of the state before. Ends when it is written. */
+    void saveState(File state) throws IOException {
+        Files.createDirectories(states.toPath());
+        String path = JSONObject.quote(state.getPath());
+        command("save_state", ",\"params\":{\"path\":" + path + "}", 60_000);
+    }
+
+    private void command(String method, String more, int patienceMs) throws IOException {
         try (LocalSocket socket = connect()) {
-            socket.setSoTimeout(2000);
-            String line = "{\"id\":1,\"method\":\"" + method + "\"}\n";
+            socket.setSoTimeout(patienceMs);
+            String line = "{\"id\":1,\"method\":\"" + method + "\"" + more + "}\n";
             socket.getOutputStream().write(line.getBytes(StandardCharsets.UTF_8));
             String answer = new BufferedReader(new InputStreamReader(
                 socket.getInputStream(), StandardCharsets.UTF_8)).readLine();

@@ -5282,9 +5282,7 @@ impl WorkerState {
                         break;
                     }
                     idx = idx.saturating_add(1);
-                    if (idx & 1) == 0
-                        && self.urgent_early_land.pending.load(Ordering::Relaxed) != 0
-                    {
+                    if self.urgent_early_land.pending.load(Ordering::Relaxed) != 0 {
                         self.service_urgent_early_lands(None);
                     }
                 }

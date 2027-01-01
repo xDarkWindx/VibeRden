@@ -758,7 +758,7 @@ impl Maxwell3dVkSession {
         const IDLE_REPORT_MIN_INTERVAL_RP: std::time::Duration =
             std::time::Duration::from_micros(1200);
         const IDLE_REPORT_MIN_INTERVAL: std::time::Duration =
-            std::time::Duration::from_micros(350);
+            std::time::Duration::from_micros(100);
         if self.pending_cb.is_none() {
             return Ok(());
         }

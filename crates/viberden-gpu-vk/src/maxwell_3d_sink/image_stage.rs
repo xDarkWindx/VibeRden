@@ -335,6 +335,8 @@ impl ImageStage {
 
     /// Records a GOB-identical logical sample extent `(lw, lh)` for a padded BlockLinear RT at
     /// `first_phys` so subsequent draws/clears render directly into `(lw, lh)` without `FeedbackCopy`.
+    /// Under dynamic resolution, updating `(lw, lh)` on shape changes keeps the target adaptive
+    /// instead of permanently blacklisting it on the first resolution step.
     pub(super) fn record_learned_rt_extent(
         &mut self,
         first_phys: u64,
@@ -347,9 +349,10 @@ impl ImageStage {
         if first_phys == 0 || self.learned_rt_unsafe.contains(&key) {
             return;
         }
-        if let Some(&prev) = self.learned_rt_extents.get(&key) {
-            if prev != (lw, lh) {
-                self.mark_learned_rt_unsafe(first_phys, orig_w, orig_h);
+        if let Some(prev) = self.learned_rt_extents.get_mut(&key) {
+            if *prev != (lw, lh) {
+                *prev = (lw, lh);
+                self.learned_rt_epoch = self.learned_rt_epoch.wrapping_add(1);
             }
             return;
         }

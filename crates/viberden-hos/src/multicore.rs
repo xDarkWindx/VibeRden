@@ -14,7 +14,7 @@
 //! via `loaded_threads` handoff before cross-core thread migration.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -275,6 +275,11 @@ impl CoresInGuest {
         (self.cores.get_mut(core_idx)).map_or(IcacheDrain::None, |(_, old)| old.take())
     }
 
+    /// Whether any core has pending cross-core icache invalidations waiting to be applied.
+    fn any_pending_changes(&self) -> bool {
+        self.cores.iter().any(|(_, old)| !old.is_empty())
+    }
+
     /// Whether `core_idx` has pending cross-core icache invalidations waiting to be applied.
     fn has_pending_changes(&self, core_idx: usize) -> bool {
         self.cores
@@ -287,6 +292,43 @@ impl CoresInGuest {
     /// its kernel for an answer of every core, a program for the end of its `DSB`.
     fn old_code_runs(&self) -> bool {
         (self.cores.iter()).any(|(inside, old)| *inside && !old.is_empty())
+    }
+}
+
+/// Lock-free scheduler snapshot mirroring [`KernelScheduler::sched_gen`], timer deadlines, and
+/// slow-path gates (`park`, `stop_reason`, `fatal_error`, `snapshot_request`, `icache`, `loans`,
+/// `max_steps`) so repeated no-op `SleepThread(<=0)` and `GetCurrentProcessorNumber` SVCs bypass
+/// the global multi-core kernel mutex (`Vibeden` / `xFritchx` EXP98 `EDEN_FAST_YIELD`).
+struct FastYieldState {
+    sched_gen: AtomicU64,
+    next_wake_tick: AtomicU64,
+    slow_gate: AtomicBool,
+    fast_yield_hits: AtomicU64,
+    fast_core_num_hits: AtomicU64,
+}
+
+impl FastYieldState {
+    fn new() -> Self {
+        Self {
+            sched_gen: AtomicU64::new(1),
+            next_wake_tick: AtomicU64::new(u64::MAX),
+            slow_gate: AtomicBool::new(true),
+            fast_yield_hits: AtomicU64::new(0),
+            fast_core_num_hits: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn can_bypass_yield(&self, now_tick: u64, saved_gen: u64) -> bool {
+        !self.slow_gate.load(Ordering::Acquire)
+            && self.sched_gen.load(Ordering::Acquire) == saved_gen
+            && now_tick < self.next_wake_tick.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn can_bypass_core_num(&self, now_tick: u64) -> bool {
+        !self.slow_gate.load(Ordering::Acquire)
+            && now_tick < self.next_wake_tick.load(Ordering::Acquire)
     }
 }
 
@@ -530,6 +572,7 @@ fn stand_still<'a, P, I, H>(
     clock: &SharedGuestClock,
     timer_cv: &Condvar,
     interrupts: &[CpuInterruptHandle],
+    fast_yield: &FastYieldState,
 ) -> MutexGuard<'a, SharedMultiCoreState<P, I, H>>
 where
     P: MappingPublisher,
@@ -538,6 +581,7 @@ where
 {
     let started = Instant::now();
     st.park = true;
+    st.sync_fast_yield(fast_yield);
     while !st.parked.iter().all(|&parked| parked)
         && st.stop_reason.is_none()
         && st.fatal_error.is_none()
@@ -563,6 +607,7 @@ where
         )));
     }
     st.park = false;
+    st.sync_fast_yield(fast_yield);
     st
 }
 
@@ -622,6 +667,24 @@ where
     I: IpcBridge,
     H: GuestMemoryAccess,
 {
+    #[inline]
+    fn sync_fast_yield(&self, fast_yield: &FastYieldState) {
+        let slow = self.park
+            || self.snapshot_request
+            || self.stop_reason.is_some()
+            || self.fatal_error.is_some()
+            || self.max_steps.is_some()
+            || self.in_guest.any_pending_changes()
+            || self.kernel.scheduler().has_active_loans();
+        fast_yield
+            .next_wake_tick
+            .store(self.kernel.scheduler().next_wake_tick_hint(), Ordering::Release);
+        fast_yield
+            .sched_gen
+            .store(self.kernel.scheduler().sched_gen(), Ordering::Release);
+        fast_yield.slow_gate.store(slow, Ordering::Release);
+    }
+
     fn snapshot_running_cores(&self) -> CoreSnapshot {
         let count = usize::from(self.core_count);
         if count <= 8 {
@@ -1193,11 +1256,13 @@ where
         };
         let wakes = CoreWakes::new(self.cores.len());
         let timer_cv = Arc::new(Condvar::new());
+        let fast_yield = FastYieldState::new();
         if let Ok(mut st) = shared.lock() {
             st.ipc
                 .set_async_gpu_wake_condvar(Some(Arc::clone(&timer_cv)));
             // Services out of a save state still stand still.
             st.ipc.stand_still(false);
+            st.sync_fast_yield(&fast_yield);
         }
         let clock = Arc::clone(&self.clock);
         let known_code = self.known_code;
@@ -1213,6 +1278,7 @@ where
                 let lock_metrics_ref = &lock_metrics;
                 let wakes_ref = &wakes;
                 let timer_cv_ref = &timer_cv;
+                let fast_yield_ref = &fast_yield;
                 let clock_ref = Arc::clone(&clock);
                 let known_code_ref = &known_code;
                 let interrupts_ref = Arc::clone(&interrupts);
@@ -1227,6 +1293,7 @@ where
                         lock_metrics_ref,
                         wakes_ref,
                         timer_cv_ref,
+                        fast_yield_ref,
                         &clock_ref,
                         &interrupts_ref,
                         track_guest_thread_cpu,
@@ -1305,7 +1372,7 @@ where
                 st.poll_cheats(now_tick, &interrupts);
 
                 if let Some(cut) = st.cuts.as_ref().and_then(|desk| desk.take()) {
-                    st = stand_still(st, cut, &clock, &timer_cv, &interrupts);
+                    st = stand_still(st, cut, &clock, &timer_cv, &interrupts, &fast_yield);
                     wakes.wake(&mut st);
                     coalesced_gpu_polls = 0;
                     continue;
@@ -1313,6 +1380,7 @@ where
 
                 if st.diagnostics.as_ref().is_some_and(|d| d.take_request()) {
                     st.snapshot_request = true;
+                    st.sync_fast_yield(&fast_yield);
                     for h in interrupts.iter() {
                         h.request(InterruptMask::BREAK_LOOP);
                     }
@@ -1321,6 +1389,7 @@ where
                         .wait_timeout(st, Duration::from_millis(2))
                         .unwrap_or_else(PoisonError::into_inner);
                     st2.snapshot_request = false;
+                    st2.sync_fast_yield(&fast_yield);
                     st2.publish_snapshot();
                     st = st2;
                     coalesced_gpu_polls = 0;
@@ -1354,6 +1423,7 @@ where
                         svc_breaks: u64::try_from(st.kernel.break_events().len())
                             .unwrap_or(u64::MAX),
                     };
+                    st.sync_fast_yield(&fast_yield);
                     drop(st);
                     coalesced_gpu_polls = 0;
 
@@ -1385,6 +1455,7 @@ where
                         continue;
                     }
                     coalesced_gpu_polls = 0;
+                    st.sync_fast_yield(&fast_yield);
                     drop(st);
                     thread::yield_now();
                     st = lock_shared_measured(&shared, &lock_metrics.timer);
@@ -1393,6 +1464,7 @@ where
                 let wait_dur = tick_interval
                     .saturating_sub(last_observer_poll.elapsed())
                     .max(Duration::from_micros(50));
+                st.sync_fast_yield(&fast_yield);
                 let (guard, _) = timer_cv
                     .wait_timeout(st, wait_dur)
                     .unwrap_or_else(PoisonError::into_inner);
@@ -1402,6 +1474,7 @@ where
 
             // Ensure every worker thread receives STOP and exits cleanly before scope ends.
             st.ipc.set_async_gpu_wake_condvar(None);
+            fast_yield.slow_gate.store(true, Ordering::Release);
             for h in interrupts.iter() {
                 h.request(InterruptMask::STOP);
             }
@@ -1420,7 +1493,22 @@ where
             // Caller checks write-log error after run returns, matching single-core behavior.
         }
         let reason = st.stop_reason.unwrap_or(StopReason::QuitRequested);
-        Ok(st.build_report(reason, lock_metrics.snapshot()))
+        let mut report = st.build_report(reason, lock_metrics.snapshot());
+        let fy_hits = fast_yield.fast_yield_hits.load(Ordering::Relaxed);
+        if fy_hits > 0 {
+            *report
+                .svc_histogram
+                .entry(SvcId::SleepThread.as_u8())
+                .or_insert(0) += fy_hits;
+        }
+        let fcn_hits = fast_yield.fast_core_num_hits.load(Ordering::Relaxed);
+        if fcn_hits > 0 {
+            *report
+                .svc_histogram
+                .entry(SvcId::GetCurrentProcessorNumber.as_u8())
+                .or_insert(0) += fcn_hits;
+        }
+        Ok(report)
     }
 }
 
@@ -1440,6 +1528,7 @@ fn run_core_worker<C, E, P, I, H>(
     lock_metrics: &SharedLockMetrics,
     wakes: &CoreWakes,
     timer_cv: &Condvar,
+    fast_yield: &FastYieldState,
     clock: &SharedGuestClock,
     interrupts: &[CpuInterruptHandle],
     track_guest_thread_cpu: bool,
@@ -1466,6 +1555,10 @@ fn run_core_worker<C, E, P, I, H>(
     let mut pending_set_ctx: Option<CpuContext> = None;
     // Nobody wanted this core for a whole wait.
     let mut is_idle = false;
+    // Per-core cache of last proven no-op `SleepThread(<=0)`: `(thread, timeout_ns, sched_gen)`.
+    let mut last_noop_yield: Option<(KernelObjectHandle, i64, u64)> = None;
+    let mut local_fast_yield_hits: u64 = 0;
+    let mut local_fast_core_num_hits: u64 = 0;
 
     loop {
         let (
@@ -1494,7 +1587,14 @@ fn run_core_worker<C, E, P, I, H>(
                         }
                         let _ = core.clear_exclusive_state(&mut env);
                     }
+                    st.sync_fast_yield(fast_yield);
                     wakes.wake(&mut st);
+                    fast_yield
+                        .fast_yield_hits
+                        .fetch_add(local_fast_yield_hits, Ordering::Relaxed);
+                    fast_yield
+                        .fast_core_num_hits
+                        .fetch_add(local_fast_core_num_hits, Ordering::Relaxed);
                     return;
                 }
 
@@ -1560,12 +1660,15 @@ fn run_core_worker<C, E, P, I, H>(
                 }
 
                 if st.park {
+                    last_noop_yield = None;
                     st.set_parked(core_idx, true);
+                    st.sync_fast_yield(fast_yield);
                     timer_cv.notify_all();
                     drop(st);
                     ahead.watch(core);
                     st = lock_shared_measured(shared, &lock_metrics.other);
                     while st.park && st.stop_reason.is_none() && st.fatal_error.is_none() {
+                        st.sync_fast_yield(fast_yield);
                         st = wakes.wait(st, core_idx, CoreWait::OtherCore, PARKED_CHECK);
                     }
                     st.set_parked(core_idx, false);
@@ -1573,6 +1676,7 @@ fn run_core_worker<C, E, P, I, H>(
                 }
 
                 let Some(next_handle) = scheduled else {
+                    last_noop_yield = None;
                     // Core has no runnable thread. If ALL cores are idle, advance timers / wait GPU.
                     if st.in_guest.is_empty() && !st.any_core_runnable() {
                         if handle_all_cores_idle(&mut st, clock, interrupts) {
@@ -1580,12 +1684,20 @@ fn run_core_worker<C, E, P, I, H>(
                             continue;
                         }
                         if st.stop_reason.is_some() || st.fatal_error.is_some() {
+                            st.sync_fast_yield(fast_yield);
                             wakes.wake(&mut st);
                             timer_cv.notify_all();
+                            fast_yield
+                                .fast_yield_hits
+                                .fetch_add(local_fast_yield_hits, Ordering::Relaxed);
+                            fast_yield
+                                .fast_core_num_hits
+                                .fetch_add(local_fast_core_num_hits, Ordering::Relaxed);
                             return;
                         }
                     }
                     if ahead.is_urgent() || (is_idle && !ahead.is_done()) {
+                        st.sync_fast_yield(fast_yield);
                         drop(st);
                         let was_urgent = ahead.is_urgent();
                         ahead.go_on(core, &mut env);
@@ -1602,6 +1714,7 @@ fn run_core_worker<C, E, P, I, H>(
                         Duration::from_millis(2)
                     };
                     let since = Instant::now();
+                    st.sync_fast_yield(fast_yield);
                     st = wakes.wait(st, core_idx, CoreWait::Thread, wait_dur);
                     is_idle = since.elapsed() >= wait_dur;
                     continue;
@@ -1612,11 +1725,13 @@ fn run_core_worker<C, E, P, I, H>(
                     if let Some(ih) = interrupts.get(other_idx) {
                         ih.request(InterruptMask::BREAK_LOOP);
                     }
+                    st.sync_fast_yield(fast_yield);
                     st = wakes.wait(st, core_idx, CoreWait::OtherCore, OTHER_CORE_CHECK);
                     continue;
                 }
 
                 if st.in_guest.old_code_runs() {
+                    st.sync_fast_yield(fast_yield);
                     st = wakes.wait(st, core_idx, CoreWait::OtherCore, OTHER_CORE_CHECK);
                     continue;
                 }
@@ -1740,6 +1855,7 @@ fn run_core_worker<C, E, P, I, H>(
                         .and_then(KObject::as_thread)
                         .map_or(0, |thread| thread.thread_id)
                 });
+                st.sync_fast_yield(fast_yield);
                 break (
                     next_handle,
                     next_tls_va,
@@ -1761,6 +1877,7 @@ fn run_core_worker<C, E, P, I, H>(
                     wakes.wake(&mut st);
                 }
                 st.set_fatal(RunnerError::CpuState(err), interrupts);
+                st.sync_fast_yield(fast_yield);
                 wakes.wake(&mut st);
                 return;
             }
@@ -1772,88 +1889,149 @@ fn run_core_worker<C, E, P, I, H>(
                     wakes.wake(&mut st);
                 }
                 st.set_fatal(RunnerError::CpuState(err), interrupts);
+                st.sync_fast_yield(fast_yield);
                 wakes.wake(&mut st);
                 return;
             }
         }
 
         // Execute guest code outside the kernel lock (true parallel execution across all cores).
-        let t_guest_enter = track_guest_thread_cpu.then(Instant::now);
-        env.set_ticks_remaining(budget);
-        env.set_cntpct_el0(tick_now);
-        let traced_run = traced_thread.map(viberden_frame_trace::guest_run);
-        let halt = core.run(&mut env);
-        if let Some(run) = traced_run {
-            let call = if let HaltReason::Svc { imm } = halt {
-                Some(u32::from(imm))
-            } else {
-                None
-            };
-            // Only a call has an argument worth the copy of the registers.
-            run.halt(call, || {
-                (core.context().ok())
-                    .and_then(|ctx| ctx.gpr(0))
-                    .unwrap_or(0)
-            });
-        }
-        let executed = env.ticks_executed();
-        let local_icache = env.drain_icache_invalidation();
-        let guest_elapsed_ns =
-            t_guest_enter.map(|t0| u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        // Repeated no-op `SleepThread(<=0)` and `GetCurrentProcessorNumber` SVCs stay in this
+        // lock-free loop whenever `fast_yield` proves no scheduler/timer/park/icache change.
+        let mut cur_tick = tick_now;
+        let mut fast_steps: u64 = 0;
+        let (halt, executed, local_icache, guest_elapsed_ns, pre_svc_ctx, pre_ipc_step1) = loop {
+            let t_guest_enter = track_guest_thread_cpu.then(Instant::now);
+            env.set_ticks_remaining(budget);
+            env.set_cntpct_el0(cur_tick);
+            let traced_run = traced_thread.map(viberden_frame_trace::guest_run);
+            let halt = core.run(&mut env);
+            if let Some(run) = traced_run {
+                let call = if let HaltReason::Svc { imm } = halt {
+                    Some(u32::from(imm))
+                } else {
+                    None
+                };
+                // Only a call has an argument worth the copy of the registers.
+                run.halt(call, || {
+                    (core.context().ok())
+                        .and_then(|ctx| ctx.gpr(0))
+                        .unwrap_or(0)
+                });
+            }
+            let executed = env.ticks_executed();
+            let local_icache = env.drain_icache_invalidation();
+            let guest_elapsed_ns =
+                t_guest_enter.map(|t0| u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
 
-        if let Err(err) = apply_icache_to_core(core, &local_icache) {
-            let mut st = lock_shared_measured(shared, &lock_metrics.other);
-            st.in_guest.leave(core_idx);
-            st.set_fatal(err, interrupts);
-            wakes.wake(&mut st);
-            return;
-        }
-
-        // For SVC halts, clear exclusive monitor, snapshot thread-local CPU context, and run
-        // lock-free IPC Step 1 precopy BEFORE acquiring the global kernel mutex.
-        let mut pre_svc_ctx: Option<CpuContext> = None;
-        let mut pre_ipc_step1 = None;
-        if let HaltReason::Svc { imm } = halt {
-            if let Err(err) = core.clear_exclusive_state(&mut env) {
-                let mut st = lock_shared_measured(shared, &lock_metrics.svc);
-                if st.in_guest.leave(core_idx) {
-                    wakes.wake(&mut st);
-                }
-                st.set_fatal(RunnerError::CpuControl(err), interrupts);
+            if let Err(err) = apply_icache_to_core(core, &local_icache) {
+                let mut st = lock_shared_measured(shared, &lock_metrics.other);
+                st.in_guest.leave(core_idx);
+                st.set_fatal(err, interrupts);
+                st.sync_fast_yield(fast_yield);
                 wakes.wake(&mut st);
                 return;
             }
-            let ctx = match core.context() {
-                Ok(c) => c,
-                Err(err) => {
+
+            let mut pre_svc_ctx: Option<CpuContext> = None;
+            let mut pre_ipc_step1 = None;
+            if let HaltReason::Svc { imm } = halt {
+                if let Err(err) = core.clear_exclusive_state(&mut env) {
                     let mut st = lock_shared_measured(shared, &lock_metrics.svc);
                     if st.in_guest.leave(core_idx) {
                         wakes.wake(&mut st);
                     }
-                    st.set_fatal(RunnerError::CpuState(err), interrupts);
+                    st.set_fatal(RunnerError::CpuControl(err), interrupts);
+                    st.sync_fast_yield(fast_yield);
                     wakes.wake(&mut st);
                     return;
                 }
-            };
-            if ipc_unlocked
-                && (imm == u16::from(SvcId::SendSyncRequest.as_u8())
-                    || imm == u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()))
-                && let Some(core_mem) = env.unlocked_ipc_memory()
-            {
-                let (msg_va, buf_len) = if imm == u16::from(SvcId::SendSyncRequest.as_u8()) {
-                    (run_tls_va, IPC_BUFFER_SIZE)
-                } else {
-                    let va = GuestVAddr::new(ctx.gpr(0).unwrap_or(0));
-                    let len = usize::try_from(ctx.gpr(1).unwrap_or(0)).unwrap_or(usize::MAX);
-                    (va, len)
+                let mut ctx = match core.context() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let mut st = lock_shared_measured(shared, &lock_metrics.svc);
+                        if st.in_guest.leave(core_idx) {
+                            wakes.wake(&mut st);
+                        }
+                        st.set_fatal(RunnerError::CpuState(err), interrupts);
+                        st.sync_fast_yield(fast_yield);
+                        wakes.wake(&mut st);
+                        return;
+                    }
                 };
-                pre_ipc_step1 = Some((
-                    msg_va,
-                    precopy_ipc_unlocked(msg_va, buf_len, core_mem, address_limit),
-                ));
+                if !core_is_lent
+                    && matches!(local_icache, IcacheDrain::None)
+                    && !track_guest_thread_cpu
+                    && traced_thread.is_none()
+                    && interrupts
+                        .get(core_idx)
+                        .is_some_and(|ih| ih.pending().is_empty())
+                {
+                    if imm == u16::from(SvcId::SleepThread.as_u8()) {
+                        let timeout_ns = ctx.gpr(0).unwrap_or(0).cast_signed();
+                        if timeout_ns <= 0
+                            && let Some((saved_h, saved_kind, saved_gen)) = last_noop_yield
+                            && saved_h == run_handle
+                            && saved_kind <= timeout_ns
+                        {
+                            let now_tick = clock.now_ticks();
+                            if fast_yield.can_bypass_yield(now_tick, saved_gen) {
+                                fast_steps = fast_steps.saturating_add(executed);
+                                local_fast_yield_hits = local_fast_yield_hits.saturating_add(1);
+                                cur_tick = now_tick;
+                                std::hint::spin_loop();
+                                continue;
+                            }
+                        }
+                    } else if imm == u16::from(SvcId::GetCurrentProcessorNumber.as_u8()) {
+                        let now_tick = clock.now_ticks();
+                        if fast_yield.can_bypass_core_num(now_tick) {
+                            let _ = ctx.set_gpr(0, u64::from(core_id));
+                            if let Err(err) = core.set_context(&ctx) {
+                                let mut st = lock_shared_measured(shared, &lock_metrics.svc);
+                                if st.in_guest.leave(core_idx) {
+                                    wakes.wake(&mut st);
+                                }
+                                st.set_fatal(RunnerError::CpuState(err), interrupts);
+                                st.sync_fast_yield(fast_yield);
+                                wakes.wake(&mut st);
+                                return;
+                            }
+                            fast_steps = fast_steps.saturating_add(executed);
+                            local_fast_core_num_hits = local_fast_core_num_hits.saturating_add(1);
+                            cur_tick = now_tick;
+                            continue;
+                        }
+                    }
+                }
+                if ipc_unlocked
+                    && (imm == u16::from(SvcId::SendSyncRequest.as_u8())
+                        || imm == u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()))
+                    && let Some(core_mem) = env.unlocked_ipc_memory()
+                {
+                    let (msg_va, buf_len) = if imm == u16::from(SvcId::SendSyncRequest.as_u8()) {
+                        (run_tls_va, IPC_BUFFER_SIZE)
+                    } else {
+                        let va = GuestVAddr::new(ctx.gpr(0).unwrap_or(0));
+                        let len = usize::try_from(ctx.gpr(1).unwrap_or(0)).unwrap_or(usize::MAX);
+                        (va, len)
+                    };
+                    pre_ipc_step1 = Some((
+                        msg_va,
+                        precopy_ipc_unlocked(msg_va, buf_len, core_mem, address_limit),
+                    ));
+                }
+                pre_svc_ctx = Some(ctx);
             }
-            pre_svc_ctx = Some(ctx);
-        }
+            break (
+                halt,
+                executed.saturating_add(fast_steps),
+                local_icache,
+                guest_elapsed_ns,
+                pre_svc_ctx,
+                pre_ipc_step1,
+            );
+        };
 
         // Re-acquire kernel lock to dispatch halt / SVC / cross-core wakeups.
         let lock_bucket = match halt {
@@ -1978,6 +2156,7 @@ fn run_core_worker<C, E, P, I, H>(
                     },
                 };
                 let mut before_svc = st.snapshot_running_cores();
+                let gen_before_svc = st.kernel.scheduler().sched_gen();
                 let outcome = if let Some((msg_va, precopy_res)) = pre_ipc_step1 {
                     let req = if imm == u16::from(SvcId::SendSyncRequest.as_u8()) {
                         SvcRequest::SendSyncRequest {
@@ -2018,6 +2197,7 @@ fn run_core_worker<C, E, P, I, H>(
                                         ) {
                                             wakes.wake(&mut st);
                                         }
+                                        st.sync_fast_yield(fast_yield);
                                         let step3 = || {
                                             if let Some(core_mem) = env.unlocked_ipc_memory() {
                                                 execute_step3_unlocked(
@@ -2231,8 +2411,24 @@ fn run_core_worker<C, E, P, I, H>(
                     st.kernel.scheduler().running_thread(core_id) == Some(run_handle);
 
                 if still_on_this_core {
-                    pending_set_ctx = Some(ctx);
+                    if imm == u16::from(SvcId::SleepThread.as_u8()) {
+                        let timeout_ns = ctx.gpr(0).unwrap_or(0).cast_signed();
+                        let gen_after = st.kernel.scheduler().sched_gen();
+                        if timeout_ns <= 0
+                            && gen_after == gen_before_svc
+                            && !core_is_lent
+                            && !st.kernel.scheduler().has_active_loans()
+                        {
+                            last_noop_yield = Some((run_handle, timeout_ns, gen_after));
+                        } else {
+                            last_noop_yield = None;
+                        }
+                        // `SleepThread` has zero output registers: skip ~1 KiB `core.set_context`.
+                    } else {
+                        pending_set_ctx = Some(ctx);
+                    }
                 } else {
+                    last_noop_yield = None;
                     st.unload(core_idx);
                     if let Some(ts) = st.threads.get_mut(&run_handle) {
                         ts.ctx = ctx;

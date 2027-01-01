@@ -607,6 +607,81 @@ pub(crate) struct CoherenceState {
     pub(crate) current_frame_id: Option<FrameId>,
     pub(crate) scratch_pool: ProducerScratchPool,
     pub(crate) open_producers: BTreeSet<WriterId>,
+    /// Active unwatched whole-page GPU report producers kept `ReadWrite` (zero `VirtualProtect`
+    /// `NOACCESS` / VEH fault ping-pong; disabled under `ReadTrapMode::Verify`).
+    pub(crate) unprotected_reports: std::collections::BTreeMap<
+        viberden_types::ImageHandle,
+        (PageIndex, viberden_types::WorkSeq, viberden_types::GpuFenceSeq),
+    >,
+    /// Reverse index `page -> (image_handle, work_seq, fence_seq)` kept 1:1 with
+    /// `unprotected_reports` so `arm_ro` detects active unprotected report pages in O(log R).
+    pub(crate) unprotected_report_pages: std::collections::BTreeMap<
+        PageIndex,
+        (viberden_types::ImageHandle, viberden_types::WorkSeq, viberden_types::GpuFenceSeq),
+    >,
+}
+
+impl CoherenceState {
+    pub(crate) fn insert_unprotected_report(
+        &mut self,
+        handle: viberden_types::ImageHandle,
+        page: PageIndex,
+        work_seq: viberden_types::WorkSeq,
+        fence_seq: viberden_types::GpuFenceSeq,
+    ) {
+        if let Some((old_pg, _, _)) = self
+            .unprotected_reports
+            .insert(handle, (page, work_seq, fence_seq))
+            && old_pg != page
+            && self
+                .unprotected_report_pages
+                .get(&old_pg)
+                .is_some_and(|&(h, _, _)| h == handle)
+        {
+            self.unprotected_report_pages.remove(&old_pg);
+        }
+        self.unprotected_report_pages
+            .insert(page, (handle, work_seq, fence_seq));
+    }
+
+    pub(crate) fn remove_unprotected_report(
+        &mut self,
+        handle: viberden_types::ImageHandle,
+    ) -> Option<(PageIndex, viberden_types::WorkSeq, viberden_types::GpuFenceSeq)> {
+        let removed = self.unprotected_reports.remove(&handle)?;
+        if self
+            .unprotected_report_pages
+            .get(&removed.0)
+            .is_some_and(|&(h, _, _)| h == handle)
+        {
+            self.unprotected_report_pages.remove(&removed.0);
+        }
+        Some(removed)
+    }
+
+    pub(crate) fn first_unprotected_report_in_sorted_pages(
+        &self,
+        sorted_pages: &[PageIndex],
+    ) -> Option<(
+        PageIndex,
+        viberden_types::ImageHandle,
+        viberden_types::WorkSeq,
+        viberden_types::GpuFenceSeq,
+    )> {
+        if self.unprotected_report_pages.is_empty() || sorted_pages.is_empty() {
+            return None;
+        }
+        let first = *sorted_pages.first()?;
+        let last = *sorted_pages.last()?;
+        let contiguous = last.get().saturating_sub(first.get()).saturating_add(1)
+            == u64::try_from(sorted_pages.len()).unwrap_or(u64::MAX);
+        for (&pg, &(handle, ws, fs)) in self.unprotected_report_pages.range(first..=last) {
+            if contiguous || sorted_pages.binary_search(&pg).is_ok() {
+                return Some((pg, handle, ws, fs));
+            }
+        }
+        None
+    }
 }
 
 /// Session-owned coherence serialization gate (never acquires any GPU cache mutex).

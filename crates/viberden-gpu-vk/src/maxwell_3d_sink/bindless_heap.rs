@@ -1789,6 +1789,10 @@ pub(super) struct CachedBindlessHeapState {
     /// Indices into `watched_ranges` whose `page_stamps` are empty (unarmed/volatile), checked
     /// separately without wiping `watched_regions` for all other RO-armed textures.
     pub(super) unarmed_watch_indices: Vec<usize>,
+    /// Exact `(phys_addr, bytes)` snapshots for small single-span unarmed watched textures (`<= 256 KiB`,
+    /// max 16 entries) so submit transitions verify them in O(1) via `bytes_equal_physical` instead of
+    /// forcing `slow_static` + `IncrementalPatch` on every GPFIFO submit.
+    pub(super) unarmed_watch_snapshots: FxHashMap<usize, (u64, Vec<u8>)>,
     /// The submission in which those were looked at last. A CPU core that writes to a page that is
     /// not watched tells nobody, so that each submission has to look again.
     pub(super) unarmed_checked_submit: u64,
@@ -1969,6 +1973,8 @@ impl CachedBindlessHeapState {
         bus: &dyn GpuMemoryBus,
     ) {
         let slot = texture.0;
+        let tex_va = texture.1;
+        let tex_len = texture.2;
         let stamps = Arc::clone(&texture.4);
         // After a write since then nobody knows whether the texture has it. Its pages tell.
         if !stamps.is_empty() && !seen.nobody_wrote(bus) {
@@ -1984,10 +1990,25 @@ impl CachedBindlessHeapState {
         } else {
             self.watched_ranges.push(texture);
         }
+        self.unarmed_watch_snapshots.remove(&at);
         if stamps.is_empty() {
             self.unarmed_watch_indices.push(at);
             self.unarmed_watch_regions_dirty = true;
             self.armed_invalidation_epoch = None;
+            let len_u64 = tex_len.get();
+            if len_u64 > 0
+                && len_u64 <= 16_384
+                && self.unarmed_watch_snapshots.len() < 16
+                && let Ok(len_usize) = usize::try_from(len_u64)
+                && let Some(pa) = bus.resolve_single_span_phys(tex_va, tex_len)
+            {
+                let mut buf = vec![0u8; len_usize];
+                if bus.read_physical_bytes(pa, &mut buf)
+                    && bus.bytes_equal_physical(pa, &buf) == Some(true)
+                {
+                    self.unarmed_watch_snapshots.insert(at, (pa, buf));
+                }
+            }
         }
         let mut last_region = None;
         for &(page, _) in stamps.iter() {
@@ -2023,6 +2044,7 @@ impl CachedBindlessHeapState {
             if let Some(watched) = self.watched_ranges.get_mut(at) {
                 watched.0 = u32::MAX;
             }
+            self.unarmed_watch_snapshots.remove(&at);
             let before = self.unarmed_watch_indices.len();
             self.unarmed_watch_indices.retain(|&unarmed| unarmed != at);
             if self.unarmed_watch_indices.len() != before {
@@ -2383,7 +2405,29 @@ impl CachedBindlessHeapState {
                     && (inline_epochs.is_some_and(|t| {
                         self.unarmed_watch_regions
                             .inline_clean_since(t, self.inline_page_seq)
-                    }) || self.unarmed_watch_regions.is_valid(bus)));
+                    }) || self.unarmed_watch_regions.is_valid(bus)))
+                || (!mapping_changed
+                    && !self.unarmed_watch_snapshots.is_empty()
+                    && self.unarmed_watch_indices.iter().all(|&w_idx| {
+                        self.watched_ranges
+                            .get(w_idx)
+                            .is_none_or(|w| w.0 == u32::MAX)
+                            || self.unarmed_watch_snapshots.get(&w_idx).is_some_and(
+                                |(pa, exp)| bus.bytes_equal_physical(*pa, exp) == Some(true),
+                            )
+                    })
+                    && {
+                        let ws = WritesSeen::now(bus);
+                        self.unarmed_checked_submit = submit_seq;
+                        if self.unarmed_watch_regions_dirty
+                            || self.unarmed_watch_regions.is_empty()
+                        {
+                            self.refresh_unarmed_watch_regions(ws, bus);
+                        } else {
+                            self.unarmed_watch_regions.follow(ws, bus);
+                        }
+                        true
+                    });
             let watched_ok = self.watched_ranges.is_empty()
                 || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch)
                 || (!mapping_changed
@@ -3461,12 +3505,25 @@ impl CachedBindlessHeapState {
                         continue;
                     }
                     let cur_ep = bus.region_write_epoch_for_gpu_range(*va, *len);
-                    if !mapping_changed && is_unarmed_known && cur_ep == Some(*expected_epoch) {
+                    let bytes_unchanged = !mapping_changed
+                        && self
+                            .unarmed_watch_snapshots
+                            .get(&w_idx)
+                            .is_some_and(|(pa, exp)| {
+                                bus.bytes_equal_physical(*pa, exp) == Some(true)
+                            });
+                    if (!mapping_changed && is_unarmed_known && cur_ep == Some(*expected_epoch))
+                        || bytes_unchanged
+                    {
+                        if let Some(ep) = cur_ep {
+                            *expected_epoch = ep;
+                        }
                         if let Some(dst) = self.unarmed_watch_indices.get_mut(write_pos) {
                             *dst = w_idx;
                         }
                         write_pos = write_pos.saturating_add(1);
                     } else {
+                        self.unarmed_watch_snapshots.remove(&w_idx);
                         let words = self.places.words(*slot);
                         let s = *slot;
                         if mark_slot(&mut self.scratch_changed_tic_bits, s) {
@@ -4157,6 +4214,7 @@ mod tests {
             watched_ranges: Vec::new(),
             watch_of_slot: FxHashMap::default(),
             unarmed_watch_indices: Vec::new(),
+            unarmed_watch_snapshots: FxHashMap::default(),
             unarmed_checked_submit: 0,
             unarmed_watch_regions: RegionEpochs::None,
             unarmed_watch_regions_dirty: false,

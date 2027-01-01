@@ -1687,6 +1687,8 @@ impl<T, L> HostMemory<T, L> {
             current_frame_id: None,
             scratch_pool: ProducerScratchPool::new(config.write_log_max_writers),
             open_producers: BTreeSet::new(),
+            unprotected_reports: std::collections::BTreeMap::new(),
+            unprotected_report_pages: std::collections::BTreeMap::new(),
         };
         Ok(Self {
             device_memory,
@@ -3270,6 +3272,15 @@ impl<T, L> HostMemory<T, L> {
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
     ) -> Result<(), HostMemoryError> {
+        {
+            let mut state = self.lock_gate()?;
+            if let Some(&(pg, old_ws, old_fs)) = state.unprotected_reports.get(&image_handle) {
+                let new_ws = old_ws.max(work_seq);
+                let new_fs = old_fs.max(fence_seq);
+                state.insert_unprotected_report(image_handle, pg, new_ws, new_fs);
+                return Ok(());
+            }
+        }
         let _ = self.mark_image_producer_physical_ranges_inner(
             image_handle,
             ranges,
@@ -3870,6 +3881,48 @@ impl<T, L> HostMemory<T, L> {
             .validate_physical_range(exact_paddr, exact_len)?;
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);
+        let page_start = page_paddr.get();
+        let page_end = page_start.saturating_add(GUEST_PAGE_SIZE);
+        let exact_end = exact_paddr.get().saturating_add(exact_len.get());
+        let valid_page = (page_start & (GUEST_PAGE_SIZE - 1)) == 0
+            && exact_paddr.get() >= page_start
+            && exact_end <= page_end;
+        if state.read_trap_mode != ReadTrapMode::Verify
+            && valid_page
+            && let Some((pg, is_left_closed)) = state.ledger.is_page_unwatched_for_report(page_paddr)?
+            && !state
+                .unprotected_report_pages
+                .get(&pg)
+                .is_some_and(|&(other, _, _)| other != image_handle)
+        {
+            if is_left_closed {
+                let opened = state.ledger.open_left_closed_run(
+                    pg,
+                    PageIndex::new(pg.get().saturating_add(1)),
+                    0,
+                    false,
+                );
+                if !opened.is_empty()
+                    && let Some(binding) = &self.fastmem
+                {
+                    sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+                    let reserved_pages = self.trapped_reservation_pages();
+                    sync_shared_fastmem_for_physical_pages(
+                        binding,
+                        &self.device_memory,
+                        &state.ledger,
+                        &reserved_pages,
+                        &opened,
+                        &self.fastmem_vm_failures,
+                        &self.fastmem_protection_updates,
+                        ProtectSite::OpenCpu,
+                    )?;
+                }
+            }
+            state.insert_unprotected_report(image_handle, pg, work_seq, fence_seq);
+            return Ok(true);
+        }
+        state.remove_unprotected_report(image_handle);
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
         let stamps_before = state.ledger.armed_invalidation_epoch();
         let (whole_page, batch) = state.ledger.mark_gpu_producer_whole_page_if_unwatched(
@@ -3977,6 +4030,61 @@ impl<T, L> HostMemory<T, L> {
             .device_memory
             .validate_physical_range(page_paddr, ByteLen::new(GUEST_PAGE_SIZE))?;
         let mut state = self.lock_gate()?;
+        if let Some((_rep_pg, rep_ws, rep_fs)) = state.remove_unprotected_report(image_handle) {
+            let page_start = page_paddr.get();
+            let page_end = page_start.saturating_add(GUEST_PAGE_SIZE);
+            let owner = ProducerOwner::Image(image_handle);
+            let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+            let stamps_before = state.ledger.armed_invalidation_epoch();
+            let mut changed_pages: Vec<PageIndex> = Vec::new();
+            let mut any_clipped = false;
+            for &(pa, len) in exact_ranges {
+                let s = pa.get().max(page_start);
+                let e = pa.get().saturating_add(len.get()).min(page_end);
+                if s >= e {
+                    continue;
+                }
+                any_clipped = true;
+                let batch = state.ledger.mark_gpu_producer_batch_only(
+                    owner,
+                    GuestPAddr::new(s),
+                    ByteLen::new(e.saturating_sub(s)),
+                    rep_ws,
+                    rep_fs,
+                )?;
+                collect_transition_pages(&batch, guest_per_host, &mut changed_pages);
+            }
+            if any_clipped {
+                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+                if !changed_pages.is_empty()
+                    && let Some(binding) = &self.fastmem
+                {
+                    changed_pages.sort_unstable();
+                    changed_pages.dedup();
+                    let reserved_pages = self.trapped_reservation_pages();
+                    sync_shared_fastmem_for_physical_pages(
+                        binding,
+                        &self.device_memory,
+                        &state.ledger,
+                        &reserved_pages,
+                        &changed_pages,
+                        &self.fastmem_vm_failures,
+                        &self.fastmem_protection_updates,
+                        ProtectSite::MarkRep,
+                    )?;
+                }
+                if state.ledger.armed_invalidation_epoch() != stamps_before {
+                    self.bump_region_write_epochs(
+                        &mut state.ledger,
+                        page_paddr,
+                        ByteLen::new(GUEST_PAGE_SIZE),
+                    );
+                    self.sync_armed_invalidation_epoch(&mut state.ledger);
+                    self.bump_all_write_epochs();
+                }
+            }
+            return Ok(any_clipped);
+        }
         Ok(state.ledger.narrow_gpu_producer_page_extents(
             ProducerOwner::Image(image_handle),
             page_paddr,
@@ -3995,6 +4103,7 @@ impl<T, L> HostMemory<T, L> {
             return Err(HostMemoryError::SessionClosing);
         };
         let mut state = self.lock_gate()?;
+        let _ = state.remove_unprotected_report(image_handle);
         let outcome = state.ledger.discard_producer_owner_for_recovery(
             ProducerOwner::Image(image_handle),
             ProducerDiscardReason::PolicyEvictionRecovery,
@@ -4044,6 +4153,7 @@ impl<T, L> HostMemory<T, L> {
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
         let mut affected_pages: Vec<PageIndex> = Vec::new();
         for &image_handle in image_handles {
+            let _ = state.remove_unprotected_report(image_handle);
             let outcome = state.ledger.discard_producer_owner_for_recovery(
                 ProducerOwner::Image(image_handle),
                 ProducerDiscardReason::PolicyEvictionRecovery,
@@ -4142,6 +4252,74 @@ impl<T, L> HostMemory<T, L> {
         let frame_id = state.current_frame_id;
         let owner = ProducerOwner::Image(image_handle);
         let max_write_pos = WritePos::submit_end(WorkSeq::new(u64::MAX));
+        if state.remove_unprotected_report(image_handle).is_some() {
+            let mut cleared_pages: Vec<PageIndex> = Vec::new();
+            let mut prot_pages: Vec<PageIndex> = Vec::new();
+            let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+            let mut bumped_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::with_capacity(validated.len());
+            for (paddr, byte_len, bytes) in validated {
+                if bytes.len() == 16 {
+                    self.device_memory.write_physical(paddr, &bytes[..8])?;
+                    std::sync::atomic::fence(Ordering::Release);
+                    self.device_memory.write_physical(
+                        GuestPAddr::new(paddr.get().saturating_add(8)),
+                        &bytes[8..],
+                    )?;
+                } else {
+                    self.device_memory.write_physical(paddr, bytes)?;
+                }
+                bumped_ranges.push((paddr, byte_len));
+                let invalidated = self
+                    .exclusive_monitor
+                    .invalidate_physical_range_returning_cleared(paddr, byte_len);
+                for page in invalidated {
+                    if !cleared_pages.contains(&page) {
+                        cleared_pages.push(page);
+                    }
+                }
+                if let CpuWriteOutcome::Applied {
+                    protection_batch, ..
+                } = state.ledger.record_guest_ram_write(
+                    paddr,
+                    byte_len,
+                    EmulatorWriteKind::ReadbackLanding,
+                    frame_id,
+                )? {
+                    for tr in protection_batch.transitions() {
+                        let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+                        let count = tr.host_page_count.saturating_mul(guest_per_host);
+                        for idx in p0..p0.saturating_add(count) {
+                            prot_pages.push(PageIndex::new(idx));
+                        }
+                    }
+                }
+            }
+            prot_pages.extend(cleared_pages);
+            if !prot_pages.is_empty()
+                && let Some(binding) = &self.fastmem
+            {
+                prot_pages.sort_unstable();
+                prot_pages.dedup();
+                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+                let reserved_pages = self.trapped_reservation_pages();
+                sync_shared_fastmem_for_physical_pages(
+                    binding,
+                    &self.device_memory,
+                    &state.ledger,
+                    &reserved_pages,
+                    &prot_pages,
+                    &self.fastmem_vm_failures,
+                    &self.fastmem_protection_updates,
+                    ProtectSite::LandImg,
+                )?;
+            }
+            for (paddr, byte_len) in bumped_ranges {
+                self.bump_region_write_epochs(&mut state.ledger, paddr, byte_len);
+            }
+            self.sync_armed_invalidation_epoch(&mut state.ledger);
+            self.bump_all_write_epochs();
+            return Ok(true);
+        }
         let mut cleared_pages: Vec<PageIndex> = Vec::new();
         let mut bumped_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::with_capacity(validated.len());
 
@@ -4355,6 +4533,105 @@ impl<T, L> HostMemory<T, L> {
             if validated_writes.is_empty() && validated_full.is_empty() {
                 results.push(SsboProducerLandingBatchOutcome {
                     landed: item.max_work_seq.is_none(),
+                    rearmed_stamps: Vec::new(),
+                });
+                continue;
+            }
+            if let Some(&(_rep_pg, rep_ws, _rep_fs)) =
+                state.unprotected_reports.get(&item.image_handle)
+            {
+                if let Some(limit_ws) = item.max_work_seq
+                    && rep_ws > limit_ws
+                {
+                    results.push(SsboProducerLandingBatchOutcome {
+                        landed: false,
+                        rearmed_stamps: Vec::new(),
+                    });
+                    continue;
+                }
+                let mut written: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+                for (paddr, byte_len, bytes) in validated_writes {
+                    // For 16-byte report writes (value + timestamp), publish value before timestamp
+                    // with a Release fence so polling guest cores see the completed value.
+                    if bytes.len() == 16 {
+                        if let Err(err) = self.device_memory.write_physical(paddr, &bytes[..8]) {
+                            apply_res = Err(err);
+                            break;
+                        }
+                        std::sync::atomic::fence(Ordering::Release);
+                        if let Err(err) = self.device_memory.write_physical(
+                            GuestPAddr::new(paddr.get().saturating_add(8)),
+                            &bytes[8..],
+                        ) {
+                            apply_res = Err(err);
+                            break;
+                        }
+                    } else if let Err(err) = self.device_memory.write_physical(paddr, bytes) {
+                        apply_res = Err(err);
+                        break;
+                    }
+                    match written.last_mut() {
+                        Some((start, len)) if continues_in_page(*start, *len, paddr) => {
+                            let end = paddr.get().saturating_add(byte_len.get());
+                            *len = ByteLen::new(len.get().max(end.saturating_sub(start.get())));
+                        }
+                        _ => written.push((paddr, byte_len)),
+                    }
+                }
+                if apply_res.is_err() {
+                    break;
+                }
+                if !written.is_empty() {
+                    any_bytes_written = true;
+                    any_landed = true;
+                }
+                for (paddr, byte_len) in written {
+                    bumped_ranges.push((paddr, byte_len));
+                    let invalidated = self
+                        .exclusive_monitor
+                        .invalidate_physical_range_returning_cleared(paddr, byte_len);
+                    for page in invalidated {
+                        if !cleared_pages.contains(&page) {
+                            cleared_pages.push(page);
+                        }
+                    }
+                    match state.ledger.record_guest_ram_write(
+                        paddr,
+                        byte_len,
+                        EmulatorWriteKind::ReadbackLanding,
+                        frame_id,
+                    ) {
+                        Ok(CpuWriteOutcome::Applied {
+                            protection_batch, ..
+                        }) => {
+                            for tr in protection_batch.transitions() {
+                                let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+                                let count = tr.host_page_count.saturating_mul(guest_per_host);
+                                for idx in p0..p0.saturating_add(count) {
+                                    affected_pages.push(PageIndex::new(idx));
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            apply_res = Err(HostMemoryError::CoherenceFault(
+                                CoherenceFaultKind::LedgerError,
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            apply_res = Err(err.into());
+                            break;
+                        }
+                    }
+                }
+                if apply_res.is_err() {
+                    break;
+                }
+                if !validated_full.is_empty() {
+                    let _ = state.remove_unprotected_report(item.image_handle);
+                }
+                results.push(SsboProducerLandingBatchOutcome {
+                    landed: true,
                     rearmed_stamps: Vec::new(),
                 });
                 continue;
@@ -4722,6 +4999,90 @@ impl<T, L> HostMemory<T, L> {
         let frame_id = state.current_frame_id;
         let owner = ProducerOwner::Image(image_handle);
         let max_write_pos = WritePos::submit_end(WorkSeq::new(u64::MAX));
+        if let Some(&(_rep_pg, rep_ws, _rep_fs)) = state.unprotected_reports.get(&image_handle) {
+            if let Some(limit_ws) = max_work_seq
+                && rep_ws > limit_ws
+            {
+                return Ok(false);
+            }
+            let mut cleared_pages: Vec<PageIndex> = Vec::new();
+            let mut prot_pages: Vec<PageIndex> = Vec::new();
+            let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+            let mut written: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+            for (paddr, byte_len, bytes) in validated_writes {
+                if bytes.len() == 16 {
+                    self.device_memory.write_physical(paddr, &bytes[..8])?;
+                    std::sync::atomic::fence(Ordering::Release);
+                    self.device_memory.write_physical(
+                        GuestPAddr::new(paddr.get().saturating_add(8)),
+                        &bytes[8..],
+                    )?;
+                } else {
+                    self.device_memory.write_physical(paddr, bytes)?;
+                }
+                match written.last_mut() {
+                    Some((start, len)) if continues_in_page(*start, *len, paddr) => {
+                        let end = paddr.get().saturating_add(byte_len.get());
+                        *len = ByteLen::new(len.get().max(end.saturating_sub(start.get())));
+                    }
+                    _ => written.push((paddr, byte_len)),
+                }
+            }
+            let mut bumped_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::with_capacity(written.len());
+            for (paddr, byte_len) in written {
+                bumped_ranges.push((paddr, byte_len));
+                let invalidated = self
+                    .exclusive_monitor
+                    .invalidate_physical_range_returning_cleared(paddr, byte_len);
+                for page in invalidated {
+                    if !cleared_pages.contains(&page) {
+                        cleared_pages.push(page);
+                    }
+                }
+                if let CpuWriteOutcome::Applied {
+                    protection_batch, ..
+                } = state.ledger.record_guest_ram_write(
+                    paddr,
+                    byte_len,
+                    EmulatorWriteKind::ReadbackLanding,
+                    frame_id,
+                )? {
+                    for tr in protection_batch.transitions() {
+                        let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+                        let count = tr.host_page_count.saturating_mul(guest_per_host);
+                        for idx in p0..p0.saturating_add(count) {
+                            prot_pages.push(PageIndex::new(idx));
+                        }
+                    }
+                }
+            }
+            let _ = state.remove_unprotected_report(image_handle);
+            prot_pages.extend(cleared_pages);
+            if !prot_pages.is_empty()
+                && let Some(binding) = &self.fastmem
+            {
+                prot_pages.sort_unstable();
+                prot_pages.dedup();
+                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+                let reserved_pages = self.trapped_reservation_pages();
+                sync_shared_fastmem_for_physical_pages(
+                    binding,
+                    &self.device_memory,
+                    &state.ledger,
+                    &reserved_pages,
+                    &prot_pages,
+                    &self.fastmem_vm_failures,
+                    &self.fastmem_protection_updates,
+                    ProtectSite::LandSsbo,
+                )?;
+            }
+            for (paddr, byte_len) in bumped_ranges {
+                self.bump_region_write_epochs(&mut state.ledger, paddr, byte_len);
+            }
+            self.sync_armed_invalidation_epoch(&mut state.ledger);
+            self.bump_all_write_epochs();
+            return Ok(true);
+        }
         if let Some(limit_ws) = max_work_seq {
             let limit_pos = WritePos::submit_end(limit_ws);
             let mut any_extent = false;
@@ -5807,6 +6168,12 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             unique_pages.dedup();
         }
         let mut state = self.lock_gate()?;
+        if state
+            .first_unprotected_report_in_sorted_pages(&unique_pages)
+            .is_some()
+        {
+            return Ok(None);
+        }
         let (changed_pages, mut stamps, unarmed_volatile, producer_pages) = match state
             .ledger
             .arm_ro_and_snapshot_pages_partial(&unique_pages, ranges, max_volatile, allow_producer)?
@@ -5897,6 +6264,24 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     return Ok(None);
                 }
                 req.reason = viberden_memory_model::DecisionReason::WatchArmProducer;
+                drop(state);
+                self.wait_and_land_outside_gate(req, &mut budget)?;
+                continue;
+            }
+            if let Some((rep_page, _rep_handle, rep_ws, rep_fs)) =
+                state.first_unprotected_report_in_sorted_pages(&unique_pages)
+            {
+                if !land_producers {
+                    self.arm_ro_deferred_live_producer
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                let req = LandRequest {
+                    page: rep_page,
+                    fence_seq: rep_fs,
+                    work_seq: rep_ws,
+                    reason: viberden_memory_model::DecisionReason::WatchArmProducer,
+                };
                 drop(state);
                 self.wait_and_land_outside_gate(req, &mut budget)?;
                 continue;

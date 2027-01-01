@@ -2787,6 +2787,7 @@ pub(super) fn prepare_descriptors(
             // alternating draws hitting a cached set0, layout, and exact non-zero `cbuf_ids`.
             let l0_idx = usize::try_from(set_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59)
                 .unwrap_or(0);
+            let mut l0_partial_ok = false;
             if n_cbufs > 0 && n_cbufs <= 16 && cbuf_ids.len() >= n_cbufs {
                 let slot = &prep_scratch.fast_set0_l0[l0_idx];
                 if slot.set_raw == set_raw
@@ -2795,55 +2796,57 @@ pub(super) fn prepare_descriptors(
                     && slot.clear_gen == cache_gen
                     && usize::from(slot.cbuf_count) == n_cbufs
                     && ring_head.saturating_sub(slot.min_pos_abs) <= UBO_RING_REUSE_WINDOW
-                    && slot.cbuf_ids[..n_cbufs] == cbuf_ids[..n_cbufs]
                 {
-                    let mut meta_match = true;
-                    match cbufs {
-                        CbufSlices::Owned(owned) => {
-                            for (i, (spec, (s, sl, data))) in
-                                pipe.cbuf_bindings.iter().zip(owned.iter()).enumerate()
-                            {
-                                if *s != spec.stage
-                                    || *sl != spec.slot
-                                    || data.len() != slot.cbuf_lens[i] as usize
+                    l0_partial_ok = true;
+                    if slot.cbuf_ids[..n_cbufs] == cbuf_ids[..n_cbufs] {
+                        let mut meta_match = true;
+                        match cbufs {
+                            CbufSlices::Owned(owned) => {
+                                for (i, (spec, (s, sl, data))) in
+                                    pipe.cbuf_bindings.iter().zip(owned.iter()).enumerate()
                                 {
-                                    meta_match = false;
-                                    break;
+                                    if *s != spec.stage
+                                        || *sl != spec.slot
+                                        || data.len() != slot.cbuf_lens[i] as usize
+                                    {
+                                        meta_match = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            CbufSlices::Raw(raw) => {
+                                for (i, (spec, &(s, sl, data))) in
+                                    pipe.cbuf_bindings.iter().zip(raw.iter()).enumerate()
+                                {
+                                    if s != spec.stage
+                                        || sl != spec.slot
+                                        || data.len() != slot.cbuf_lens[i] as usize
+                                    {
+                                        meta_match = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        CbufSlices::Raw(raw) => {
-                            for (i, (spec, &(s, sl, data))) in
-                                pipe.cbuf_bindings.iter().zip(raw.iter()).enumerate()
-                            {
-                                if s != spec.stage
-                                    || sl != spec.slot
-                                    || data.len() != slot.cbuf_lens[i] as usize
-                                {
-                                    meta_match = false;
-                                    break;
-                                }
+                        if meta_match {
+                            prep_scratch.dyn_offsets[..n_cbufs]
+                                .copy_from_slice(&slot.dyn_offsets[..n_cbufs]);
+                            ring.note_reuse(slot.min_pos_abs);
+                            if !resident_ssbos.draw_resident_bindings.is_empty() {
+                                resident_ssbos.draw_resident_bindings.clear();
                             }
+                            pdesc.bump_pers_hit();
+                            if let (Some(p), Some(t)) = (perf, t_cb) {
+                                Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
+                            }
+                            return Ok(Some(PreparedSet0 {
+                                set: fast_hit_set,
+                                dyn_offset_count: n_cbufs as u8,
+                                allocated_from_reusable: false,
+                                allocated_from_persistent: false,
+                                persistent_pool_refused: false,
+                            }));
                         }
-                    }
-                    if meta_match {
-                        prep_scratch.dyn_offsets[..n_cbufs]
-                            .copy_from_slice(&slot.dyn_offsets[..n_cbufs]);
-                        ring.note_reuse(slot.min_pos_abs);
-                        if !resident_ssbos.draw_resident_bindings.is_empty() {
-                            resident_ssbos.draw_resident_bindings.clear();
-                        }
-                        pdesc.bump_pers_hit();
-                        if let (Some(p), Some(t)) = (perf, t_cb) {
-                            Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
-                        }
-                        return Ok(Some(PreparedSet0 {
-                            set: fast_hit_set,
-                            dyn_offset_count: n_cbufs as u8,
-                            allocated_from_reusable: false,
-                            allocated_from_persistent: false,
-                            persistent_pool_refused: false,
-                        }));
                     }
                 }
             }
@@ -2875,7 +2878,22 @@ pub(super) fn prepare_descriptors(
                         if cbuf_id == 0 {
                             all_ids_nonzero = false;
                         }
-                        let offset = if cbuf_id != 0
+                        let offset = if l0_partial_ok
+                            && ring_buf_cur == ring_buf
+                            && cbuf_id != 0
+                            && binding_idx < 16
+                            && {
+                                let l0_slot = &prep_scratch.fast_set0_l0[l0_idx];
+                                l0_slot.cbuf_ids[binding_idx] == cbuf_id
+                                    && l0_slot.cbuf_lens[binding_idx] as usize == data_len
+                                    && ring.head_abs().saturating_sub(l0_slot.min_pos_abs)
+                                        <= UBO_RING_REUSE_WINDOW
+                            }
+                        {
+                            let l0_slot = &prep_scratch.fast_set0_l0[l0_idx];
+                            min_reuse = min_reuse.min(l0_slot.min_pos_abs);
+                            u64::from(l0_slot.dyn_offsets[binding_idx])
+                        } else if cbuf_id != 0
                             && let Ok(ulen) = u32::try_from(upload_u64)
                         {
                             match cache.get_or_set_idx_for_binding(
@@ -2950,19 +2968,35 @@ pub(super) fn prepare_descriptors(
                             order_ok = false;
                             break;
                         }
+                        let data_len = data.len();
                         if binding_idx < 16 {
-                            seen_lens[binding_idx] = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                            seen_lens[binding_idx] = u32::try_from(data_len).unwrap_or(u32::MAX);
                         }
                         let (upload_u64, upload_usize) = validate_cbuf_upload_range(
-                            data.len(),
-                            spec.bound_bytes(data.len()),
+                            data_len,
+                            spec.bound_bytes(data_len),
                             max_uniform_buffer_range,
                         )?;
                         let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
                         if cbuf_id == 0 {
                             all_ids_nonzero = false;
                         }
-                        let offset = if cbuf_id != 0
+                        let offset = if l0_partial_ok
+                            && ring_buf_cur == ring_buf
+                            && cbuf_id != 0
+                            && binding_idx < 16
+                            && {
+                                let l0_slot = &prep_scratch.fast_set0_l0[l0_idx];
+                                l0_slot.cbuf_ids[binding_idx] == cbuf_id
+                                    && l0_slot.cbuf_lens[binding_idx] as usize == data_len
+                                    && ring.head_abs().saturating_sub(l0_slot.min_pos_abs)
+                                        <= UBO_RING_REUSE_WINDOW
+                            }
+                        {
+                            let l0_slot = &prep_scratch.fast_set0_l0[l0_idx];
+                            min_reuse = min_reuse.min(l0_slot.min_pos_abs);
+                            u64::from(l0_slot.dyn_offsets[binding_idx])
+                        } else if cbuf_id != 0
                             && let Ok(ulen) = u32::try_from(upload_u64)
                         {
                             match cache.get_or_set_idx_for_binding(

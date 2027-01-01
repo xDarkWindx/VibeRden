@@ -1913,6 +1913,34 @@ impl ImageStage {
                             }
                             m.inline_page_seq = cur_inline_seq_tex;
                             true
+                        } else if tex_armed_clean
+                            && m.desc_words_valid
+                            && !m.desc_words.is_empty()
+                            && let Some(cur_ni) = cur_non_inline_tex
+                            && m.desc_words.iter().all(|&(_, pa_opt, expected)| {
+                                let Some(pa) = pa_opt else {
+                                    return false;
+                                };
+                                let slot_idx = ((pa >> 5) as usize) & 1023;
+                                let slot = self.validated_desc_words[slot_idx];
+                                slot.phys == pa
+                                    && slot.submit_seq == self.submit_seq
+                                    && slot.non_inline_epoch == cur_ni
+                                    && slot.bytes == expected
+                                    && self.image_inline_page_epochs.span_clean(
+                                        pa >> 12,
+                                        1,
+                                        slot.inline_seq,
+                                    )
+                            })
+                        {
+                            if m.global_write_epoch != cg {
+                                m.global_write_epoch = cg;
+                                m.non_inline_write_epoch = cur_non_inline_tex;
+                            }
+                            m.inline_page_seq = cur_inline_seq_tex;
+                            m.submit_seq = self.submit_seq;
+                            true
                         } else {
                             self.perf
                                 .tex_memo_slow_coherent
@@ -3979,6 +4007,7 @@ impl ImageStage {
                                 watch_of_slot: FxHashMap::default(),
                                 watched_ranges: Vec::with_capacity(watched_ranges.len()),
                                 unarmed_watch_indices: Vec::new(),
+                                unarmed_watch_snapshots: FxHashMap::default(),
                                 unarmed_checked_submit: self.submit_seq,
                                 unarmed_watch_regions: RegionEpochs::None,
                                 unarmed_watch_regions_dirty: false,

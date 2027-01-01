@@ -114,7 +114,7 @@ impl ImageStage {
         kept: &[NextSurface<'_>],
         superseded: &[u64],
         target: &ActiveSessionKey,
-        snapshots: &SurfaceList,
+        snapshots: &mut SurfaceList,
         work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<HandedOver, GpuExecError> {
@@ -165,12 +165,24 @@ impl ImageStage {
             return Ok(HandedOver::Refused("in_use"));
         }
         if next.full_overwrite {
+            let clean_ids: Vec<u64> = clean.into_iter().map(|(id, ..)| id).collect();
+            let watch_keys: Vec<ResidentSurfaceKey> = if self.partial_clean_watches.is_empty() {
+                Vec::new()
+            } else {
+                drawn.iter().map(|(_, key, ..)| (*key).clone()).collect()
+            };
+            let drawn_owned: Vec<(u64, crate::resident_surfaces::OwnedRows)> = drawn
+                .into_iter()
+                .map(|(id, _, owned, ..)| (id, owned))
+                .collect();
             return self.try_trim_in_place(
                 next,
                 format,
                 packing,
                 clean_same_key_id,
-                &drawn,
+                &drawn_owned,
+                &clean_ids,
+                &watch_keys,
                 target,
                 snapshots,
                 work_seqs,
@@ -230,13 +242,16 @@ impl ImageStage {
             rest.push((plain_packing(key), id));
         }
         // Making an image takes the surfaces under it that guest memory has.
-        let surfaces = self.mirror.surfaces(snapshots);
         let mut removed: Vec<u64> = drawn.iter().map(|&(image_id, ..)| image_id).collect();
         if let Some(clean_id) = clean_same_key_id {
             removed.push(clean_id);
         }
-        for new in &added {
-            removed.extend(surfaces.replaced_by(&new.key));
+        removed.extend(clean.iter().map(|&(image_id, ..)| image_id));
+        if added.len() > 1 {
+            let surfaces = self.mirror.surfaces(snapshots);
+            for new in added.iter().skip(1) {
+                removed.extend(surfaces.replaced_by(&new.key));
+            }
         }
         let rows: Vec<Arc<[(u64, u64)]>> = added.iter().map(|snap| snap.key.rows()).collect();
         let target_rows = rows.first().cloned().unwrap_or_else(|| Arc::from([]));
@@ -268,9 +283,21 @@ impl ImageStage {
             heap_new_ids.extend(added.iter().map(|snap| snap.image_id));
             heap_new_ids.as_slice()
         };
+        let mut stack_drawn_ids = [0_u64; 8];
+        let mut heap_drawn_ids: Vec<u64> = Vec::new();
+        let drawn_ids: &[u64] = if drawn.len() <= stack_drawn_ids.len() {
+            for (slot, &(image_id, ..)) in stack_drawn_ids.iter_mut().zip(drawn.iter()) {
+                *slot = image_id;
+            }
+            stack_drawn_ids.get(..drawn.len()).unwrap_or(&[])
+        } else {
+            heap_drawn_ids.extend(drawn.iter().map(|&(image_id, ..)| image_id));
+            heap_drawn_ids.as_slice()
+        };
         let taken = take_memory(
             &added,
             &rows,
+            drawn_ids,
             takes_from_memory,
             &plan.from_memory,
             work_seq,
@@ -292,8 +319,14 @@ impl ImageStage {
                 self.partial_clean_watches.remove(src_key);
             }
         }
+        // Release the caller's `SurfaceList` handle before mutating `self.mirror` so `SharedList`
+        // mutates chunks in-place (`Arc::strong_count == 1`) instead of CoW-cloning 32-item chunks.
+        drop(drawn);
+        drop(clean);
+        *snapshots = SurfaceList::default();
         let (expected_surface_count, expected_dirty_count) =
             self.apply_optimistic_surface_updates(added, &removed, unknown_storage);
+        *snapshots = self.mirror.list();
         let sent = self.send_async_worker_msg(WorkerMsg::HandOverAsync(Box::new(
             super::worker::HandOverAsyncMsg {
                 target: *target,
@@ -321,23 +354,6 @@ impl ImageStage {
         }
         if has_leftover_pre_mark {
             self.dirty_surfaces.mark_leftover_pre_mark_sent(pre_mark_seq);
-        }
-        // Only now do the old ones owe nothing: an access of the guest that lands in between finds
-        // either them or the new ones at the worker.
-        let mut stack_drawn_ids = [0_u64; 8];
-        let mut heap_drawn_ids: Vec<u64> = Vec::new();
-        let drawn_ids: &[u64] = if drawn.len() <= stack_drawn_ids.len() {
-            for (slot, &(image_id, ..)) in stack_drawn_ids.iter_mut().zip(drawn.iter()) {
-                *slot = image_id;
-            }
-            stack_drawn_ids.get(..drawn.len()).unwrap_or(&[])
-        } else {
-            heap_drawn_ids.extend(drawn.iter().map(|&(image_id, ..)| image_id));
-            heap_drawn_ids.as_slice()
-        };
-        if let Err(err) = bus.discard_gpu_image_producers_batch(drawn_ids) {
-            self.cached_mirror_epoch = 0;
-            return Err(err);
         }
         for &image_id in drawn_ids {
             self.clear_only_surface_ids.remove(&image_id);
@@ -368,15 +384,11 @@ impl ImageStage {
         format: TargetFormat,
         packing: &ResidentSurfacePackingMeta,
         clean_same_key_id: Option<u64>,
-        drawn: &[(
-            u64,
-            &ResidentSurfaceKey,
-            crate::resident_surfaces::OwnedRows,
-            bool,
-            bool,
-        )],
+        drawn: &[(u64, crate::resident_surfaces::OwnedRows)],
+        clean_ids: &[u64],
+        watch_keys: &[ResidentSurfaceKey],
         target: &ActiveSessionKey,
-        snapshots: &SurfaceList,
+        snapshots: &mut SurfaceList,
         work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<HandedOver, GpuExecError> {
@@ -400,7 +412,7 @@ impl ImageStage {
             Arc::from(sorted)
         };
         let next_rows: &[(u64, u64)] = &next_rows_arc;
-        let single_drawn_owned = if let &[(.., ref owned, _, _)] = drawn {
+        let single_drawn_owned = if let &[(_, ref owned)] = drawn {
             let ok = !owned.is_empty()
                 && owned.iter().all(|&(_, len)| len > 0)
                 && owned
@@ -417,7 +429,7 @@ impl ImageStage {
             let Some(sorted) = sorted_apart(
                 drawn
                     .iter()
-                    .flat_map(|(_, _, owned, _, _)| owned.iter().copied())
+                    .flat_map(|(_, owned)| owned.iter().copied())
                     .collect(),
             ) else {
                 return Ok(HandedOver::Refused("a_byte_of_two"));
@@ -436,15 +448,21 @@ impl ImageStage {
 
         let mut removed_drawn: Vec<u64> = Vec::with_capacity(drawn.len());
         let mut trimmed_sources: Vec<crate::resident_surfaces::TrimmedSurface> = Vec::new();
-        let mut trim_cuts: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
-        for &(src_id, _, ref src_owned, _, _) in drawn {
+        let mut trim_cuts: Vec<(u64, Option<Vec<(u64, u64)>>)> = Vec::new();
+        let single_full_cover = uncovered.is_empty() && drawn.len() == 1;
+        for (src_id, src_owned) in drawn {
             let rem = subtract_ranges(src_owned, next_rows);
             if rem.is_empty() {
-                removed_drawn.push(src_id);
+                removed_drawn.push(*src_id);
             } else {
-                let cut = subtract_ranges(src_owned, &rem);
-                trimmed_sources.push((src_id, Arc::from(rem)));
-                trim_cuts.push((src_id, cut));
+                // When a single source covers 100% of `next_rows`, `src_owned \ rem == next_rows`.
+                let cut = if single_full_cover {
+                    None
+                } else {
+                    Some(subtract_ranges(src_owned, &rem))
+                };
+                trimmed_sources.push((*src_id, Arc::from(rem)));
+                trim_cuts.push((*src_id, cut));
             }
         }
 
@@ -467,11 +485,17 @@ impl ImageStage {
             }
         };
 
-        let mut removed = removed_drawn.clone();
+        let mut removed = Vec::with_capacity(
+            removed_drawn
+                .len()
+                .saturating_add(clean_ids.len())
+                .saturating_add(usize::from(clean_same_key_id.is_some())),
+        );
+        removed.extend_from_slice(&removed_drawn);
         if let Some(clean_id) = clean_same_key_id {
             removed.push(clean_id);
         }
-        removed.extend(self.mirror.surfaces(snapshots).replaced_by(next.key));
+        removed.extend_from_slice(clean_ids);
 
         let work_seq = work_seqs.next()?;
         let pre_mark_seq = self.next_pre_mark_seq();
@@ -493,11 +517,15 @@ impl ImageStage {
         let mut heap_trims: Vec<(u64, &[(u64, u64)])> = Vec::new();
         let trim_refs: &[(u64, &[(u64, u64)])] = if trim_cuts.len() <= stack_trims.len() {
             for (slot, (id, cut)) in stack_trims.iter_mut().zip(trim_cuts.iter()) {
-                *slot = (*id, cut.as_slice());
+                *slot = (*id, cut.as_deref().unwrap_or(next_rows));
             }
             stack_trims.get(..trim_cuts.len()).unwrap_or(&[])
         } else {
-            heap_trims.extend(trim_cuts.iter().map(|(id, cut)| (*id, cut.as_slice())));
+            heap_trims.extend(
+                trim_cuts
+                    .iter()
+                    .map(|(id, cut)| (*id, cut.as_deref().unwrap_or(next_rows))),
+            );
             heap_trims.as_slice()
         };
         if let Err(err) = bus.mark_and_trim_gpu_image_producers_batch(
@@ -513,10 +541,13 @@ impl ImageStage {
 
         if !self.partial_clean_watches.is_empty() {
             self.partial_clean_watches.remove(next.key);
-            for &(_, src_key, ..) in drawn {
+            for src_key in watch_keys {
                 self.partial_clean_watches.remove(src_key);
             }
         }
+        // Release the caller's `SurfaceList` handle before mutating `self.mirror` so `SharedList`
+        // mutates chunks in-place (`Arc::strong_count == 1`) instead of CoW-cloning 32-item chunks.
+        *snapshots = SurfaceList::default();
         let (expected_surface_count, expected_dirty_count) = self
             .apply_optimistic_surface_updates_with_trims(
                 vec![next_snap],
@@ -524,6 +555,7 @@ impl ImageStage {
                 &trimmed_sources,
                 unknown_storage,
             );
+        *snapshots = self.mirror.list();
         let mut worker_removed_ids = removed_drawn;
         if let Some(clean_id) = clean_same_key_id {
             worker_removed_ids.push(clean_id);
@@ -592,6 +624,7 @@ impl ImageStage {
 fn take_memory(
     added: &[ResidentSurfaceSnapshot],
     rows: &[Arc<[(u64, u64)]>],
+    discard_ids: &[u64],
     takes_from_memory: bool,
     ranges: &[(u64, u64)],
     work_seq: WorkSeq,
@@ -631,7 +664,13 @@ fn take_memory(
         }
         heap_items.as_slice()
     };
-    bus.mark_gpu_image_producers_batch(batch_items, work_seq)?;
+    // Atomically mark new surfaces and retire superseded source surfaces under one coherence gate
+    // lock (`One(old) -> One(new)` single-pass fast path, zero `Two`-owner intermediate churn).
+    if discard_ids.is_empty() {
+        bus.mark_gpu_image_producers_batch(batch_items, work_seq)?;
+    } else {
+        bus.mark_and_trim_gpu_image_producers_batch(batch_items, &[], discard_ids, work_seq)?;
+    }
     let len = ranges
         .iter()
         .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));

@@ -740,6 +740,17 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.overlaps_phys(phys_ranges)
     }
 
+    /// Classifies `phys_ranges` against dirty SSBOs/reports and in-flight landings under at most
+    /// one mutex acquisition for non-blocking render condition reads.
+    #[inline]
+    #[must_use]
+    pub fn classify_dirty_ssbo_report_overlap(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> super::dirty_ssbo::ReportPhysOverlap {
+        self.dirty_ssbos.classify_report_phys_overlap(phys_ranges)
+    }
+
     /// Returns `true` if `phys_ranges` overlaps an in-flight landing, any non-report GPU-dirty
     /// SSBO's exact written bytes, or a report record with pending CPU write overlays.
     #[must_use]
@@ -1354,6 +1365,46 @@ impl VkMaxwell3dLandHandle {
     #[must_use]
     pub fn overlaps_dirty_leftovers(&self, phys_ranges: &[(u64, u64)]) -> bool {
         self.dirty_surfaces.overlaps_leftovers(phys_ranges)
+    }
+
+    /// Attempts to forget dirty leftover/partial surfaces overlapping `phys_ranges` without
+    /// draining `ImageStage`: verifies via `extent_safe` that no queued `ImageStage` write
+    /// overlaps the full owned extent of any matched leftover, updates `DirtySurfaceIndex`, and
+    /// returns an in-order [`super::data_image_split::ImageOp`] for the caller to enqueue behind
+    /// earlier `ImageStage` ops (so earlier GPU reads still see the leftover intact). Returns
+    /// `None` when a pre-mark is unsent or `extent_safe` fails (caller drains `ImageStage`).
+    pub fn try_prepare_in_order_forget_leftovers<F>(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        extent_safe: F,
+    ) -> Option<(
+        crate::maxwell_3d::ForgottenLeftovers,
+        Option<super::data_image_split::ImageOp>,
+    )>
+    where
+        F: FnOnce(&[(u64, u64)]) -> bool,
+    {
+        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps_leftovers(phys_ranges) {
+            return Some((crate::maxwell_3d::ForgottenLeftovers::default(), None));
+        }
+        let (forget_seq, target_ids, forgotten) = self
+            .dirty_surfaces
+            .try_forget_leftovers_in_order(phys_ranges, extent_safe)?;
+        if forgotten.is_empty() || forget_seq == 0 {
+            return Some((forgotten, None));
+        }
+        self.perf
+            .forgotten_leftovers
+            .fetch_add(forgotten.total_count(), Ordering::Relaxed);
+        let op = super::data_image_split::ImageOp::forget_leftovers(
+            super::worker::ForgetLeftoversAsyncMsg {
+                forget_seq,
+                target_ids,
+                phys_ranges: phys_ranges.to_vec(),
+                expected: forgotten.clone(),
+            },
+        );
+        Some((forgotten, Some(op)))
     }
 
     /// With `image_to_buffer=forget`, ends what the leftovers (and trimmed partial surfaces) on

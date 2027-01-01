@@ -34,7 +34,7 @@ use super::tic::DecodedTexture2d;
 use super::worker::{
     ActiveSessionKey, COMPUTE_REQ_BATCH_XFER, CbufArcPool, CbufData, ComputeReqPool,
     DRAW_REQ_BATCH_XFER, DrawReqPool, PendingAsyncMsgs, PreambleArcPool, WorkerHandle, WorkerMsg,
-    WorkerResidentDrawReq, WorkerState, ZPassMsg,
+    WorkerResidentDrawReq, WorkerState,
 };
 use super::zpass_reports::ZPassReports;
 use super::{
@@ -99,6 +99,7 @@ pub(super) struct ValidatedDescWordSlot {
     pub(super) phys: u64,
     pub(super) submit_seq: u64,
     pub(super) non_inline_epoch: u64,
+    pub(super) region_ni_epoch: u64,
     pub(super) inline_seq: u64,
     pub(super) bytes: [u8; 32],
 }
@@ -108,6 +109,7 @@ impl ValidatedDescWordSlot {
         phys: u64::MAX,
         submit_seq: u64::MAX,
         non_inline_epoch: u64::MAX,
+        region_ni_epoch: u64::MAX,
         inline_seq: u64::MAX,
         bytes: [0; 32],
     };
@@ -488,12 +490,11 @@ impl ImageStage {
         })
     }
 
-    /// Coalesces a deferred `ZPass` report into the trailing `ZPassReportBatch` inside
-    /// `PendingAsyncMsgs`, avoiding millions of per-report `Box::new` allocations.
-    pub(super) fn send_async_zpass_report(
+    /// Coalesces a deferred `ZPass` operation (`Select` / `Clear` / `Report`) into the trailing
+    /// `ZPassOpBatch` inside `PendingAsyncMsgs`.
+    pub(super) fn send_async_zpass_op(
         &mut self,
-        value: viberden_gpu_core::Maxwell3dReportValue,
-        target: crate::maxwell_3d::ZPassReportTarget,
+        op: super::worker::ZPassBatchOp,
     ) -> Result<(), GpuExecError> {
         if self.worker.is_none() {
             let _ = self.ensure_worker()?;
@@ -502,10 +503,29 @@ impl ImageStage {
             return Err(GpuExecError::InvalidSurface("vk_worker_unavailable"));
         };
         self.pending_async
-            .push_zpass_report(value, target, &w.tx)
+            .push_zpass_op(op, &w.tx)
             .inspect_err(|_| {
                 self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             })
+    }
+
+    /// Coalesces a deferred `ZPass` report into the trailing `ZPassOpBatch` inside
+    /// `PendingAsyncMsgs`, avoiding millions of per-report `Box::new` allocations.
+    pub(super) fn send_async_zpass_report(
+        &mut self,
+        value: viberden_gpu_core::Maxwell3dReportValue,
+        target: crate::maxwell_3d::ZPassReportTarget,
+    ) -> Result<(), GpuExecError> {
+        self.send_async_zpass_op(super::worker::ZPassBatchOp::Report(value, target))
+    }
+
+    /// Coalesces a `ZPass` counter clear into the trailing `ZPassOpBatch` inside
+    /// `PendingAsyncMsgs`.
+    pub(super) fn send_async_zpass_clear(
+        &mut self,
+        counter: ChannelHandle,
+    ) -> Result<(), GpuExecError> {
+        self.send_async_zpass_op(super::worker::ZPassBatchOp::Clear(counter))
     }
 
     /// Flushes Data-phase SSBO/geometry updates and early-copy plans in stream order when
@@ -714,7 +734,7 @@ impl ImageStage {
         counter: Option<ChannelHandle>,
     ) -> Result<(), GpuExecError> {
         if self.selected_zpass_counter != counter {
-            self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Select(counter)))?;
+            self.send_async_zpass_op(super::worker::ZPassBatchOp::Select(counter))?;
             self.selected_zpass_counter = counter;
         }
         Ok(())

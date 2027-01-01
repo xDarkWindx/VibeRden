@@ -107,7 +107,8 @@ use data_stage::DataStage;
 use descriptor_cache::DescriptorPoolCache;
 pub(crate) use descriptor_cache::tic_raw_address_is_unmapped;
 pub use dirty_ssbo::{
-    DataOpSeqGuard, ImageOpSeqGuard, ZPassNarrowReason, enter_data_op_seq, enter_image_op_seq,
+    DataOpSeqGuard, ImageOpSeqGuard, ReportPhysOverlap, ZPassNarrowReason, enter_data_op_seq,
+    enter_image_op_seq,
 };
 use dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_record_overlays};
 pub use dma_blit::DmaBlit;
@@ -497,6 +498,7 @@ impl VkMaxwell3dSink {
             draw_scratch_pool: Vec::with_capacity(512),
             compute_scratch_pool: Vec::with_capacity(256),
             local_shader_tr_hits: 0,
+            local_draw_ssbo_memo_hits: 0,
             list_slots: Arc::clone(&list_slots),
         };
         let image = ImageStage {

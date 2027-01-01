@@ -330,6 +330,12 @@ pub trait FrontReadBridge: ConstantsMemory {
     /// Blocks until `GPUBack` has consumed at least `target_seq` (or errors on disconnect).
     fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError>;
 
+    /// Blocks until `GPUBack` (`DataStage`) has consumed at least `target_seq` without waiting on
+    /// downstream `ImageStage`.
+    fn wait_for_data_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+        self.wait_for_back_seq(target_seq)
+    }
+
     /// Reads `dst.len()` bytes starting at `gpu_va`. The caller has waited for `GPUBack` to
     /// consume every op that these bytes may depend on.
     ///
@@ -430,6 +436,18 @@ impl Default for InlinePieceMaxSeq {
     }
 }
 
+/// Fixed 1024-slot ring buffer of exact inline-write VA intervals `(va_start, va_end_excl, op_seq)`
+/// in non-decreasing `op_seq` order: O(1) push with zero heap growth or `Vec::drain` memmoves
+/// while eliminating false stalls from 2048-slot `InlinePieceMaxSeq` hash collisions.
+#[derive(Debug)]
+struct InlineVaRing(Box<[(u64, u64, u64); 1024]>);
+
+impl Default for InlineVaRing {
+    fn default() -> Self {
+        Self(Box::new([(0, 0, 0); 1024]))
+    }
+}
+
 /// 512-slot × 128 KiB physical-block `max_seq` filter (4 KiB, L1-resident) fronting
 /// `QueuedWrites::dma_phys_intervals` so disjoint pushbuffer/QMD reads reject in O(1) without
 /// scanning the interval list.
@@ -452,8 +470,12 @@ struct QueuedWrites {
     last_unknown_sem_write_seq: u64,
     last_dma_write_seq: u64,
     last_dma_write_kind: u8,
-    /// Upper-bound `op_seq` per 256-byte VA piece bucket (direct-mapped, conservative on collision).
+    /// Upper-bound `op_seq` per 256-byte VA piece bucket (direct-mapped O(1) rejection filter).
     inline_pieces: InlinePieceMaxSeq,
+    /// Ring buffer of exact inline-write VA intervals `(va_start, va_end_excl, op_seq)`.
+    inline_va_ring: InlineVaRing,
+    /// Monotonic count of entries pushed into `inline_va_ring` since the last `reset_for`.
+    inline_va_head: u64,
     inline_runs_overflow_seq: u64,
     /// Coalesced page-aligned physical intervals `(p0, p1_inclusive, op_seq)` of queued DMA/I2M
     /// and image-stage writes in monotonically non-decreasing `op_seq` order.
@@ -495,6 +517,9 @@ impl QueuedWrites {
     const PIECE_SHIFT: u32 = 8;
     /// A write of more pieces than this is kept as one that every read waits for.
     const MAX_PIECES_OF_A_WRITE: u64 = 4096;
+    /// Fixed power-of-two capacity of `inline_va_ring`.
+    const INLINE_VA_RING_CAP: u64 = 1024;
+    const INLINE_VA_RING_MASK: u64 = Self::INLINE_VA_RING_CAP - 1;
 
     /// Maximum tracked DMA/I2M physical intervals before pruning/fallback.
     const MAX_DMA_PHYS_INTERVALS: usize = 4096;
@@ -521,6 +546,7 @@ impl QueuedWrites {
         self.last_dma_write_seq = base_seq;
         self.last_dma_write_kind = 0;
         self.inline_pieces.0.fill(base_seq);
+        self.inline_va_head = 0;
         self.inline_runs_overflow_seq = base_seq;
         self.dma_phys_intervals.clear();
         self.dma_block_max_seq.0.fill(base_seq);
@@ -533,7 +559,7 @@ impl QueuedWrites {
         (start >> Self::PIECE_SHIFT)..=(last >> Self::PIECE_SHIFT)
     }
 
-    fn record_inline_run(&mut self, start: u64, len: u64, op_seq: u64, _consumed: u64) {
+    fn record_inline_run(&mut self, start: u64, len: u64, op_seq: u64, consumed: u64) {
         if len == 0 {
             return;
         }
@@ -551,6 +577,30 @@ impl QueuedWrites {
                 *slot = (*slot).max(op_seq);
             }
         }
+        let end = start.saturating_add(len);
+        let head = self.inline_va_head;
+        if head > 0 {
+            let prev_idx = usize::try_from((head - 1) & Self::INLINE_VA_RING_MASK).unwrap_or(0);
+            if let Some(last) = self.inline_va_ring.0.get_mut(prev_idx) {
+                if last.0 == start && last.1 == end {
+                    last.2 = last.2.max(op_seq);
+                    return;
+                }
+                if last.2 == op_seq && start <= last.1 && last.0 <= end {
+                    last.0 = last.0.min(start);
+                    last.1 = last.1.max(end);
+                    return;
+                }
+            }
+        }
+        let slot_idx = usize::try_from(head & Self::INLINE_VA_RING_MASK).unwrap_or(0);
+        if let Some(slot) = self.inline_va_ring.0.get_mut(slot_idx) {
+            if head >= Self::INLINE_VA_RING_CAP && slot.2 > consumed {
+                self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(slot.2);
+            }
+            *slot = (start, end, op_seq);
+        }
+        self.inline_va_head = head.saturating_add(1);
     }
 
     fn inline_overlaps_unconsumed(&self, start: u64, len: u64, consumed: u64) -> bool {
@@ -560,12 +610,32 @@ impl QueuedWrites {
         if len == 0 {
             return false;
         }
-        Self::pieces(start, len).any(|piece| {
+        let bucket_hit = Self::pieces(start, len).any(|piece| {
             self.inline_pieces
                 .0
                 .get(Self::inline_piece_slot(piece))
                 .is_some_and(|&seq| seq > consumed)
-        })
+        });
+        if !bucket_hit {
+            return false;
+        }
+        let end = start.saturating_add(len);
+        let mut cur = self.inline_va_head;
+        let stop = cur.saturating_sub(Self::INLINE_VA_RING_CAP);
+        while cur > stop {
+            cur -= 1;
+            let idx = usize::try_from(cur & Self::INLINE_VA_RING_MASK).unwrap_or(0);
+            let Some(&(is, ie, seq)) = self.inline_va_ring.0.get(idx) else {
+                break;
+            };
+            if seq <= consumed {
+                break;
+            }
+            if start < ie && is < end {
+                return true;
+            }
+        }
+        false
     }
 
     fn record_dma_phys_ranges(&mut self, ranges: &[(u64, u64)], op_seq: u64, consumed: u64) -> bool {
@@ -689,10 +759,30 @@ impl QueuedWrites {
         if len == 0 {
             return 0;
         }
-        Self::pieces(start, len)
+        let bucket_max = Self::pieces(start, len)
             .filter_map(|piece| self.inline_pieces.0.get(Self::inline_piece_slot(piece)).copied())
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if bucket_max <= consumed {
+            return 0;
+        }
+        let end = start.saturating_add(len);
+        let mut cur = self.inline_va_head;
+        let stop = cur.saturating_sub(Self::INLINE_VA_RING_CAP);
+        while cur > stop {
+            cur -= 1;
+            let idx = usize::try_from(cur & Self::INLINE_VA_RING_MASK).unwrap_or(0);
+            let Some(&(is, ie, seq)) = self.inline_va_ring.0.get(idx) else {
+                break;
+            };
+            if seq <= consumed {
+                break;
+            }
+            if start < ie && is < end {
+                return seq;
+            }
+        }
+        0
     }
 }
 
@@ -1483,6 +1573,16 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         let pending_len = self.pending_ops.len();
         if pending_len >= self.batch_limit {
             self.flush_pending()?;
+            // Bounded lead cap against `DataStage` only (never draining downstream `ImageStage`):
+            // keeps `DataStage` continuously fed (>= 384 ops buffered) while preventing runaway
+            // multi-thousand-op front lead from inflating `constants_ahead.compared`/`order_unknown`.
+            const MAX_FRONT_LEAD: u64 = 512;
+            const TARGET_FRONT_LEAD: u64 = 384;
+            let data_consumed = self.bridge.data_consumed_seq();
+            if op_seq.saturating_sub(data_consumed) > MAX_FRONT_LEAD {
+                let target = op_seq.saturating_sub(TARGET_FRONT_LEAD);
+                self.bridge.wait_for_data_seq(target)?;
+            }
         } else if self.last_flushed_seq != self.last_primer_seq
             && pending_len >= (self.batch_limit / 16).clamp(1, 4)
             && self.bridge.back_consumed_seq() >= self.last_flushed_seq
@@ -1566,15 +1666,17 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                 return Ok(());
             }
             let consumed = self.bridge.back_consumed_seq();
+            let data_consumed = self.bridge.data_consumed_seq();
             let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
             let dma_seq = self.pools.writes.last_dma_write_seq;
             let dma_kind = self.pools.writes.last_dma_write_kind;
             let inl_seq = self
                 .pools
                 .writes
-                .latest_inline_only_overlap_seq(gpu_va.get(), len_u64, consumed);
+                .latest_inline_only_overlap_seq(gpu_va.get(), len_u64, data_consumed);
             let phys_seq = self.dma_phys_overlap_seq(gpu_va, len_u64, consumed, wait_seq);
-            let needed = dma_seq.max(inl_seq).max(phys_seq).min(wait_seq);
+            let inl_wait = if data_consumed < inl_seq { inl_seq } else { 0 };
+            let needed = dma_seq.max(inl_wait).max(phys_seq).min(wait_seq);
             if consumed < needed && needed < wait_seq {
                 if consumed < dma_seq {
                     record_front_pb_dma_kind(dma_kind);
@@ -1589,11 +1691,12 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                 }
             }
             let consumed_after = self.bridge.back_consumed_seq();
+            let data_consumed_after = self.bridge.data_consumed_seq();
             if consumed_after < wait_seq {
                 if consumed_after < dma_seq {
                     record_front_pb_dma_kind(dma_kind);
                     FRONT_PB_DMA.fetch_add(1, Relaxed);
-                } else if consumed_after < inl_seq {
+                } else if data_consumed_after < inl_seq {
                     FRONT_PB_INL.fetch_add(1, Relaxed);
                 } else {
                     FRONT_PB_CLEAN.fetch_add(1, Relaxed);

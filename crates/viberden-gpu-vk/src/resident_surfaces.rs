@@ -1453,6 +1453,21 @@ impl DirtySurfaceIndex {
         &self,
         phys_ranges: &[(u64, u64)],
     ) -> Option<(u64, Vec<u64>, crate::maxwell_3d::ForgottenLeftovers)> {
+        self.try_forget_leftovers_in_order(phys_ranges, |_| true)
+    }
+
+    /// Like [`Self::try_forget_leftovers_async`], first collecting the full owned physical extent
+    /// of every leftover/partial surface overlapping `phys_ranges` and invoking `extent_safe` before
+    /// mutating state. When `extent_safe` returns `false`, returns `None` without side effects so
+    /// the caller can drain `ImageStage` up to `last_surface_op` first.
+    pub(crate) fn try_forget_leftovers_in_order<F>(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        extent_safe: F,
+    ) -> Option<(u64, Vec<u64>, crate::maxwell_3d::ForgottenLeftovers)>
+    where
+        F: FnOnce(&[(u64, u64)]) -> bool,
+    {
         if self.leftover_count.load(Ordering::Acquire) == 0 || phys_ranges.is_empty() {
             return Some((0, Vec::new(), crate::maxwell_3d::ForgottenLeftovers::default()));
         }
@@ -1468,6 +1483,26 @@ impl DirtySurfaceIndex {
                     .iter()
                     .any(|(_, _, rows)| ranges_overlap_slice(rows, phys_ranges))
         }) {
+            return None;
+        }
+        let mut extent: Vec<(u64, u64)> = Vec::new();
+        for pm in &st.pending_leftover_pre_marks {
+            for (_, _, rows) in &pm.entries {
+                if ranges_overlap_slice(rows, phys_ranges) {
+                    extent.extend_from_slice(rows);
+                }
+            }
+        }
+        for (_, _, rows) in &st.worker_leftover_entries {
+            if ranges_overlap_slice(rows, phys_ranges) {
+                extent.extend_from_slice(rows);
+            }
+        }
+        if extent.is_empty() {
+            return Some((0, Vec::new(), crate::maxwell_3d::ForgottenLeftovers::default()));
+        }
+        normalize_phys_ranges(&mut extent);
+        if !extent_safe(&extent) {
             return None;
         }
         let mut out = crate::maxwell_3d::ForgottenLeftovers::default();

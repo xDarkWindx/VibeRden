@@ -40,6 +40,13 @@ pub fn record_gpu_cond_cpu_fast() {
 }
 
 #[inline]
+pub fn record_gpu_cond_cpu_fast_n(count: u64) {
+    if count != 0 {
+        GPU_COND_CPU_FAST.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline]
 pub fn record_gpu_cond_cpu_fallback() {
     GPU_COND_CPU_FALLBACK.fetch_add(1, Ordering::Relaxed);
 }
@@ -1005,6 +1012,10 @@ pub(super) struct ZPassCounters {
     /// Resolved states for recent `cond_seq` identifiers.
     cond_states: FxHashMap<u64, GpuCondState>,
     cond_order: VecDeque<u64>,
+    /// Reusable scratch buffers for `settle()` (eliminates per-settle heap allocs on `vk-worker`).
+    scratch_slots: Vec<QuerySlot>,
+    scratch_samples: Vec<[u64; 2]>,
+    scratch_unpinned: Vec<QuerySlot>,
 }
 
 impl ZPassCounters {
@@ -1269,13 +1280,20 @@ impl ZPassCounters {
         if !self.ledger.has_submitted_up_to(completed) {
             return Ok(());
         }
-        let mut slots: Vec<_> = self.ledger.finished_queries(completed).collect();
+        let mut slots = std::mem::take(&mut self.scratch_slots);
+        slots.clear();
+        slots.extend(self.ledger.finished_queries(completed));
         if slots.is_empty() {
+            self.scratch_slots = slots;
             self.ledger.settle(completed, |_| 0);
             return Ok(());
         }
-        slots.sort_unstable();
-        let mut samples = vec![[0_u64; 2]; slots.len()];
+        if !slots.is_sorted() {
+            slots.sort_unstable();
+        }
+        let mut samples = std::mem::take(&mut self.scratch_samples);
+        samples.clear();
+        samples.resize(slots.len(), [0_u64; 2]);
         let mut outcome = Ok(());
         let mut rest = samples.as_mut_slice();
         // The driver maps the memory of a pool for each call.
@@ -1293,28 +1311,76 @@ impl ZPassCounters {
                 unsafe { dev.get_query_pool_results(first.pool, first.index, results, flags) };
             outcome = outcome.and(were_read(read));
         }
-        let mut unpinned = Vec::with_capacity(slots.len());
-        for &slot in &slots {
-            if self.pinned_queries.contains_key(&slot) {
-                self.deferred_reset_queries.push(slot);
-            } else {
-                unpinned.push(slot);
+        if self.pinned_queries.is_empty() {
+            for stretch in stretches(&slots) {
+                if let Some(first) = stretch.first() {
+                    let count = u32::try_from(stretch.len()).unwrap_or(0);
+                    // SAFETY: `hostQueryReset` is enabled and no batch uses these unpinned queries.
+                    unsafe { dev.reset_query_pool(first.pool, first.index, count) };
+                }
             }
-        }
-        for stretch in stretches(&unpinned) {
-            if let Some(first) = stretch.first() {
-                let count = u32::try_from(stretch.len()).unwrap_or(0);
-                // SAFETY: `hostQueryReset` is enabled and no batch uses these unpinned queries.
-                unsafe { dev.reset_query_pool(first.pool, first.index, count) };
+            let mut hint = 0_usize;
+            self.ledger.settle(completed, |slot| {
+                let at = if slots.get(hint) == Some(&slot) {
+                    let cur = hint;
+                    hint = hint.saturating_add(1);
+                    Ok(cur)
+                } else {
+                    match slots.binary_search(&slot) {
+                        Ok(found) => {
+                            hint = found.saturating_add(1);
+                            Ok(found)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                let s = at.ok().and_then(|at| samples.get(at));
+                s.map_or(0, |&s| counted_samples(s))
+            });
+            // The last one is taken first, so draws use consecutive queries.
+            self.free.extend(slots.iter().rev().copied());
+        } else {
+            let mut unpinned = std::mem::take(&mut self.scratch_unpinned);
+            unpinned.clear();
+            unpinned.reserve(slots.len());
+            for &slot in &slots {
+                if self.pinned_queries.contains_key(&slot) {
+                    self.deferred_reset_queries.push(slot);
+                } else {
+                    unpinned.push(slot);
+                }
             }
+            for stretch in stretches(&unpinned) {
+                if let Some(first) = stretch.first() {
+                    let count = u32::try_from(stretch.len()).unwrap_or(0);
+                    // SAFETY: `hostQueryReset` is enabled and no batch uses these unpinned queries.
+                    unsafe { dev.reset_query_pool(first.pool, first.index, count) };
+                }
+            }
+            let mut hint = 0_usize;
+            self.ledger.settle(completed, |slot| {
+                let at = if slots.get(hint) == Some(&slot) {
+                    let cur = hint;
+                    hint = hint.saturating_add(1);
+                    Ok(cur)
+                } else {
+                    match slots.binary_search(&slot) {
+                        Ok(found) => {
+                            hint = found.saturating_add(1);
+                            Ok(found)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                let s = at.ok().and_then(|at| samples.get(at));
+                s.map_or(0, |&s| counted_samples(s))
+            });
+            // The last one is taken first, so draws use consecutive queries.
+            self.free.extend(unpinned.iter().rev().copied());
+            self.scratch_unpinned = unpinned;
         }
-        self.ledger.settle(completed, |slot| {
-            let at = slots.binary_search(&slot);
-            let samples = at.ok().and_then(|at| samples.get(at));
-            samples.map_or(0, |&samples| counted_samples(samples))
-        });
-        // The last one is taken first, so draws use consecutive queries.
-        self.free.extend(unpinned.into_iter().rev());
+        self.scratch_slots = slots;
+        self.scratch_samples = samples;
         outcome
     }
 

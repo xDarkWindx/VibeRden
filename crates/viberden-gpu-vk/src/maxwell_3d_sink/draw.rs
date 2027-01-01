@@ -1372,14 +1372,15 @@ impl ImageStage {
         let [vs_bank_seen, fs_bank_seen] = &mut self.stage_tex_bank_seen;
         let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
-        let (cur_dirty_ssbo_gen, cur_dirty_pages_gen) = if has_dirty_ssbos {
-            (
-                self.dirty_ssbos.mutation_gen(),
-                self.dirty_ssbos.dirty_pages_gen(),
-            )
-        } else {
-            (0, 0)
-        };
+        let (cur_dirty_ssbo_gen, cur_dirty_pages_gen, rep_va_min, rep_va_max) =
+            if has_dirty_ssbos {
+                let (nr_gen, r_lo, r_hi) = self
+                    .dirty_ssbos
+                    .non_report_dirty_pages_gen_and_report_va_bbox();
+                (self.dirty_ssbos.mutation_gen(), nr_gen, r_lo, r_hi)
+            } else {
+                (0, 0, u64::MAX, 0)
+            };
         let use_snap_map_tex = self.cached_mirror_epoch != 0 && surfaces.are_current();
         for (
             bank,
@@ -1491,7 +1492,11 @@ impl ImageStage {
                     } else {
                         let (min, max) = (m.normal_tex_phys_min, m.normal_tex_phys_max);
                         let exact_untouched = m.seen_changes.is_some_and(|seen| {
-                            !changes.any_since_ranges(seen, &m.normal_tex_phys_ranges)
+                            !changes.any_since_ranges_bounded(
+                                seen,
+                                (min, max),
+                                &m.normal_tex_phys_ranges,
+                            )
                         });
                         exact_untouched
                             || !self.mirror.covers_any(&m.normal_tex_phys_ranges, min, max)
@@ -1764,9 +1769,13 @@ impl ImageStage {
                         false
                     };
                 let mut ssbo_page_disjoint = false;
+                let rep_va_disjoint = m.watched_va_min >= m.watched_va_max
+                    || rep_va_min >= rep_va_max
+                    || m.watched_va_max <= rep_va_min
+                    || rep_va_max <= m.watched_va_min;
                 let ssbo_clean = uploaded_ok
                     && (!has_dirty_ssbos
-                        || m.clean_dirty_pages_gen == cur_dirty_pages_gen
+                        || (m.clean_dirty_pages_gen == cur_dirty_pages_gen && rep_va_disjoint)
                         || m.clean_dirty_ssbo_gen == cur_dirty_ssbo_gen
                         || if m.watched_va_min < m.watched_va_max
                             && !self.dirty_ssbos.may_overlap_va_lockfree(
@@ -1925,8 +1934,17 @@ impl ImageStage {
                                 let slot = self.validated_desc_words[slot_idx];
                                 slot.phys == pa
                                     && slot.submit_seq == self.submit_seq
-                                    && slot.non_inline_epoch == cur_ni
                                     && slot.bytes == expected
+                                    && (slot.non_inline_epoch == cur_ni
+                                        || (slot.region_ni_epoch != u64::MAX
+                                            && usize::try_from(
+                                                pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
+                                            )
+                                            .ok()
+                                            .and_then(|reg| {
+                                                bus.physical_region_non_inline_write_epoch(reg)
+                                            })
+                                                == Some(slot.region_ni_epoch)))
                                     && self.image_inline_page_epochs.span_clean(
                                         pa >> 12,
                                         1,
@@ -1966,8 +1984,19 @@ impl ImageStage {
                                                 let slot = self.validated_desc_words[slot_idx];
                                                 slot.phys == pa
                                                     && slot.submit_seq == self.submit_seq
-                                                    && slot.non_inline_epoch == cur_ni
                                                     && slot.bytes == expected
+                                                    && (slot.non_inline_epoch == cur_ni
+                                                        || (slot.region_ni_epoch != u64::MAX
+                                                            && usize::try_from(
+                                                                pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
+                                                            )
+                                                            .ok()
+                                                            .and_then(|reg| {
+                                                                bus.physical_region_non_inline_write_epoch(
+                                                                    reg,
+                                                                )
+                                                            })
+                                                                == Some(slot.region_ni_epoch)))
                                                     && self.image_inline_page_epochs.span_clean(
                                                         pa >> 12,
                                                         1,
@@ -1978,25 +2007,57 @@ impl ImageStage {
                                         m.desc_region_epochs.follow(writes_seen, bus);
                                         true
                                     })
-                                    || (validate_desc_words(&m.desc_words, bus) && {
-                                        if let Some(cur_ni) = cur_non_inline_tex {
-                                            for &(_, pa_opt, expected) in &m.desc_words {
-                                                if let Some(pa) = pa_opt {
-                                                    let slot_idx = ((pa >> 5) as usize) & 1023;
-                                                    self.validated_desc_words[slot_idx] =
-                                                        super::image_stage::ValidatedDescWordSlot {
-                                                            phys: pa,
-                                                            submit_seq: self.submit_seq,
-                                                            non_inline_epoch: cur_ni,
-                                                            inline_seq: cur_inline_seq_tex,
-                                                            bytes: expected,
-                                                        };
+                                    || {
+                                        // Capture per-region non-inline epochs BEFORE reading
+                                        // descriptor words (`[D3]`) so any concurrent non-inline
+                                        // write invalidates the cached slot on the next draw.
+                                        let mut pre_reg_ni = [u64::MAX; 16];
+                                        if cur_non_inline_tex.is_some()
+                                            && m.desc_words.len() <= pre_reg_ni.len()
+                                        {
+                                            for (slot_ep, &(_, pa_opt, _)) in
+                                                pre_reg_ni.iter_mut().zip(m.desc_words.iter())
+                                            {
+                                                if let Some(pa) = pa_opt
+                                                    && let Ok(reg) = usize::try_from(
+                                                        pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
+                                                    )
+                                                    && let Some(ep) = bus
+                                                        .physical_region_non_inline_write_epoch(
+                                                            reg,
+                                                        )
+                                                {
+                                                    *slot_ep = ep;
                                                 }
                                             }
                                         }
-                                        m.desc_region_epochs.follow(writes_seen, bus);
-                                        true
-                                    }));
+                                        validate_desc_words(&m.desc_words, bus) && {
+                                            if let Some(cur_ni) = cur_non_inline_tex {
+                                                for (i, &(_, pa_opt, expected)) in
+                                                    m.desc_words.iter().enumerate()
+                                                {
+                                                    if let Some(pa) = pa_opt {
+                                                        let slot_idx = ((pa >> 5) as usize) & 1023;
+                                                        let region_ni_epoch = pre_reg_ni
+                                                            .get(i)
+                                                            .copied()
+                                                            .unwrap_or(u64::MAX);
+                                                        self.validated_desc_words[slot_idx] =
+                                                            super::image_stage::ValidatedDescWordSlot {
+                                                                phys: pa,
+                                                                submit_seq: self.submit_seq,
+                                                                non_inline_epoch: cur_ni,
+                                                                region_ni_epoch,
+                                                                inline_seq: cur_inline_seq_tex,
+                                                                bytes: expected,
+                                                            };
+                                                    }
+                                                }
+                                            }
+                                            m.desc_region_epochs.follow(writes_seen, bus);
+                                            true
+                                        }
+                                    });
                             if tex_ok && desc_ok {
                                 let cur_frame = self.dirty_ssbos.frame_seq();
                                 let recovered_ok = if !same_submit
@@ -2379,7 +2440,11 @@ impl ImageStage {
                                 } else {
                                     let (min, max) = (m.normal_tex_phys_min, m.normal_tex_phys_max);
                                     let exact_untouched = m.seen_changes.is_some_and(|seen| {
-                                        !changes.any_since_ranges(seen, &m.normal_tex_phys_ranges)
+                                        !changes.any_since_ranges_bounded(
+                                            seen,
+                                            (min, max),
+                                            &m.normal_tex_phys_ranges,
+                                        )
                                     });
                                     exact_untouched
                                         || !self.mirror.covers_any(
@@ -2399,8 +2464,13 @@ impl ImageStage {
                                 || (cur_armed_tex.is_none() && m.global_write_epoch == cg);
                             let surfaces_fast_ok = m.resident_bindings.is_empty()
                                 || (clean_ok && m.resident_bounds.iter().copied().all(untouched));
+                            let rep_va_disjoint = m.watched_va_min >= m.watched_va_max
+                                || rep_va_min >= rep_va_max
+                                || m.watched_va_max <= rep_va_min
+                                || rep_va_max <= m.watched_va_min;
                             let ssbo_fast_ok = !has_dirty_ssbos
-                                || m.clean_dirty_pages_gen == cur_dirty_pages_gen
+                                || (m.clean_dirty_pages_gen == cur_dirty_pages_gen
+                                    && rep_va_disjoint)
                                 || m.clean_dirty_ssbo_gen == cur_dirty_ssbo_gen
                                 || (m.watched_va_min < m.watched_va_max
                                     && !self.dirty_ssbos.may_overlap_va_lockfree(
@@ -5457,6 +5527,9 @@ impl ImageStage {
                         RT_MISS_CLEAN_MIRROR_UPD.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                // Drop the local `SurfaceList` clone before mutating `self.mirror` so `SharedList`
+                // updates chunks in-place (`Arc::strong_count == 1`) with zero CoW chunk clones.
+                drop(snapshots);
                 let optimistic_sync = if added_snaps.is_empty() {
                     None
                 } else if newly_dirty_producers.is_empty() {

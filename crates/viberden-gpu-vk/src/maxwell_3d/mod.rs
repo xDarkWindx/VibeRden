@@ -28,6 +28,7 @@ mod present;
 mod recent_pool;
 mod requests;
 mod resident_draw;
+mod side_queue;
 mod ssbos;
 mod surface_images;
 mod surface_pool;
@@ -54,7 +55,7 @@ use viberden_session::ResolutionScale;
 use viberden_shader::{
     DeviceCaps as ShaderDeviceCaps, ShaderBytecodeDigest, ShaderStage, TranslateConfig,
 };
-use viberden_types::{GpuFenceSeq, ImageHandle};
+use viberden_types::{ContentEpoch, GpuFenceSeq, ImageHandle, PageIndex};
 
 use crate::bindless_heap::BindlessHeap;
 use crate::cmd_ops::{WaitOutcome, classify_wait_result};
@@ -80,7 +81,7 @@ use crate::upload_arena::{UboRingBuffer, UploadArena};
 use crate::window_presenter::WindowSwapchainCore;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
-use batch::{InFlightBatch, PendingCoherenceCommit};
+use batch::InFlightBatch;
 pub(crate) use blit::resident_blit_is_raw_alias_copy;
 use compute::{ResidentComputeScratch, ResidentComputeState};
 use copy_cache::CopyCache;
@@ -94,6 +95,7 @@ pub use resident_draw::{
 };
 pub use zpass_counter::{
     global_gpu_cond_diag, record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast,
+    record_gpu_cond_cpu_fast_n,
 };
 pub(crate) use zpass_counter::record_gpu_cond_deferred;
 use descriptors::{
@@ -153,6 +155,7 @@ use resident_draw::{ActivePassFastKey, ActiveRenderPassKey, ResidentDrawScratch}
 use ssbos::ResidentSsboBuffers;
 pub(crate) use ssbos::{
     EarlyCopy, NULL_SSBO_BYTES, NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID, SsboPart,
+    UrgentLandWait,
 };
 pub(crate) use surface_images::surface_bytes;
 use surface_pool::SurfaceImagePool;
@@ -752,6 +755,10 @@ pub struct Maxwell3dVkSession {
     /// Uses the device, so it ends before that goes.
     shaders_ahead: Option<ShadersAhead>,
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
+    /// Cached `in_flight_batches.iter().filter_map(|b| b.ubo_ring_min_ref_abs).min()` so
+    /// `ensure_ubo_ring_headroom` stays O(1) across 5M+ draws/dispatches instead of striding
+    /// across `InFlightBatch` structs on every draw.
+    oldest_in_flight_ubo_ref_abs: Option<u64>,
     free_cbs: Vec<vk::CommandBuffer>,
     free_desc_pools: Vec<vk::DescriptorPool>,
     free_persistent_desc_pools: Vec<vk::DescriptorPool>,
@@ -774,7 +781,8 @@ pub struct Maxwell3dVkSession {
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
     cached_surface_snapshots: Option<(u64, SurfaceList)>,
-    pending_coherence_commits: Vec<PendingCoherenceCommit>,
+    pending_coherence_epochs: Vec<(ImageHandle, Option<u64>)>,
+    pending_coherence_stamps: Vec<(ImageHandle, Arc<[(PageIndex, ContentEpoch)]>)>,
     gpu_profiler: GpuProfiler,
     crash_trail: CrashTrail,
     pass_step: Option<Begun>,
@@ -809,6 +817,7 @@ pub struct Maxwell3dVkSession {
     local_pipe_evicted_seen: u64,
     fence_seq: GpuFenceSeq,
     last_completed_timeline: u64,
+    side_queue: Option<side_queue::SideCopyQueue>,
     zpass: ZPassCounters,
     depth_reconfigure_count: u64,
     d24_emulated_via_d32_count: u64,
@@ -882,6 +891,11 @@ impl Maxwell3dVkSession {
                     return Err(e);
                 }
             };
+        let side_queue = {
+            let (h, dev) = dev_handles(&context)?;
+            h.side_queue
+                .and_then(|q| side_queue::SideCopyQueue::create(dev, h.queue_family_index, q).ok())
+        };
         let mut translate_config = config.translate_config.clone();
         translate_config.device_caps = device_limits.to_shader_device_caps();
         let pool = match PipelineCompilePool::new(
@@ -1058,6 +1072,7 @@ impl Maxwell3dVkSession {
             clock_hold,
             shaders_ahead: None,
             in_flight_batches: std::collections::VecDeque::new(),
+            oldest_in_flight_ubo_ref_abs: None,
             free_cbs: Vec::new(),
             free_desc_pools: Vec::new(),
             free_persistent_desc_pools: Vec::new(),
@@ -1079,7 +1094,8 @@ impl Maxwell3dVkSession {
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
             cached_surface_snapshots: None,
-            pending_coherence_commits: Vec::new(),
+            pending_coherence_epochs: Vec::new(),
+            pending_coherence_stamps: Vec::new(),
             gpu_profiler: GpuProfiler::new(config.gpu_profile.clone()),
             crash_trail,
             pass_step: None,
@@ -1107,6 +1123,7 @@ impl Maxwell3dVkSession {
             local_pipe_evicted_seen: 0,
             fence_seq: GpuFenceSeq::ZERO,
             last_completed_timeline: 0,
+            side_queue,
             zpass: ZPassCounters::default(),
             depth_reconfigure_count: 0,
             d24_emulated_via_d32_count,
@@ -1387,6 +1404,9 @@ impl Maxwell3dVkSession {
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
         self.zpass.destroy(ctx, dev);
+        if let Some(sq) = self.side_queue.take() {
+            sq.destroy(dev);
+        }
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
         self.persistent_desc_cache.clear();
@@ -1416,6 +1436,7 @@ impl Maxwell3dVkSession {
         }
         std::mem::take(&mut self.upload_arena).destroy(ctx);
         std::mem::take(&mut self.ubo_ring).destroy(ctx);
+        self.oldest_in_flight_ubo_ref_abs = None;
         for batch in self.in_flight_batches.drain(..) {
             batch.transient.destroy(ctx);
             if let Some(pool) = batch.desc_pool

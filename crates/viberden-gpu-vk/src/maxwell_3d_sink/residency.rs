@@ -174,10 +174,9 @@ impl ImageStage {
                         handed_over = handed_over.saturating_add(1);
                         // Earlier keys in `clean_now` were checked before this hand-over.
                         clean_now.clear();
-                        *snapshots = self.mirror.list();
-                        // `try_hand_over` recorded all touched physical ranges in
-                        // `self.mirror.changes()`, so keep `pre_land_clean_keys` warm and force
-                        // per-key `any_since` checks instead of wiping the whole table.
+                        // `try_hand_over` refreshed `*snapshots` and recorded all touched physical
+                        // ranges in `self.mirror.changes()`, so keep `pre_land_clean_keys` warm
+                        // and force per-key `any_since` checks instead of wiping the whole table.
                         cur_mirror_epoch = self.effective_mirror_epoch();
                         cache_base_valid = !is_verify
                             && cur_mirror_epoch != 0
@@ -325,10 +324,26 @@ impl ImageStage {
         if deltas.is_empty() {
             return;
         }
+        self.apply_mirror_forget_deltas(&deltas);
+    }
+
+    /// Applies one in-order `ImageOp::ForgetLeftovers` delta directly to `self.mirror` in strict
+    /// stream order after all earlier queued `ImageStage` operations.
+    pub(super) fn apply_in_order_mirror_forget(
+        &mut self,
+        delta: &crate::maxwell_3d::ForgottenLeftovers,
+    ) {
+        if self.cached_mirror_epoch == 0 || delta.is_empty() {
+            return;
+        }
+        self.apply_mirror_forget_deltas(std::slice::from_ref(delta));
+    }
+
+    fn apply_mirror_forget_deltas(&mut self, deltas: &[crate::maxwell_3d::ForgottenLeftovers]) {
         let mut any_discarded = false;
         let mut any_trimmed = false;
         let mut touched: Vec<(u64, u64)> = Vec::new();
-        for delta in &deltas {
+        for delta in deltas {
             for &id in &delta.discarded {
                 self.validated_clean_surfaces.remove(&id);
                 self.clear_only_surface_ids.remove(&id);

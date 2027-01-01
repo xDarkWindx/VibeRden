@@ -1510,6 +1510,24 @@ impl Maxwell3dVkSession {
                     .ok_or_else(oob)?
                     .checked_sub(1);
                 for (stream_idx, stream) in layout.streams.iter().enumerate() {
+                    let max_idx_opt = match stream.input_rate {
+                        Maxwell3dVertexInputRate::Vertex => max_vertex_idx,
+                        Maxwell3dVertexInputRate::Instance => last_i,
+                    };
+                    let Some(max_idx) = max_idx_opt else {
+                        // When no index bound is known (resident indexed draws without CPU IB
+                        // scan), skip per-stream attribute/stride bounds math while preserving
+                        // unbound vertex-buffer detection.
+                        if req
+                            .resident_vbs
+                            .get(stream_idx)
+                            .is_some_and(|&(b, ..)| b == stream.binding)
+                            || vb_len_for(stream.binding).is_some()
+                        {
+                            continue;
+                        }
+                        return Ok(false);
+                    };
                     let vb_len = if let Some(&(b, _, _, sz)) = req.resident_vbs.get(stream_idx)
                         && b == stream.binding
                     {
@@ -1530,20 +1548,14 @@ impl Maxwell3dVkSession {
                         continue;
                     }
                     let stride = u64::from(stream.stride);
-                    let max_idx_opt = match stream.input_rate {
-                        Maxwell3dVertexInputRate::Vertex => max_vertex_idx,
-                        Maxwell3dVertexInputRate::Instance => last_i,
+                    let Some(end) = max_idx
+                        .checked_mul(stride)
+                        .and_then(|o| o.checked_add(max_attr_end))
+                    else {
+                        return Ok(false);
                     };
-                    if let Some(max_idx) = max_idx_opt {
-                        let Some(end) = max_idx
-                            .checked_mul(stride)
-                            .and_then(|o| o.checked_add(max_attr_end))
-                        else {
-                            return Ok(false);
-                        };
-                        if end > vb_len {
-                            return Ok(false);
-                        }
+                    if end > vb_len {
+                        return Ok(false);
                     }
                 }
                 Ok(true)

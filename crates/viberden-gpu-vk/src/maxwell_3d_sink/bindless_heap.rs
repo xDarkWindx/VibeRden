@@ -2364,32 +2364,42 @@ impl CachedBindlessHeapState {
         } else if !mapping_changed
             && is_unarmed_known
             && !self.unarmed_watch_regions_dirty
-            && self.global_write_epoch.is_some()
-            && cur_global == self.global_write_epoch
+            && ((self.global_write_epoch.is_some() && cur_global == self.global_write_epoch)
+                || (self.non_inline_write_epoch.is_some()
+                    && cur_non_inline == self.non_inline_write_epoch
+                    && cur_inline_seq == self.inline_page_seq))
             && (self.watched_ranges.is_empty()
                 || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch))
             && (header_pool.address.get() == 0
                 || (self.tic_page_stamps.is_empty()
                     && submit_seq != 0
                     && self.tic_checked_submit_seq == submit_seq
-                    && self.tic_checked_global == cur_global)
+                    && (self.tic_checked_global == cur_global
+                        || (self.tic_checked_non_inline == cur_non_inline
+                            && self.tic_checked_inline_seq == cur_inline_seq)))
                 || (self.tic_armed_epoch.is_some()
                     && cur_armed == self.tic_armed_epoch
                     && (self.tic_unarmed_pages.is_empty()
                         || (submit_seq != 0
                             && self.tic_checked_submit_seq == submit_seq
-                            && self.tic_checked_global == cur_global))))
+                            && (self.tic_checked_global == cur_global
+                                || (self.tic_checked_non_inline == cur_non_inline
+                                    && self.tic_checked_inline_seq == cur_inline_seq))))))
             && (sampler_pool.address.get() == 0
                 || (self.tsc_page_stamps.is_empty()
                     && submit_seq != 0
                     && self.tsc_checked_submit_seq == submit_seq
-                    && self.tsc_checked_global == cur_global)
+                    && (self.tsc_checked_global == cur_global
+                        || (self.tsc_checked_non_inline == cur_non_inline
+                            && self.tsc_checked_inline_seq == cur_inline_seq)))
                 || (self.tsc_armed_epoch.is_some()
                     && cur_armed == self.tsc_armed_epoch
                     && (self.tsc_unarmed_pages.is_empty()
                         || (submit_seq != 0
                             && self.tsc_checked_submit_seq == submit_seq
-                            && self.tsc_checked_global == cur_global))))
+                            && (self.tsc_checked_global == cur_global
+                                || (self.tsc_checked_non_inline == cur_non_inline
+                                    && self.tsc_checked_inline_seq == cur_inline_seq))))))
         {
             true
         } else {

@@ -252,6 +252,156 @@ impl OwnersByPage {
         count
     }
 
+    /// Atomically replaces any owner in `old_owners` with `new_owner` across a contiguous run
+    /// starting at `start_page` within a single chunk (capped by chunk boundary and `out.len()`),
+    /// writing a status byte per page:
+    /// - `0`: page became `One(new_owner)` from existing `old_owners` (sole-owner hand-over),
+    /// - `1`: `None` became `One(new_owner)` (newly owned sole page),
+    /// - `2`: unrelated owner remains present alongside `new_owner` (caller syncs via fallback).
+    pub(crate) fn replace_owners_chunk_statuses(
+        &mut self,
+        start_page: u64,
+        end_page: u64,
+        old_owners: &[ProducerOwner],
+        new_owner: ProducerOwner,
+        out: &mut [u8],
+    ) -> usize {
+        if let &[single_old] = old_owners {
+            return self.replace_owner_chunk_statuses(
+                start_page,
+                end_page,
+                single_old,
+                new_owner,
+                out,
+            );
+        }
+        if start_page >= end_page || out.is_empty() {
+            return 0;
+        }
+        let Ok(page_usize) = usize::try_from(start_page) else {
+            return 0;
+        };
+        let chunk_idx = page_usize / PAGE_LEDGER_CHUNK_PAGES;
+        let in_chunk = page_usize % PAGE_LEDGER_CHUNK_PAGES;
+        let rem_in_chunk = PAGE_LEDGER_CHUNK_PAGES.saturating_sub(in_chunk);
+        let rem_in_range =
+            usize::try_from(end_page.saturating_sub(start_page)).unwrap_or(usize::MAX);
+        let count = rem_in_chunk.min(rem_in_range).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        if self.chunks.len() <= chunk_idx {
+            self.chunks
+                .resize_with(chunk_idx.saturating_add(1), || None);
+        }
+        let Some(slot) = self.chunks.get_mut(chunk_idx) else {
+            return 0;
+        };
+        let chunk =
+            slot.get_or_insert_with(|| vec![PageOwners::None; PAGE_LEDGER_CHUNK_PAGES].into());
+        let Some(slice) = chunk.get_mut(in_chunk..in_chunk.saturating_add(count)) else {
+            return 0;
+        };
+        let Some(out_slice) = out.get_mut(..count) else {
+            return 0;
+        };
+        let mut newly_owned = 0_usize;
+        for (owners, status) in slice.iter_mut().zip(out_slice.iter_mut()) {
+            match owners {
+                PageOwners::One(only) if *only == new_owner || old_owners.contains(only) => {
+                    *owners = PageOwners::One(new_owner);
+                    *status = 0;
+                }
+                PageOwners::None => {
+                    newly_owned = newly_owned.saturating_add(1);
+                    *owners = PageOwners::One(new_owner);
+                    *status = 1;
+                }
+                _ => {
+                    for &old in old_owners {
+                        owners.remove(old);
+                    }
+                    let _ = owners.add(new_owner);
+                    *status = if matches!(*owners, PageOwners::One(only) if only == new_owner) {
+                        0
+                    } else {
+                        2
+                    };
+                }
+            }
+        }
+        self.owned_pages = self.owned_pages.saturating_add(newly_owned);
+        count
+    }
+
+    /// Atomically replaces `old_owner` with `new_owner` across a contiguous run starting at
+    /// `start_page` within a single chunk (capped by chunk boundary and `out.len()`), writing a
+    /// status byte per page:
+    /// - `0`: `One(old_owner)` was replaced in-place by `One(new_owner)` (sole-owner hand-over),
+    /// - `1`: `None` became `One(new_owner)` (newly owned sole page),
+    /// - `2`: multi-owner or unrelated owner present (`old_owner` removed, `new_owner` added;
+    ///   caller should sync the page via fallback).
+    pub(crate) fn replace_owner_chunk_statuses(
+        &mut self,
+        start_page: u64,
+        end_page: u64,
+        old_owner: ProducerOwner,
+        new_owner: ProducerOwner,
+        out: &mut [u8],
+    ) -> usize {
+        if start_page >= end_page || out.is_empty() {
+            return 0;
+        }
+        let Ok(page_usize) = usize::try_from(start_page) else {
+            return 0;
+        };
+        let chunk_idx = page_usize / PAGE_LEDGER_CHUNK_PAGES;
+        let in_chunk = page_usize % PAGE_LEDGER_CHUNK_PAGES;
+        let rem_in_chunk = PAGE_LEDGER_CHUNK_PAGES.saturating_sub(in_chunk);
+        let rem_in_range =
+            usize::try_from(end_page.saturating_sub(start_page)).unwrap_or(usize::MAX);
+        let count = rem_in_chunk.min(rem_in_range).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        if self.chunks.len() <= chunk_idx {
+            self.chunks
+                .resize_with(chunk_idx.saturating_add(1), || None);
+        }
+        let Some(slot) = self.chunks.get_mut(chunk_idx) else {
+            return 0;
+        };
+        let chunk =
+            slot.get_or_insert_with(|| vec![PageOwners::None; PAGE_LEDGER_CHUNK_PAGES].into());
+        let Some(slice) = chunk.get_mut(in_chunk..in_chunk.saturating_add(count)) else {
+            return 0;
+        };
+        let Some(out_slice) = out.get_mut(..count) else {
+            return 0;
+        };
+        let mut newly_owned = 0_usize;
+        for (owners, status) in slice.iter_mut().zip(out_slice.iter_mut()) {
+            match owners {
+                PageOwners::One(only) if *only == old_owner => {
+                    *owners = PageOwners::One(new_owner);
+                    *status = 0;
+                }
+                PageOwners::None => {
+                    newly_owned = newly_owned.saturating_add(1);
+                    *owners = PageOwners::One(new_owner);
+                    *status = 1;
+                }
+                _ => {
+                    owners.remove(old_owner);
+                    let _ = owners.add(new_owner);
+                    *status = 2;
+                }
+            }
+        }
+        self.owned_pages = self.owned_pages.saturating_add(newly_owned);
+        count
+    }
+
     /// Collects all distinct producer owners present on `[start, end)` using chunk-wise slice
     /// scans, writing up to 8 owners into `stack_out` (avoiding heap allocation) and spilling any
     /// excess into `heap_out`. Returns the number of valid entries written to `stack_out`.

@@ -48,12 +48,6 @@ const MAX_REUSABLE_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 6144;
 pub(super) const MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 65_536;
 const MIN_PERSISTENT_DESC_POOL_ALLOCS_OF_A_FULL_ONE: u32 = 1024;
 
-pub(super) type PendingCoherenceCommit = (
-    ResidentSurfaceKey,
-    Option<u64>,
-    Arc<[(PageIndex, ContentEpoch)]>,
-);
-
 impl Maxwell3dVkSession {
     fn begin_command_buffer_raw(&self) -> Res<vk::CommandBuffer> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -305,10 +299,17 @@ impl Maxwell3dVkSession {
         }
     }
 
+    #[inline]
+    pub(super) fn clear_pending_coherence(&mut self) {
+        self.pending_coherence_epochs.clear();
+        if !self.pending_coherence_stamps.is_empty() {
+            self.pending_coherence_stamps.clear();
+        }
+    }
+
     pub(super) fn apply_coherence_with_rollback_by_handle(
         &mut self,
         handle: ImageHandle,
-        key: &ResidentSurfaceKey,
         epoch: Option<u64>,
         stamps: &Arc<[(PageIndex, ContentEpoch)]>,
     ) {
@@ -323,18 +324,16 @@ impl Maxwell3dVkSession {
             let stamps_changed = !stamps.is_empty()
                 && !Arc::ptr_eq(&entry.page_stamps, stamps)
                 && entry.page_stamps.as_ref() != stamps.as_ref();
-            if epoch_changed || stamps_changed {
-                self.pending_coherence_commits.push((
-                    key.clone(),
-                    entry.region_write_epoch,
-                    Arc::clone(&entry.page_stamps),
-                ));
-                if epoch_changed {
-                    entry.region_write_epoch = epoch;
-                }
-                if stamps_changed {
-                    entry.page_stamps = Arc::clone(stamps);
-                }
+            if epoch_changed {
+                self.pending_coherence_epochs
+                    .push((handle, entry.region_write_epoch));
+                entry.region_write_epoch = epoch;
+                changed = true;
+            }
+            if stamps_changed {
+                self.pending_coherence_stamps
+                    .push((handle, Arc::clone(&entry.page_stamps)));
+                entry.page_stamps = Arc::clone(stamps);
                 changed = true;
             }
         }
@@ -352,41 +351,26 @@ impl Maxwell3dVkSession {
         if epoch.is_none() && stamps.is_empty() {
             return;
         }
-        let mut changed = false;
-        if let Some(entry) = self.resident_surfaces.get_mut(key) {
-            let has_effective_stamps = !stamps.is_empty() || !entry.page_stamps.is_empty();
-            let epoch_changed =
-                has_effective_stamps && epoch.is_some() && entry.region_write_epoch != epoch;
-            let stamps_changed =
-                !stamps.is_empty() && entry.page_stamps.as_ref() != stamps.as_ref();
-            if epoch_changed || stamps_changed {
-                self.pending_coherence_commits.push((
-                    key.clone(),
-                    entry.region_write_epoch,
-                    Arc::clone(&entry.page_stamps),
-                ));
-                if epoch_changed {
-                    entry.region_write_epoch = epoch;
-                }
-                if stamps_changed {
-                    entry.page_stamps = Arc::clone(stamps);
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            self.resident_surfaces.mark_snapshot_changed();
-        }
+        let Some(handle) = self.resident_surfaces.handle_for_key(key) else {
+            return;
+        };
+        self.apply_coherence_with_rollback_by_handle(handle, epoch, stamps);
     }
 
     pub(super) fn rollback_pending_coherence(&mut self) {
         let mut changed = false;
-        for (key, prev_epoch, prev_stamps) in self.pending_coherence_commits.drain(..).rev() {
-            if let Some(entry) = self.resident_surfaces.get_mut(&key)
-                && (entry.region_write_epoch != prev_epoch
-                    || entry.page_stamps.as_ref() != prev_stamps.as_ref())
+        for (handle, prev_epoch) in self.pending_coherence_epochs.drain(..).rev() {
+            if let Some(entry) = self.resident_surfaces.get_mut_by_handle(handle)
+                && entry.region_write_epoch != prev_epoch
             {
                 entry.region_write_epoch = prev_epoch;
+                changed = true;
+            }
+        }
+        for (handle, prev_stamps) in self.pending_coherence_stamps.drain(..).rev() {
+            if let Some(entry) = self.resident_surfaces.get_mut_by_handle(handle)
+                && entry.page_stamps.as_ref() != prev_stamps.as_ref()
+            {
                 entry.page_stamps = prev_stamps;
                 changed = true;
             }
@@ -419,10 +403,15 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(completed);
         }
+        let mut popped_any = false;
         while let Some(batch) =
             (self.in_flight_batches).pop_front_if(|front| front.fence.get() <= completed)
         {
+            popped_any = true;
             self.free_batch(batch);
+        }
+        if popped_any {
+            self.recompute_oldest_in_flight_ubo_ref();
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
@@ -467,17 +456,41 @@ impl Maxwell3dVkSession {
         counted
     }
 
+    #[inline]
+    fn recompute_oldest_in_flight_ubo_ref(&mut self) {
+        self.oldest_in_flight_ubo_ref_abs = self
+            .in_flight_batches
+            .iter()
+            .filter_map(|b| b.ubo_ring_min_ref_abs)
+            .min();
+    }
+
     /// Ensures `self.ubo_ring` has at least `need_bytes` of safe non-overlapping headroom before
     /// overwriting any in-flight batch's referenced bytes, returning `safe_end_abs`.
+    #[inline]
     pub(super) fn ensure_ubo_ring_headroom(&mut self, need_bytes: u64) -> Res<u64> {
+        let ring_size = self.ubo_ring.size_bytes();
+        let head = self.ubo_ring.head_abs();
+        let oldest_in_flight = self.oldest_in_flight_ubo_ref_abs;
+        let cur_batch_min = self.ubo_ring.batch_min_ref_abs();
+        let effective_min = match (oldest_in_flight, cur_batch_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let safe_end = effective_min.map_or(u64::MAX, |m| m.saturating_add(ring_size));
+        if head.saturating_add(need_bytes) <= safe_end {
+            return Ok(safe_end);
+        }
+        self.ensure_ubo_ring_headroom_slow(need_bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_ubo_ring_headroom_slow(&mut self, need_bytes: u64) -> Res<u64> {
         let ring_size = self.ubo_ring.size_bytes();
         loop {
             let head = self.ubo_ring.head_abs();
-            let oldest_in_flight = self
-                .in_flight_batches
-                .iter()
-                .filter_map(|b| b.ubo_ring_min_ref_abs)
-                .min();
+            let oldest_in_flight = self.oldest_in_flight_ubo_ref_abs;
             let cur_batch_min = self.ubo_ring.batch_min_ref_abs();
             let effective_min = match (oldest_in_flight, cur_batch_min) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -647,6 +660,8 @@ impl Maxwell3dVkSession {
         while let Some(batch) = self.in_flight_batches.pop_front() {
             self.free_batch(batch);
         }
+        self.oldest_in_flight_ubo_ref_abs = None;
+        self.wait_side_queue_idle()?;
         self.recycle_stale_eager_readbacks(u64::MAX);
         self.flush_gpu_prof_timestamps();
         Ok(())
@@ -691,6 +706,50 @@ impl Maxwell3dVkSession {
             let submit = self.perf.vk_submits.load(Ordering::Relaxed);
             self.gpu_profiler.label(submit, span, label);
         }
+    }
+
+    /// Returns the highest side-queue timeline value observed as completed so far.
+    #[must_use]
+    pub(crate) fn last_completed_side_timeline(&self) -> u64 {
+        self.side_queue
+            .as_ref()
+            .map_or(0, super::side_queue::SideCopyQueue::last_completed)
+    }
+
+    /// Queries the side-queue timeline semaphore counter once, returning 0 when unavailable.
+    pub(crate) fn query_completed_side_timeline(&mut self) -> Res<u64> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(self.last_completed_side_timeline());
+        };
+        let (_, dev) = dev_handles(ctx)?;
+        let Some(sq) = self.side_queue.as_mut() else {
+            return Ok(0);
+        };
+        sq.query_completed(dev)
+    }
+
+    /// Waits for all in-flight `SideCopyQueue` buffer readbacks to finish, if any.
+    pub(super) fn wait_side_queue_idle(&mut self) -> Res<()> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(());
+        };
+        let (_, dev) = dev_handles(ctx)?;
+        let Some(sq) = self.side_queue.as_mut() else {
+            return Ok(());
+        };
+        if !sq.is_idle_known() {
+            sq.wait_idle(dev)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the live Vulkan device and side-queue timeline semaphore for off-worker waits.
+    #[must_use]
+    pub(crate) fn side_timeline_wait_handle(&self) -> Option<(Arc<ash::Device>, vk::Semaphore)> {
+        let ctx = self.context.as_ref()?;
+        let (_, dev) = dev_handles(ctx).ok()?;
+        let sq = self.side_queue.as_ref()?;
+        Some(sq.wait_handle(dev))
     }
 
     /// Returns the highest timeline semaphore value observed as completed so far.
@@ -763,16 +822,19 @@ impl Maxwell3dVkSession {
             return Ok(());
         }
         if self.has_pending_eager_ssbo_readbacks() {
-            let min_interval = if self.active_render_pass.is_some() {
-                IDLE_EAGER_MIN_INTERVAL_RP
-            } else {
-                IDLE_EAGER_MIN_INTERVAL_NON_RP
-            };
-            if self
-                .last_submit_at
-                .is_none_or(|t| t.elapsed() >= min_interval)
-            {
-                self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+            let _ = self.try_submit_all_ready_eager_ssbos_on_side_queue();
+            if self.has_pending_eager_ssbo_readbacks() {
+                let min_interval = if self.active_render_pass.is_some() {
+                    IDLE_EAGER_MIN_INTERVAL_RP
+                } else {
+                    IDLE_EAGER_MIN_INTERVAL_NON_RP
+                };
+                if self
+                    .last_submit_at
+                    .is_none_or(|t| t.elapsed() >= min_interval)
+                {
+                    self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+                }
             }
         } else if self.zpass.ledger.records_report_of(None) {
             let min_interval = if self.active_render_pass.is_some() {
@@ -808,8 +870,11 @@ impl Maxwell3dVkSession {
     /// awaiting copy (called at compute-to-graphics phase boundaries or `EndSubmitEagerLand`).
     pub(crate) fn submit_if_eager_ssbo_pending(&mut self, cause: SubmitCause) -> Res<()> {
         if self.has_unsubmitted_eager_ssbo_readbacks() {
-            let _ = self.acquire_batched_command_buffer()?;
-            let _ = self.submit_pending_batch_async_inner(EagerSkip::None, cause)?;
+            let _ = self.try_submit_all_ready_eager_ssbos_on_side_queue();
+            if self.has_unsubmitted_eager_ssbo_readbacks() {
+                let _ = self.acquire_batched_command_buffer()?;
+                let _ = self.submit_pending_batch_async_inner(EagerSkip::None, cause)?;
+            }
         }
         Ok(())
     }
@@ -920,6 +985,7 @@ impl Maxwell3dVkSession {
                     plan,
                     // Known once it is submitted.
                     fence: u64::MAX,
+                    on_side_queue: false,
                     staging: stg,
                     applied_overlay_patch_seq,
                     refused: false,
@@ -954,7 +1020,7 @@ impl Maxwell3dVkSession {
                 if let Some(heap) = self.bindless_heap.as_mut() {
                     heap.on_batch_submitted(f.get());
                 }
-                self.pending_coherence_commits.clear();
+                self.clear_pending_coherence();
                 for (cid, mut early) in staged_eager {
                     early.fence = f.get();
                     if let Some(old) = self.resident_ssbos.eager_readbacks.insert(cid, early) {
@@ -1016,6 +1082,12 @@ impl Maxwell3dVkSession {
         let retired_persistent_pools = std::mem::take(&mut self.pending_retired_persistent_pools);
         self.batch_retained_pipelines.clear();
         self.pending_ops = 0;
+        if let Some(m) = ubo_ring_min_ref_abs {
+            self.oldest_in_flight_ubo_ref_abs = Some(
+                self.oldest_in_flight_ubo_ref_abs
+                    .map_or(m, |cur| cur.min(m)),
+            );
+        }
         self.in_flight_batches.push_back(InFlightBatch {
             cb,
             upload_cb,
@@ -1297,14 +1369,30 @@ impl Maxwell3dVkSession {
         } else {
             &cbs_one
         };
+        let side_wait = self.side_queue.as_ref().and_then(|sq| sq.peek_main_wait());
+        let wait_sems = [side_wait.map_or(vk::Semaphore::null(), |(s, _)| s)];
+        let wait_vals = [side_wait.map_or(0, |(_, v)| v)];
+        let wait_stages = [Stg::ALL_COMMANDS];
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
-        let sub = vk::SubmitInfo::default()
+        let mut sub = vk::SubmitInfo::default()
             .command_buffers(cbs)
-            .signal_semaphores(&sems)
-            .push_next(&mut tl);
-        // SAFETY: `cbs` are executable and `timeline_semaphore` belongs to `dev`.
+            .signal_semaphores(&sems);
+        if side_wait.is_some() {
+            tl = tl.wait_semaphore_values(&wait_vals);
+            sub = sub
+                .wait_semaphores(&wait_sems)
+                .wait_dst_stage_mask(&wait_stages);
+        }
+        sub = sub.push_next(&mut tl);
+        // SAFETY: `cbs` are executable and `timeline_semaphore` (plus optional side semaphore) belong to `dev`.
         unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
+        if let Some((_, val)) = side_wait
+            && let Some(sq) = self.side_queue.as_mut()
+        {
+            sq.mark_main_waited(val);
+        }
+        self.resident_ssbos.on_batch_submitted(next_fence.get());
         self.fence_seq = next_fence;
         self.last_submit_at = Some(std::time::Instant::now());
         if let Some(clock) = &self.clock_hold {

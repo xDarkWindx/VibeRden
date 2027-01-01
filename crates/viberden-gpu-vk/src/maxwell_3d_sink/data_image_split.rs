@@ -230,6 +230,7 @@ enum ImageOpInner {
         op_seq: u64,
         msg: WorkerMsg,
     },
+    ForgetLeftovers(Box<super::worker::ForgetLeftoversAsyncMsg>),
     SyncDeviceCaps {
         op_seq: u64,
         target: ActiveSessionKey,
@@ -243,6 +244,13 @@ enum ImageOpInner {
 }
 
 impl ImageOp {
+    /// Wraps an in-order `ForgetLeftoversAsync` message to be applied to `ImageStage::mirror`
+    /// and forwarded to `VulkanWorker` after all earlier queued `ImageStage` operations.
+    #[must_use]
+    pub(super) fn forget_leftovers(msg: super::worker::ForgetLeftoversAsyncMsg) -> Self {
+        Self(ImageOpInner::ForgetLeftovers(Box::new(msg)))
+    }
+
     /// Returns the monotonic `DataStage` `op_seq` assigned to this operation.
     #[must_use]
     pub const fn op_seq(&self) -> u64 {
@@ -250,6 +258,7 @@ impl ImageOp {
             ImageOpInner::ResidentDraw(slot) => slot.draw.geom.op_seq,
             ImageOpInner::LinearSsboClear(b) => b.op_seq,
             ImageOpInner::SetGpuRenderCondition(b) => b.op_seq,
+            ImageOpInner::ForgetLeftovers(_) => 0,
             ImageOpInner::ExactDraw { op_seq, .. }
             | ImageOpInner::ResidentClear { op_seq, .. }
             | ImageOpInner::Blit2d { op_seq, .. }
@@ -268,6 +277,40 @@ impl ImageOp {
                 Some(op) => op.op_seq,
                 None => 0,
             },
+        }
+    }
+
+    /// Returns `true` when executing this operation may read, write, or hand over a resident
+    /// GPU surface on `ImageStage` (false for pure-SSBO compute dispatches, reports, ZPass,
+    /// barriers, inline notifications, and metadata ops).
+    #[must_use]
+    pub fn may_touch_resident_surfaces(&self) -> bool {
+        match &self.0 {
+            ImageOpInner::ResidentDraw(_)
+            | ImageOpInner::ExactDraw { .. }
+            | ImageOpInner::ResidentClear { .. }
+            | ImageOpInner::LinearSsboClear(_)
+            | ImageOpInner::Blit2d { .. } => true,
+            ImageOpInner::ResidentCompute(slot) => slot.op.as_ref().is_none_or(|op| {
+                op.prepared.shader.as_ref().is_none_or(|(_, _, _, tr)| {
+                    !tr.resources.storage_images.is_empty()
+                        || !tr.resources.textures_2d.is_empty()
+                        || tr.resources.bindless_heap_bindings != 0
+                })
+            }),
+            ImageOpInner::Report { .. }
+            | ImageOpInner::SelectZPass { .. }
+            | ImageOpInner::ClearZPass { .. }
+            | ImageOpInner::SetGpuRenderCondition(_)
+            | ImageOpInner::ResolveGpuCond { .. }
+            | ImageOpInner::Barrier { .. }
+            | ImageOpInner::InlineCbufWritten { .. }
+            | ImageOpInner::CpuMemorySync { .. }
+            | ImageOpInner::EndSubmit { .. }
+            | ImageOpInner::WorkerPassThrough { .. }
+            | ImageOpInner::ForgetLeftovers(_)
+            | ImageOpInner::SyncDeviceCaps { .. }
+            | ImageOpInner::ReadListSlots { .. } => false,
         }
     }
 
@@ -305,6 +348,7 @@ impl ImageOp {
             ImageOpInner::CpuMemorySync { .. } => "CpuMemorySync",
             ImageOpInner::EndSubmit { .. } => "EndSubmit",
             ImageOpInner::WorkerPassThrough { .. } => "WorkerPassThrough",
+            ImageOpInner::ForgetLeftovers(_) => "ForgetLeftovers",
             ImageOpInner::SyncDeviceCaps { .. } => "SyncDeviceCaps",
             ImageOpInner::ReadListSlots { .. } => "ReadListSlots",
         }
@@ -2352,9 +2396,7 @@ impl SplitImageStage {
                 self.selected_zpass = counter;
                 self.image.send_zpass_selection(counter)
             }
-            ImageOpInner::ClearZPass { counter, .. } => self
-                .image
-                .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
+            ImageOpInner::ClearZPass { counter, .. } => self.image.send_async_zpass_clear(counter),
             ImageOpInner::ResolveGpuCond {
                 cond_seq, reply, ..
             } => {
@@ -2425,6 +2467,11 @@ impl SplitImageStage {
                 self.image.flush_pending_async_msgs_only()
             }
             ImageOpInner::WorkerPassThrough { msg, .. } => self.image.send_async_worker_msg(msg),
+            ImageOpInner::ForgetLeftovers(b) => {
+                self.image.apply_in_order_mirror_forget(&b.expected);
+                self.image
+                    .send_async_worker_msg(WorkerMsg::ForgetLeftoversAsync(b))
+            }
             ImageOpInner::SyncDeviceCaps { target, reply, .. } => {
                 let res = self.image.sync_image_caps(&target).and_then(|_| {
                     let caps = self
@@ -2681,9 +2728,7 @@ impl SplitImageStage {
                 self.selected_zpass = counter;
                 self.image.send_zpass_selection(counter)
             }
-            ImageOpInner::ClearZPass { counter, .. } => self
-                .image
-                .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
+            ImageOpInner::ClearZPass { counter, .. } => self.image.send_async_zpass_clear(counter),
             ImageOpInner::SetGpuRenderCondition(b) => self.image.set_gpu_render_condition(
                 b.cond_seq,
                 b.addr,
@@ -2762,6 +2807,11 @@ impl SplitImageStage {
                 self.image.flush_pending_async_msgs_only()
             }
             ImageOpInner::WorkerPassThrough { msg, .. } => self.image.send_async_worker_msg(msg),
+            ImageOpInner::ForgetLeftovers(b) => {
+                self.image.apply_in_order_mirror_forget(&b.expected);
+                self.image
+                    .send_async_worker_msg(WorkerMsg::ForgetLeftoversAsync(b))
+            }
             ImageOpInner::SyncDeviceCaps { target, reply, .. } => {
                 let res = self.image.sync_image_caps(&target).and_then(|_| {
                     let caps = self

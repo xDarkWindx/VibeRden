@@ -143,7 +143,14 @@ impl GeomEpochSnapshot {
 
     #[inline]
     pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
-        let ep = bus.bus_epoch_snapshot(true);
+        Self::from_bus_snapshot(bus.bus_epoch_snapshot(true), dirty_ssbos)
+    }
+
+    #[inline]
+    pub(super) fn from_bus_snapshot(
+        ep: viberden_gpu_core::maxwell::BusEpochSnapshot,
+        dirty_ssbos: &DirtySsboIndex,
+    ) -> Self {
         let has_dirty_ssbos = dirty_ssbos.count.load(Ordering::Acquire) != 0;
         let (dirty_va_min, dirty_va_max) = if has_dirty_ssbos {
             let lo = dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
@@ -300,7 +307,7 @@ pub(super) struct GeomBufferCache {
     /// 64-slot direct-mapped `(inval_sig, phys_insert_gen)` memo skipping repeated
     /// `invalidate_phys_ranges_with_sig` walks for the same render-target signature when no new
     /// geometry entries were indexed in between.
-    pub(super) inval_sig_cache: [(u64, u64); 64],
+    pub(super) inval_sig_cache: Box<[(u64, u64); 512]>,
     /// 2 KiB L1 bloom filter of 4 KiB physical pages currently in `hot_pages` across all geometry
     /// entries so unrelated `InlineCbufBatch` writes sharing a 2 MiB region never trigger
     /// `bytes_equal_physical` shadow re-checks or invalidate `vb_memo`/`ib_memo`.
@@ -336,7 +343,7 @@ impl Default for GeomBufferCache {
             phys_index: super::image_writes::PhysChunkIndex::new(),
             inval_scratch: Vec::new(),
             to_remove_scratch: Vec::new(),
-            inval_sig_cache: [(0, 0); 64],
+            inval_sig_cache: Box::new([(0, 0); 512]),
             hot_pages_bloom: Box::new([0_u64; GEOM_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
@@ -474,7 +481,7 @@ impl GeomBufferCache {
     ) -> bool {
         let cur_gen = self.phys_index.insert_gen();
         let slot_idx = if sig != 0 {
-            let idx = usize::try_from(sig.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58).unwrap_or(0);
+            let idx = usize::try_from(sig.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55).unwrap_or(0);
             if self.inval_sig_cache.get(idx).copied() == Some((sig, cur_gen)) {
                 return false;
             }

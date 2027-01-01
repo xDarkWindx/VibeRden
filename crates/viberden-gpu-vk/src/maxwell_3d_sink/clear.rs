@@ -1037,22 +1037,41 @@ impl ImageStage {
         }
         Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_SSBO_LAND_NS, t_sland);
         let t_pl = self.perf.start_timer();
-        let superseded_image_ids = {
-            let mut target_keys = Vec::new();
-            if let Some(ref surface) = pre_color_key {
-                target_keys.push(surface.next(is_full_rect));
+        let superseded_image_ids = match (pre_color_key.as_ref(), pre_zeta_key.as_ref()) {
+            (Some(c), Some(z)) => {
+                self.pre_land_for_resident_keys(
+                    &[c.next(is_full_rect), z.next(full_zeta_clear)],
+                    &mut snapshots,
+                    &target,
+                    &mut work_seqs,
+                    bus,
+                )?
+                .superseded
             }
-            if let Some(ref surface) = pre_zeta_key {
-                target_keys.push(surface.next(full_zeta_clear));
+            (Some(c), None) => {
+                self.pre_land_for_resident_keys(
+                    &[c.next(is_full_rect)],
+                    &mut snapshots,
+                    &target,
+                    &mut work_seqs,
+                    bus,
+                )?
+                .superseded
             }
-            self.pre_land_for_resident_keys(
-                &target_keys,
-                &mut snapshots,
-                &target,
-                &mut work_seqs,
-                bus,
-            )?
-            .superseded
+            (None, Some(z)) => {
+                self.pre_land_for_resident_keys(
+                    &[z.next(full_zeta_clear)],
+                    &mut snapshots,
+                    &target,
+                    &mut work_seqs,
+                    bus,
+                )?
+                .superseded
+            }
+            (None, None) => {
+                self.pre_land_for_resident_keys(&[], &mut snapshots, &target, &mut work_seqs, bus)?
+                    .superseded
+            }
         };
         Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_PLAND_NS, t_pl);
 
@@ -1436,6 +1455,9 @@ impl ImageStage {
             }
             Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_MARK_NS, t_mw2);
             CLEAR_DIAG_OPT_ASYNC.fetch_add(1, Ordering::Relaxed);
+            // Drop the local `SurfaceList` clone before mutating `self.mirror` so `SharedList`
+            // updates chunks in-place (`Arc::strong_count == 1`) with zero CoW chunk clones.
+            drop(snapshots);
             let (expected_surface_count, expected_dirty_count) = self
                 .apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
             if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync(Box::new(

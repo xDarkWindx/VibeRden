@@ -25,10 +25,11 @@ pub(crate) enum SubmitCause {
     Present = 10,
     BatchCap = 11,
     Other = 12,
+    SideCopy = 13,
 }
 
 impl SubmitCause {
-    pub(crate) const COUNT: usize = 13;
+    pub(crate) const COUNT: usize = 14;
 
     pub(crate) const LABELS: [&'static str; Self::COUNT] = [
         "eager_phase",
@@ -44,6 +45,7 @@ impl SubmitCause {
         "present",
         "batch_cap",
         "other",
+        "side_copy",
     ];
 }
 

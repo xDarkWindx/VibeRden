@@ -2489,11 +2489,10 @@ impl DescSetCache {
 
 /// Out-of-line miss/upload helper for [`prepare_descriptors`], keeping the hot `UniformKeepCache`
 /// hit loop tiny so it stays inside the CPU µop cache without register spills.
-#[cold]
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "cold UBO staging helper receives the caller's ring, cache, arena, and transient state"
+    reason = "UBO staging helper receives the caller's ring, cache, arena, and transient state"
 )]
 fn stage_or_alloc_cbuf_miss(
     ctx: &VkHeadlessContext,
@@ -2664,6 +2663,7 @@ pub(super) fn prepare_descriptors(
                     let n_imgs = pipe.tex2d_bindings.len();
                     let cur_tex_gen = bound_textures.mut_gen();
                     let mut meta_mask = 0u8;
+                    let mut fast_way: Option<usize> = None;
                     for (w, entry) in ways.iter().enumerate() {
                         if entry.set != vk::DescriptorSet::null()
                             && entry.set_layout_raw == layout_raw
@@ -2675,10 +2675,19 @@ pub(super) fn prepare_descriptors(
                             && entry.whole_ubo_ranges[..cur_whole_len]
                                 == cur_whole_ranges[..cur_whole_len]
                         {
+                            if n_ssbos == 0 && (n_imgs == 0 || entry.tex_gen == cur_tex_gen) {
+                                fast_hit_set = entry.set;
+                                fast_way = Some(w);
+                                break;
+                            }
                             meta_mask |= 1u8 << w;
                         }
                     }
-                    if meta_mask != 0 {
+                    if let Some(w) = fast_way {
+                        if w > 0 {
+                            ways[..=w].rotate_right(1);
+                        }
+                    } else if meta_mask != 0 {
                         let mut cur_img_keys = [(0u32, 0u64, 0u64, 0i32); PIPE_SET0_MAX_IMGS];
                         let mut imgs_resolved = n_imgs == 0;
                         let mut imgs_valid = true;

@@ -2680,6 +2680,12 @@ struct CliBusScratch {
     ca_clean_epoch: (u32, u64),
     ca_clean_gen: u32,
     ca_verified: Box<[(u64, u64, u64, u32, u32); 1024]>,
+    /// 512-slot (8 KiB) L1 direct-mapped 4 KiB physical page table of `(phys_page, ca_not_owed_gen)`
+    /// verified disjoint from both dirty surfaces and non-report dirty SSBOs so fresh dynamic
+    /// `FoundConstants` IDs hitting already-verified constant-buffer pages stay in the O(1) fast loop.
+    ca_phys_not_owed: Box<[(u64, u32); 512]>,
+    /// Local batch accumulator for `record_gpu_cond_cpu_fast` (flushed every 64 hits and on `Drop`).
+    local_cond_cpu_fast: u32,
     /// Persistent 64-slot direct-mapped 4 KiB VA->PA page cache for `CliFrontReadBridge`:
     /// `(as_id, gmmu_inval, host_inval, gpu_page, phys_page)`.
     front_page_tlb: Box<[(u64, u64, u64, u64, u64); 64]>,
@@ -2733,6 +2739,24 @@ impl CliBusScratch {
     fn note_inline_write_bulk(&mut self) {
         self.inline_bulk_gen = self.inline_bulk_gen.wrapping_add(1).max(1);
     }
+
+    #[inline]
+    fn record_cond_cpu_fast(&mut self) {
+        self.local_cond_cpu_fast = self.local_cond_cpu_fast.wrapping_add(1);
+        if (self.local_cond_cpu_fast & 63) == 0 {
+            viberden_gpu_vk::record_gpu_cond_cpu_fast_n(u64::from(self.local_cond_cpu_fast));
+            self.local_cond_cpu_fast = 0;
+        }
+    }
+}
+
+impl Drop for CliBusScratch {
+    fn drop(&mut self) {
+        if self.local_cond_cpu_fast != 0 {
+            viberden_gpu_vk::record_gpu_cond_cpu_fast_n(u64::from(self.local_cond_cpu_fast));
+            self.local_cond_cpu_fast = 0;
+        }
+    }
 }
 
 impl Default for CliBusScratch {
@@ -2760,6 +2784,8 @@ impl Default for CliBusScratch {
             ca_clean_epoch: (0, u64::MAX),
             ca_clean_gen: 1,
             ca_verified: Box::new([(0, 0, 0, 0, 0); 1024]),
+            ca_phys_not_owed: Box::new([(0, 0); 512]),
+            local_cond_cpu_fast: 0,
             front_page_tlb: Box::new([(0, 0, 0, u64::MAX, u64::MAX); 64]),
             undo_cov_op_seq: u64::MAX,
             undo_cov_ranges: [(0, 0); 16],
@@ -3143,6 +3169,13 @@ fn forget_leftovers_on(
     phys_ranges: &[(u64, u64)],
 ) -> Result<bool, GpuExecError> {
     let forgotten = handle.forget_leftovers(phys_ranges)?;
+    apply_forgotten_leftovers_to_guards(guards, forgotten)
+}
+
+fn apply_forgotten_leftovers_to_guards(
+    guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
+    forgotten: viberden_gpu_vk::ForgottenLeftovers,
+) -> Result<bool, GpuExecError> {
     if forgotten.is_empty() {
         return Ok(false);
     }
@@ -9275,7 +9308,7 @@ struct CliFrontReadBridge<'a, 'h, 'g> {
     back_tx: &'a std::sync::mpsc::SyncSender<BackStageMsg>,
     back_recycle: &'a Mutex<SharedBackRecycle>,
     progress: &'a BackStageProgress,
-    data_consumed: &'a std::sync::atomic::AtomicU64,
+    data_consumed: &'a BackStageProgress,
     front_land_requests: u64,
 }
 
@@ -9427,11 +9460,15 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
     }
 
     fn data_consumed_seq(&self) -> u64 {
-        self.data_consumed.load(Ordering::Acquire)
+        self.data_consumed.consumed_seq()
     }
 
     fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
         self.progress.wait_for(target_seq)
+    }
+
+    fn wait_for_data_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+        self.data_consumed.wait_for(target_seq)
     }
 
     fn read_render_condition(&mut self) -> Result<bool, GpuExecError> {
@@ -10199,6 +10236,21 @@ impl BatchedImageOp {
             Self::DataError { .. } => 0,
         }
     }
+
+    #[inline]
+    fn may_touch_resident_surfaces(&self) -> bool {
+        match self {
+            Self::Op(op) => op.may_touch_resident_surfaces(),
+            Self::DmaCopy { .. } | Self::DmaClear { .. } => true,
+            Self::SemaphoreRelease { .. }
+            | Self::ComputeSemaphoreRelease { .. }
+            | Self::ReportReleaseWake { .. }
+            | Self::SyncpointIncrement { .. }
+            | Self::ReleaseListSlot { .. }
+            | Self::PruneFence { .. }
+            | Self::DataError { .. } => false,
+        }
+    }
 }
 
 struct ImageStageOpBatch {
@@ -10285,6 +10337,10 @@ struct UnsentImageOps {
     tx: std::sync::mpsc::SyncSender<ImageStageMsg>,
     ret_rx: std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
     last_sent_op: Arc<std::sync::atomic::AtomicU64>,
+    /// Highest `op_seq` of any emitted op that may read, write, or hand over resident surfaces
+    /// on `ImageStage` (monotonic across the `DataStage` thread; avoids waiting behind pure-SSBO
+    /// compute dispatches, reports, and syncpoints in `forget_leftovers_synced` / `land_surf`).
+    last_surface_op: std::rc::Rc<std::cell::Cell<u64>>,
     /// Of the batch that `DataStage` works on.
     as_view: Option<Arc<OwnedNvGpuAsView>>,
     gpu_ticks: u64,
@@ -10304,6 +10360,7 @@ impl UnsentImageOps {
             tx,
             ret_rx,
             last_sent_op,
+            last_surface_op: std::rc::Rc::new(std::cell::Cell::new(0)),
             as_view: None,
             gpu_ticks: 0,
             ops: Vec::with_capacity(IMAGE_BATCH_LIMIT),
@@ -10315,8 +10372,16 @@ impl UnsentImageOps {
         unsent
     }
 
+    fn last_surface_op_cell(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
+        std::rc::Rc::clone(&self.last_surface_op)
+    }
+
     fn push(&mut self, op: BatchedImageOp) {
-        self.max_op_seq = self.max_op_seq.max(op.op_seq());
+        let seq = op.op_seq();
+        self.max_op_seq = self.max_op_seq.max(seq);
+        if op.may_touch_resident_surfaces() && seq > self.last_surface_op.get() {
+            self.last_surface_op.set(seq);
+        }
         self.ops.push(op);
     }
 
@@ -11204,6 +11269,7 @@ struct DataGpuMemoryBus<'a, 'b, 't, 'h, 'g, 's> {
     commands_run: &'t RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
     current_write_op: u64,
     prev_emitted_op: u64,
+    last_surface_op: &'a std::cell::Cell<u64>,
 }
 
 impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
@@ -11401,10 +11467,12 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     }
 
     /// Forgets dirty leftover/partial surfaces overlapping `phys_ranges` in strict GPU stream
-    /// order: when an overlapping leftover exists and `ImageStage` still has earlier ops queued
-    /// or running (`prev_emitted_op > consumed_seq`), drains `ImageStage` first because discarding
-    /// a `SurfaceOrigin::Leftover` drops its entire physical extent (which may also be consumed by
-    /// an earlier `ImageStage` hand-over or texture read outside `phys_ranges`).
+    /// order: when an overlapping leftover exists and `ImageStage` still has earlier surface-
+    /// touching ops queued or running (`last_surface_op > consumed_seq`), drains `ImageStage`
+    /// only up to `last_surface_op` (skipping trailing pure-SSBO compute dispatches, reports,
+    /// and syncpoints) because discarding a `SurfaceOrigin::Leftover` drops its entire physical
+    /// extent (which may also be consumed by an earlier `ImageStage` hand-over or texture read
+    /// outside `phys_ranges`).
     fn forget_leftovers_synced(&mut self, phys_ranges: &[(u64, u64)]) -> Result<bool, GpuExecError> {
         let Some(h) = self.inner.land_handle else {
             return Ok(false);
@@ -11415,8 +11483,32 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         {
             return Ok(false);
         }
-        if self.prev_emitted_op > self.images_op_progress.consumed_seq() {
-            self.wait_images_dropping_gate(self.prev_emitted_op)?;
+        let target_surface_op = self.last_surface_op.get();
+        let consumed = self.images_op_progress.consumed_seq();
+        if target_surface_op > consumed {
+            // Fast path: when no queued `ImageStage` write overlaps the full owned extent of any
+            // matched leftover (nor any unknown-range write is pending), apply the forget to
+            // `DirtySurfaceIndex` and `HostMemory` immediately and route `ImageOp::ForgetLeftovers`
+            // in-order through `ImageStage` (preserving earlier queued GPU reads with zero stall).
+            if let Some((forgotten, op_opt)) =
+                h.try_prepare_in_order_forget_leftovers(phys_ranges, |extent| {
+                    !self.image_writes.has_unknown_after(consumed)
+                        && !self
+                            .image_writes
+                            .overlaps_known_ranges_after(extent, consumed)
+                })
+            {
+                if let Some(op) = op_opt {
+                    self.batch_tx
+                        .try_borrow_mut()
+                        .map_err(|_| {
+                            GpuExecError::InvalidSurface("image_batch_reentrant_borrow")
+                        })?
+                        .push(BatchedImageOp::Op(op))?;
+                }
+                return apply_forgotten_leftovers_to_guards(self.inner.guards, forgotten);
+            }
+            self.wait_images_dropping_gate(target_surface_op)?;
             if !h.overlaps_dirty_leftovers(phys_ranges) {
                 return Ok(false);
             }
@@ -11445,13 +11537,14 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let land_ssbo =
             h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(phys_ranges);
         // Before synchronously landing any dirty resident surface, catch `ImageStage` up to
-        // `prev_emitted_op`: a later queued draw/clear/hand-over on another part of the same
+        // `last_surface_op`: a later queued draw/clear/hand-over on another part of the same
         // surface may trim it into a forgettable leftover (avoiding a multi-MiB readback under
         // `image_to_buffer=forget`) or bump `producer_gen` concurrently while `PackedSurface::new`
         // packs bytes on CPU (causing `CheckProducerGen` to discard the landing and leave the
         // surface dirty).
-        if land_surf && self.prev_emitted_op > self.images_op_progress.consumed_seq() {
-            self.wait_images_dropping_gate(self.prev_emitted_op)?;
+        let target_surface_op = self.last_surface_op.get();
+        if land_surf && target_surface_op > self.images_op_progress.consumed_seq() {
+            self.wait_images_dropping_gate(target_surface_op)?;
             if check_forget_leftovers && is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
                 forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
             }
@@ -12210,17 +12303,20 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         } else {
             &val_spans_2[..1]
         };
-        if let Some(h) = self.inner.land_handle {
+        let ssbo_ov = if let Some(h) = self.inner.land_handle {
             if h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(val_spans) {
                 viberden_gpu_vk::record_gpu_cond_cpu_fallback();
                 return Ok(NonblockingReportRead::MustBlock);
             }
-            if h.dirty_ssbo_count() > 0 && h.overlaps_dirty_non_report_ssbo_or_in_flight(val_spans)
-            {
+            let ov = h.classify_dirty_ssbo_report_overlap(val_spans);
+            if ov == viberden_gpu_vk::ReportPhysOverlap::NonReportOrInFlight {
                 viberden_gpu_vk::record_gpu_cond_cpu_fallback();
                 return Ok(NonblockingReportRead::MustBlock);
             }
-        }
+            ov
+        } else {
+            viberden_gpu_vk::ReportPhysOverlap::None
+        };
         // Memory is read after every question about what is still on its way: a report that lands in
         // between is then either still pending or already in memory, never missed.
         let guards = &self.inner.guards;
@@ -12240,9 +12336,7 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let has_in_flight_any = self.image_writes.overlaps_report_after(val_spans, done)
             || self.image_writes.overlaps_non_report_after(val_spans, done);
         if !has_in_flight_any {
-            let pending = self.inner.land_handle.is_some_and(|h| {
-                h.dirty_ssbo_count() > 0 && h.overlaps_dirty_report_exact_phys(val_spans)
-            });
+            let pending = ssbo_ov == viberden_gpu_vk::ReportPhysOverlap::ReportOnly;
             if !read_memory(reports) {
                 viberden_gpu_vk::record_gpu_cond_cpu_fallback();
                 return Ok(NonblockingReportRead::MustBlock);
@@ -12250,7 +12344,11 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             if pending {
                 return Ok(NonblockingReportRead::PendingZPass { pa: start });
             }
-            viberden_gpu_vk::record_gpu_cond_cpu_fast();
+            if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
+                s.record_cond_cpu_fast();
+            } else {
+                viberden_gpu_vk::record_gpu_cond_cpu_fast();
+            }
             return Ok(NonblockingReportRead::Ready);
         }
         for &slot_off in slot_offs {
@@ -12819,6 +12917,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     s.ca_not_owed_gen = s.ca_not_owed_gen.wrapping_add(1);
                 } else {
                     s.ca_verified.fill((0, 0, 0, 0, 0));
+                    s.ca_phys_not_owed.fill((0, 0));
                     s.ca_not_owed_gen = 1;
                     s.ca_clean_gen = 1;
                     s.ca_clean_epoch = (0, u64::MAX);
@@ -12833,6 +12932,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     s.ca_clean_gen = s.ca_clean_gen.wrapping_add(1);
                 } else {
                     s.ca_verified.fill((0, 0, 0, 0, 0));
+                    s.ca_phys_not_owed.fill((0, 0));
                     s.ca_not_owed_gen = 1;
                     s.ca_clean_gen = 1;
                     s.ca_clean_epoch = (1, global_ni);
@@ -12840,6 +12940,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             }
             ca_not_owed_gen = s.ca_not_owed_gen;
             ca_clean_gen = s.ca_clean_gen;
+            let has_rep = rep_min < rep_max;
             let mut all_done = true;
             for i in 0..n_check {
                 let Some(f_arc) = found[i].as_ref() else {
@@ -12849,33 +12950,98 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 };
                 let f = f_arc.as_ref();
                 let id = f.id;
-                if id == 0 {
-                    all_done = false;
-                    continue;
-                }
-                let slot = (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
-                let e = s.ca_verified[slot];
                 let end_pa = f.phys.saturating_add(u64::from(f.read));
-                if e.0 == id
-                    && e.1 == f.phys
-                    && e.2 == f.writes
-                    && !(f.phys < rep_max && rep_min < end_pa)
-                    && iw_snap
-                        .is_none_or(|snap| !snap.may_overlap_range(f.phys, u64::from(f.read)))
-                {
-                    if e.4 == ca_clean_gen {
-                        out[i] = ConstantsAheadCheck::Clean;
-                        fast_clean_mask |= 1_u32 << i;
-                        continue;
+                let rep_iw_clear = f.read == 0
+                    || ((!has_rep || !(f.phys < rep_max && rep_min < end_pa))
+                        && iw_snap
+                            .is_none_or(|snap| !snap.may_overlap_range(f.phys, u64::from(f.read))));
+                if rep_iw_clear {
+                    let mut slot = 0usize;
+                    if id != 0 {
+                        slot = (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                        let e = s.ca_verified[slot];
+                        if e.0 == id && e.1 == f.phys && e.2 == f.writes {
+                            if e.4 == ca_clean_gen {
+                                out[i] = ConstantsAheadCheck::Clean;
+                                fast_clean_mask |= 1_u32 << i;
+                                continue;
+                            }
+                            if e.3 == ca_not_owed_gen {
+                                let clean = (ni_epochs
+                                    .and_then(|sl| {
+                                        usize::try_from(f.phys >> 21).ok().and_then(|r| sl.get(r))
+                                    })
+                                    .is_some_and(|a| a.load(Ordering::Acquire) == f.writes))
+                                    || (f.ni_page_count > 0 && {
+                                        let cnt = usize::from(f.ni_page_count)
+                                            .min(f.ni_page_fines.len());
+                                        f.ni_page_fines.get(..cnt).is_some_and(|fines| {
+                                            p.host().non_inline_page_epochs_match(
+                                                f.phys,
+                                                f.ni_wide_epoch,
+                                                fines,
+                                            )
+                                        })
+                                    });
+                                if clean {
+                                    s.ca_verified[slot].4 = ca_clean_gen;
+                                    out[i] = ConstantsAheadCheck::Clean;
+                                    fast_clean_mask |= 1_u32 << i;
+                                    continue;
+                                }
+                                fast_not_owed_mask |= 1_u32 << i;
+                                all_done = false;
+                                continue;
+                            }
+                        }
                     }
-                    if e.3 == ca_not_owed_gen {
-                        if let Some(ep_slice) = ni_epochs
-                            && let Ok(reg) = usize::try_from(f.phys >> 21)
-                            && ep_slice
-                                .get(reg)
-                                .is_some_and(|a| a.load(Ordering::Acquire) == f.writes)
-                        {
-                            s.ca_verified[slot].4 = ca_clean_gen;
+                    // Physical-page L1 `not_owed` path: fresh dynamic `FoundConstants` IDs on
+                    // already-verified constant-buffer pages stay in the O(1) fast loop.
+                    let phys_not_owed = if f.read == 0 {
+                        true
+                    } else {
+                        let p0 = f.phys >> 12;
+                        let p1 = end_pa.saturating_sub(1) >> 12;
+                        if p0 == p1 {
+                            s.ca_phys_not_owed[(p0 as usize) & 511] == (p0, ca_not_owed_gen)
+                        } else if p1.saturating_sub(p0) <= 3 {
+                            let mut ok = true;
+                            let mut pg = p0;
+                            while pg <= p1 {
+                                if s.ca_phys_not_owed[(pg as usize) & 511] != (pg, ca_not_owed_gen)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                pg = pg.saturating_add(1);
+                            }
+                            ok
+                        } else {
+                            false
+                        }
+                    };
+                    if phys_not_owed {
+                        let clean = (ni_epochs
+                            .and_then(|sl| {
+                                usize::try_from(f.phys >> 21).ok().and_then(|r| sl.get(r))
+                            })
+                            .is_some_and(|a| a.load(Ordering::Acquire) == f.writes))
+                            || (f.ni_page_count > 0 && {
+                                let cnt =
+                                    usize::from(f.ni_page_count).min(f.ni_page_fines.len());
+                                f.ni_page_fines.get(..cnt).is_some_and(|fines| {
+                                    p.host().non_inline_page_epochs_match(
+                                        f.phys,
+                                        f.ni_wide_epoch,
+                                        fines,
+                                    )
+                                })
+                            });
+                        if clean {
+                            if id != 0 {
+                                s.ca_verified[slot] =
+                                    (id, f.phys, f.writes, ca_not_owed_gen, ca_clean_gen);
+                            }
                             out[i] = ConstantsAheadCheck::Clean;
                             fast_clean_mask |= 1_u32 << i;
                             continue;
@@ -12948,6 +13114,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut n_iw_ranges = 0_usize;
         let mut any_nonzero = false;
         let mut same_as_prev_mask = 0_u32;
+        let mut ssbo_checked_mask = 0_u32;
         for i in 0..n_check {
             let bit = 1_u32 << i;
             if (fast_clean_mask & bit) != 0 {
@@ -12988,6 +13155,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     {
                         ssbo_ranges[n_ssbo_ranges] = (phys, len);
                         n_ssbo_ranges += 1;
+                        ssbo_checked_mask |= bit;
                     }
                     if surf_active {
                         if not_owed_gen != 0
@@ -13077,6 +13245,48 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     let mut pg = p0;
                     while pg <= p1 {
                         s.cbuf_not_owed_pages[(pg as usize) & 1023] = (pg, not_owed_gen);
+                        pg = pg.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if !any_surf
+            && !any_ssbo
+            && ca_not_owed_gen != 0
+            && let Some(ref mut s) = scratch
+            && land_handle.is_none_or(|h| {
+                h.dirty_surface_generation() == s.ca_not_owed_epoch.0
+                    && h.dirty_ssbo_non_report_pages_gen_and_report_bbox_if_no_in_flight()
+                        .is_some_and(|(pg, _, _)| pg == s.ca_not_owed_epoch.1)
+            })
+        {
+            for i in 0..n_check {
+                let bit = 1_u32 << i;
+                if (fast_clean_mask & bit) != 0 || (fast_not_owed_mask & bit) != 0 {
+                    continue;
+                }
+                let (phys, _, read, present) = meta[i];
+                if !present || read == 0 {
+                    continue;
+                }
+                let p0 = phys >> 12;
+                let p1 = phys.saturating_add(u64::from(read).saturating_sub(1)) >> 12;
+                if p1.saturating_sub(p0) > 3 {
+                    continue;
+                }
+                let pg_lo = p0 << 12;
+                let pg_hi = p1.saturating_add(1) << 12;
+                let whole_page_ssbo_clear = !ssbo_has_records
+                    || (ssbo_checked_mask & bit) != 0
+                    || pg_hi <= ssbo_min_pa
+                    || pg_lo >= ssbo_max_pa
+                    || land_handle.is_some_and(|h| {
+                        !h.dirty_ssbo_pa_bloom_may_overlap_lockfree(pg_lo, pg_hi - pg_lo)
+                    });
+                if whole_page_ssbo_clear {
+                    let mut pg = p0;
+                    while pg <= p1 {
+                        s.ca_phys_not_owed[(pg as usize) & 511] = (pg, ca_not_owed_gen);
                         pg = pg.saturating_add(1);
                     }
                 }
@@ -14148,7 +14358,7 @@ impl AsyncGpuPipelineBackend {
         let progress = Arc::new(BackStageProgress::new());
         let back_progress = Arc::clone(&progress);
         let front_progress = Arc::clone(&progress);
-        let data_consumed_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let data_consumed_seq = Arc::new(BackStageProgress::new());
         let back_data_consumed = Arc::clone(&data_consumed_seq);
         let front_data_consumed = Arc::clone(&data_consumed_seq);
         let back_notify = Arc::clone(&syncpoint_notify);
@@ -15216,6 +15426,9 @@ impl AsyncGpuPipelineBackend {
                 .spawn(move || {
                     let _ = pin_current_thread_to_mask(data_mask);
                     let _gpu_stage_guard = GpuStageThreadGuard::enter();
+                    let _data_disconnect_guard = BackProgressDisconnectGuard {
+                        progress: Arc::clone(&back_data_consumed),
+                    };
                     let mut persistent_guards = Vec::with_capacity(back_hosts.len());
                     for host in &back_hosts {
                         if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
@@ -15244,6 +15457,7 @@ impl AsyncGpuPipelineBackend {
                         img_ret_rx,
                         Arc::clone(&data_last_sent_op),
                     );
+                    let data_last_surface_op = unsent_image_ops.borrow().last_surface_op_cell();
 
                     let recv_back_msg = || -> Option<BackStageMsg> {
                         const BACK_RECV_SPIN_ITERS: usize = 32;
@@ -15370,6 +15584,7 @@ impl AsyncGpuPipelineBackend {
                                                 commands_run: &commands_cell,
                                                 current_write_op: 0,
                                                 prev_emitted_op: 0,
+                                                last_surface_op: &data_last_surface_op,
                                             };
                                             let mut data_sink_3d = DataMaxwell3dSink {
                                                 data: &split_data_cell,
@@ -15420,8 +15635,7 @@ impl AsyncGpuPipelineBackend {
                                                     )
                                                 {
                                                     back_constants.note_done(done);
-                                                    back_data_consumed
-                                                        .store(done, Ordering::Release);
+                                                    let _ = back_data_consumed.advance_to(done);
                                                 }
                                                 done = done.saturating_add(1);
                                                 let prev_emitted_op =
@@ -15853,7 +16067,7 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 viberden_frame_trace::point(viberden_frame_trace::Kind::DataBatchEnd, end_seq);
                                 back_constants.note_done(end_seq);
-                                back_data_consumed.store(end_seq, Ordering::Release);
+                                let _ = back_data_consumed.advance_to(end_seq);
                                 let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
                             }
                             BackStageMsg::GpuVisibleForRange {
@@ -16056,6 +16270,9 @@ impl AsyncGpuPipelineBackend {
                     let _disconnect_guard = BackProgressDisconnectGuard {
                         progress: Arc::clone(&back_progress),
                     };
+                    let _data_disconnect_guard = BackProgressDisconnectGuard {
+                        progress: Arc::clone(&back_data_consumed),
+                    };
                     let mut persistent_guards = Vec::with_capacity(back_hosts.len());
                     for host in &back_hosts {
                         if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
@@ -16226,8 +16443,7 @@ impl AsyncGpuPipelineBackend {
                                                         )
                                                     {
                                                         back_constants.note_done(done);
-                                                        back_data_consumed
-                                                            .store(done, Ordering::Release);
+                                                        let _ = back_data_consumed.advance_to(done);
                                                     }
                                                     done = done.saturating_add(1);
                                                     let _traced = viberden_frame_trace::labelled(
@@ -16294,7 +16510,7 @@ impl AsyncGpuPipelineBackend {
                                     end_seq,
                                 );
                                 back_constants.note_done(end_seq);
-                                back_data_consumed.store(end_seq, Ordering::Release);
+                                let _ = back_data_consumed.advance_to(end_seq);
                                 back_progress.advance_to(end_seq);
                                 // A full queue needs no message: the front looks after each one.
                                 if back_progress.take_told() {

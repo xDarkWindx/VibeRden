@@ -1916,6 +1916,7 @@ struct HostThreadPlacement {
     vk_worker: usize,
     gpu_front: usize,
     gpu_image: usize,
+    vk_drop: usize,
     guest_cpu_pool: usize,
     /// Of the guest cores while they translate the code of earlier runs, with SMT siblings. There
     /// are more guest cores than processors in `guest_cpu_pool`: there, one that has work waits for
@@ -1951,14 +1952,34 @@ impl HostThreadPlacement {
         let guest_cpu_ahead = (topo.full_core_masks.iter())
             .filter(|&&core| core & guest_cpu_pool != 0)
             .fold(0, |pool, &core| pool | core);
+        let vk_drop = if n >= 7 { guest_cpu_ahead } else { 0 };
         Self {
             gpu_back,
             vk_worker,
             gpu_front,
             gpu_image,
+            vk_drop,
             guest_cpu_pool,
             guest_cpu_ahead,
         }
+    }
+
+    /// Like [`Self::from_topology_for_split`], widening `guest_cpu_pool` to include SMT siblings
+    /// of the non-GPU cores whenever active guest cores outnumber the available non-GPU physical
+    /// primaries (e.g., 6 Switch 2 guest cores on an 8-core SMT host with 4 dedicated GPU cores)
+    /// so Windows never preempts lock-holding guest threads while GPU cores stay 100% isolated.
+    fn from_topology_for_split_and_guests(
+        topo: &PhysicalCoreTopology,
+        data_image_split: bool,
+        guest_cores: usize,
+    ) -> Self {
+        let mut placed = Self::from_topology_for_split(topo, data_image_split);
+        if placed.guest_cpu_ahead != 0
+            && guest_cores > usize::try_from(placed.guest_cpu_pool.count_ones()).unwrap_or(usize::MAX)
+        {
+            placed.guest_cpu_pool = placed.guest_cpu_ahead;
+        }
+        placed
     }
 
     fn current_host() -> Self {
@@ -1967,6 +1988,14 @@ impl HostThreadPlacement {
 
     fn current_host_for_split(data_image_split: bool) -> Self {
         Self::from_topology_for_split(&probe_physical_core_topology(), data_image_split)
+    }
+
+    fn current_host_for_split_and_guests(data_image_split: bool, guest_cores: usize) -> Self {
+        Self::from_topology_for_split_and_guests(
+            &probe_physical_core_topology(),
+            data_image_split,
+            guest_cores,
+        )
     }
 }
 
@@ -7971,11 +8000,18 @@ impl CliMaxwellGpuBackend {
                 ));
             }
         }
-        let placement = HostThreadPlacement::current_host();
+        let placement =
+            HostThreadPlacement::current_host_for_split(policies.is_on(PolicyId::GpuDataImage));
         let mask = placement.vk_worker;
         sink_3d.set_worker_thread_init(Arc::new(move || {
             let _ = pin_current_thread_to_mask(mask);
         }));
+        if placement.vk_drop != 0 {
+            let drop_mask = placement.vk_drop;
+            sink_3d.set_drop_worker_thread_init(Arc::new(move || {
+                let _ = pin_current_thread_to_mask(drop_mask);
+            }));
+        }
         sink_3d.set_perf_timing_enabled(perf_timing_enabled);
         sink_3d.set_shader_dump(shader_dump.clone());
         sink_3d.set_shader_disk_cache(shader_cache.clone());
@@ -23447,8 +23483,10 @@ fn execute_multicore_cpu_on_host_with_resources<'a, C: CpuCore<HostMultiCoreCpuE
     ));
     let raw_cores = make_cores(platform_facts, core_count)?;
     let mut core_pairs = Vec::with_capacity(usize::from(core_count));
-    let placement =
-        HostThreadPlacement::current_host_for_split(policies.is_on(PolicyId::GpuDataImage));
+    let placement = HostThreadPlacement::current_host_for_split_and_guests(
+        policies.is_on(PolicyId::GpuDataImage),
+        usize::from(core_count),
+    );
     for (idx, core) in raw_cores.into_iter().enumerate() {
         let core_id = u8::try_from(idx).unwrap_or(0);
         let env = HostMultiCoreCpuEnv::new(
@@ -48016,6 +48054,35 @@ mod tests {
         // Too few cores to leave any out, or to tie threads to them at all.
         assert_eq!(guest(6), (0x0555, 0x0FFF));
         assert_eq!(guest(3), (0, 0));
+    }
+
+    #[test]
+    fn guest_cores_widen_to_non_gpu_smt_when_outnumbering_primaries_and_vk_drop_avoids_gpu() {
+        use viberden_host_mem::select_physical_core_masks;
+
+        let place = |cores: usize, guest_cores: usize| {
+            let masks: Vec<usize> = (0..cores).map(|core| 0b11 << (2 * core)).collect();
+            let topo = select_physical_core_masks(&masks, &[0xFFFF], 0xFFFF);
+            super::HostThreadPlacement::from_topology_for_split_and_guests(&topo, true, guest_cores)
+        };
+        // 8 physical cores (4 GPU + 4 non-GPU): 6 Switch 2 guest cores widen to non-GPU SMT
+        // siblings while keeping GPU cores 100% isolated, and vk-drop stays off GPU cores.
+        let nx2_8 = place(8, 6);
+        let gpu_8 = nx2_8.gpu_back | nx2_8.vk_worker | nx2_8.gpu_front | nx2_8.gpu_image;
+        assert_eq!(nx2_8.guest_cpu_pool, 0x00FF);
+        assert_eq!(nx2_8.vk_drop, 0x00FF);
+        assert_eq!(nx2_8.guest_cpu_pool & gpu_8, 0);
+        assert_eq!(nx2_8.vk_drop & gpu_8, 0);
+
+        // 8 physical cores + 4 Switch 1 guest cores fit on 4 primaries without SMT widening.
+        let nx1_8 = place(8, 4);
+        assert_eq!(nx1_8.guest_cpu_pool, 0x0055);
+        assert_eq!(nx1_8.vk_drop, 0x00FF);
+
+        // 6 physical cores already provide 6 primaries; vk-drop stays unpinned when n < 7.
+        let nx2_6 = place(6, 6);
+        assert_eq!(nx2_6.guest_cpu_pool, 0x0555);
+        assert_eq!(nx2_6.vk_drop, 0);
     }
 
     /// Who finds the number of writes as it was takes the pages for unwritten without a look.

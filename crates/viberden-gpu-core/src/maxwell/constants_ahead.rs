@@ -1488,7 +1488,7 @@ struct LastDraw {
     l0_overlay_gen: u64,
     l0_mapping: (u64, u64),
     l0_needs: Option<Arc<DrawConstantNeeds>>,
-    l0_regions: [(u64, u64); 2],
+    l0_regions: [(u64, u64); 4],
     l0_found: Vec<Option<Arc<FoundConstants>>>,
 }
 
@@ -1738,7 +1738,7 @@ impl ConstantsTracker {
                 l0_overlay_gen: 0,
                 l0_mapping: (0, 0),
                 l0_needs: None,
-                l0_regions: [(u64::MAX, 0); 2],
+                l0_regions: [(u64::MAX, 0); 4],
                 l0_found: Vec::new(),
             });
             let idx = self.draws.len().saturating_sub(1);
@@ -2143,10 +2143,10 @@ impl TrackerState {
             && draw.l0_found.len() == win_len
             && draw.l0_needs.as_ref().is_some_and(|n| Arc::ptr_eq(n, needs))
         {
-            let r0 = draw.l0_regions[0];
-            let r1 = draw.l0_regions[1];
-            let regs_ok = (r0.0 == u64::MAX || memory.writes_around(r0.0) == Some(r0.1))
-                && (r1.0 == u64::MAX || memory.writes_around(r1.0) == Some(r1.1));
+            let regs_ok = draw
+                .l0_regions
+                .iter()
+                .all(|&(pa, w)| pa == u64::MAX || memory.writes_around(pa) == Some(w));
             if regs_ok {
                 ahead.found.extend(draw.l0_found.iter().cloned());
                 self.front_counters.looked =
@@ -2170,7 +2170,7 @@ impl TrackerState {
         let bound_ref = &*draw.bound;
         let zero_past = needs.is_zero_past_range;
         let mut can_cache_l0 = draw.bound_gen != 0 && win_len > 0;
-        let mut l0_regions = [(u64::MAX, 0_u64); 2];
+        let mut l0_regions = [(u64::MAX, 0_u64); 4];
         for (window, copy) in needs.windows.iter().zip(&mut draw.copies) {
             let found = if let Some(b) = bound_ref
                 .get(usize::from(window.group))
@@ -2202,19 +2202,22 @@ impl TrackerState {
                     && !f.request_arm_ro
                 {
                     let reg = f.phys >> PART_SHIFT;
-                    if l0_regions[0].0 == u64::MAX {
-                        l0_regions[0] = (f.phys, f.writes);
-                    } else if (l0_regions[0].0 >> PART_SHIFT) == reg {
-                        if l0_regions[0].1 != f.writes {
-                            can_cache_l0 = false;
+                    let mut placed = false;
+                    for slot in &mut l0_regions {
+                        if slot.0 == u64::MAX {
+                            *slot = (f.phys, f.writes);
+                            placed = true;
+                            break;
                         }
-                    } else if l0_regions[1].0 == u64::MAX {
-                        l0_regions[1] = (f.phys, f.writes);
-                    } else if (l0_regions[1].0 >> PART_SHIFT) == reg {
-                        if l0_regions[1].1 != f.writes {
-                            can_cache_l0 = false;
+                        if (slot.0 >> PART_SHIFT) == reg {
+                            if slot.1 != f.writes {
+                                can_cache_l0 = false;
+                            }
+                            placed = true;
+                            break;
                         }
-                    } else {
+                    }
+                    if !placed {
                         can_cache_l0 = false;
                     }
                 } else {
@@ -2607,7 +2610,7 @@ impl TrackerState {
                             copy.arm_requested = true;
                             let p0 = phys >> PAGE_SHIFT;
                             let p1 = phys.saturating_add(len.saturating_sub(1)) >> PAGE_SHIFT;
-                            if self.armed_pages_requested.len() < 8192
+                            if self.armed_pages_requested.len() < 8_192
                                 && (p0..=p1).any(|pg| !self.armed_pages_requested.contains_key(&pg))
                             {
                                 for pg in p0..=p1 {
@@ -2642,11 +2645,11 @@ impl TrackerState {
                     copy.clean_rereads = 0;
                 } else if was_diff_submit && stamp_state == 1 && !copy.arm_requested && len > 0 {
                     copy.clean_rereads = copy.clean_rereads.saturating_add(1);
-                    if copy.clean_rereads >= 64 {
+                    if copy.clean_rereads >= 16 {
                         copy.arm_requested = true;
                         let p0 = phys >> PAGE_SHIFT;
                         let p1 = phys.saturating_add(len.saturating_sub(1)) >> PAGE_SHIFT;
-                        if self.armed_pages_requested.len() < 8192
+                        if self.armed_pages_requested.len() < 16_384
                             && (p0..=p1).any(|pg| !self.armed_pages_requested.contains_key(&pg))
                         {
                             for pg in p0..=p1 {

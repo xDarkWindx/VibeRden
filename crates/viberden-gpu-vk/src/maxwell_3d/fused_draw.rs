@@ -481,7 +481,31 @@ pub(super) fn record_draw_invocation_cached(
                 .ib
                 .ok_or(E::RecorderStateViolation("missing_index_buffer"))?;
             let vk_idx_ty = index_type.to_vk();
-            let want_ib = (ib_buf, ib_offset, vk_idx_ty);
+            let idx_stride: u64 = match index_type {
+                Maxwell3dIndexType::U16 => 2,
+                Maxwell3dIndexType::U32 => 4,
+            };
+            let inline_indirect = indirect_slot
+                .and_then(|slot| list_slots.and_then(|ls| ls.inline_indexed_draw_args(slot)));
+            let is_gpu_indirect = indirect_slot.is_some() && inline_indirect.is_none();
+            let (bind_off, base_first_index) = if !is_gpu_indirect && (ib_offset % idx_stride) == 0
+            {
+                let base_u64 = ib_offset / idx_stride;
+                let extra_cnt = match inline_indirect {
+                    Some((ic, _, fi, ..)) => u64::from(fi).saturating_add(u64::from(ic)),
+                    None => u64::from(index_count),
+                };
+                if let Ok(base_u32) = u32::try_from(base_u64)
+                    && base_u64.checked_add(extra_cnt).is_some_and(|e| e <= u64::from(u32::MAX))
+                {
+                    (0_u64, base_u32)
+                } else {
+                    (ib_offset, 0_u32)
+                }
+            } else {
+                (ib_offset, 0_u32)
+            };
+            let want_ib = (ib_buf, bind_off, vk_idx_ty);
             let need_bind = match bound_ib {
                 Some(slot) => {
                     if *slot == Some(want_ib) {
@@ -494,17 +518,23 @@ pub(super) fn record_draw_invocation_cached(
                 None => true,
             };
             if need_bind {
-                // SAFETY: `ib_buf` belongs to `dev` and covers the validated index range starting at `ib_offset`.
-                unsafe { dev.cmd_bind_index_buffer(cb, ib_buf, ib_offset, vk_idx_ty) };
+                // SAFETY: `ib_buf` belongs to `dev` and covers the validated index range starting at
+                // `bind_off + base_first_index * idx_stride == ib_offset`.
+                unsafe { dev.cmd_bind_index_buffer(cb, ib_buf, bind_off, vk_idx_ty) };
             }
             if let Some(slot) = indirect_slot {
-                if let Some((ic, inst_c, first_i, vtx_off, first_inst)) =
-                    list_slots.and_then(|ls| ls.inline_indexed_draw_args(slot))
-                {
+                if let Some((ic, inst_c, first_i, vtx_off, first_inst)) = inline_indirect {
                     if ic > 0 && inst_c > 0 {
                         // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound.
                         unsafe {
-                            dev.cmd_draw_indexed(cb, ic, inst_c, first_i, vtx_off, first_inst);
+                            dev.cmd_draw_indexed(
+                                cb,
+                                ic,
+                                inst_c,
+                                base_first_index.wrapping_add(first_i),
+                                vtx_off,
+                                first_inst,
+                            );
                         }
                     }
                 } else {
@@ -522,7 +552,7 @@ pub(super) fn record_draw_invocation_cached(
                         cb,
                         index_count,
                         instance_count,
-                        0,
+                        base_first_index,
                         vertex_offset,
                         first_instance,
                     );
@@ -2548,6 +2578,9 @@ impl Maxwell3dVkSession {
                         uploads,
                         transient,
                     )?;
+                    if uploads.iter().any(|u| u.astc_gpu_block_dims.is_some()) {
+                        self.reset_bound_compute_state();
+                    }
                 }
                 uploads.clear();
                 *chunk_bytes = 0;

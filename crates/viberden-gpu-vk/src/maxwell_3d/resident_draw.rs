@@ -672,7 +672,11 @@ impl Maxwell3dVkSession {
         let cb = self.acquire_batched_command_buffer()?;
         self.end_active_render_pass(dev, cb);
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        Self::record_fused_tex_uploads(&mut self.astc_gpu, ctx, dev, cb, uploads, transient)
+        Self::record_fused_tex_uploads(&mut self.astc_gpu, ctx, dev, cb, uploads, transient)?;
+        if uploads.iter().any(|u| u.astc_gpu_block_dims.is_some()) {
+            self.reset_bound_compute_state();
+        }
+        Ok(())
     }
 
     #[expect(

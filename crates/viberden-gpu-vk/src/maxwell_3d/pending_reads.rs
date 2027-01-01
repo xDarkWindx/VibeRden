@@ -4,8 +4,14 @@
 //! order matters, across the command buffers of the queue too.
 
 use ash::vk::PipelineStageFlags as Stg;
+use viberden_types::ImageHandle;
 
-use crate::resident_surfaces::{FxHashSet, ResidentSurfaceKey};
+use crate::resident_surfaces::FxHashSet;
+
+#[inline]
+fn image_handle_key(h: ImageHandle) -> u64 {
+    (u64::from(h.generation()) << 32) | u64::from(h.index())
+}
 
 /// Compact inline `u64` set avoiding `FxHashSet` hashing for the common case of `<= 16` distinct
 /// buffer `content_id`s read between graphics/compute barriers.
@@ -102,14 +108,14 @@ pub(super) struct PendingReads {
     draw_same_as_non_rw: bool,
     /// Draws may read any surface through the bindless heap.
     drew: bool,
-    dispatch_buffers: FxHashSet<u64>,
-    dispatch_surfaces: FxHashSet<ResidentSurfaceKey>,
+    dispatch_buffers: SmallU64Set,
+    dispatch_surfaces: SmallU64Set,
     /// Compute programs may too.
     dispatch_reads_heap: bool,
     /// A copy reads a surface.
     pub(super) copied_surface: bool,
     /// Buffers that a copy for the CPU reads.
-    copied_buffers: FxHashSet<u64>,
+    copied_buffers: SmallU64Set,
 }
 
 impl Default for PendingReads {
@@ -119,11 +125,11 @@ impl Default for PendingReads {
             draw_non_rw_buffers: SmallU64Set::default(),
             draw_same_as_non_rw: true,
             drew: false,
-            dispatch_buffers: FxHashSet::default(),
-            dispatch_surfaces: FxHashSet::default(),
+            dispatch_buffers: SmallU64Set::default(),
+            dispatch_surfaces: SmallU64Set::default(),
             dispatch_reads_heap: false,
             copied_surface: false,
-            copied_buffers: FxHashSet::default(),
+            copied_buffers: SmallU64Set::default(),
         }
     }
 }
@@ -184,8 +190,8 @@ impl PendingReads {
         }
         buffers.into_iter().any(|buf| {
             non_rw.contains(buf)
-                || self.dispatch_buffers.contains(&buf)
-                || self.copied_buffers.contains(&buf)
+                || self.dispatch_buffers.contains(buf)
+                || self.copied_buffers.contains(buf)
         })
     }
 
@@ -196,14 +202,18 @@ impl PendingReads {
         self.draw_non_rw_buffers.clear();
     }
 
-    pub(super) fn dispatch<'a>(
+    pub(super) fn dispatch(
         &mut self,
         buffers: impl IntoIterator<Item = u64>,
-        surfaces: impl IntoIterator<Item = &'a ResidentSurfaceKey>,
+        surfaces: impl IntoIterator<Item = ImageHandle>,
         reads_heap: bool,
     ) {
-        self.dispatch_buffers.extend(buffers);
-        self.dispatch_surfaces.extend(surfaces.into_iter().cloned());
+        for b in buffers {
+            self.dispatch_buffers.insert(b);
+        }
+        for s in surfaces {
+            self.dispatch_surfaces.insert(image_handle_key(s));
+        }
         self.dispatch_reads_heap |= reads_heap;
     }
 
@@ -213,10 +223,10 @@ impl PendingReads {
 
     /// The stages that may still read what a compute program writes. `graphics` are the ones in
     /// which draws read.
-    pub(super) fn before_writes<'a>(
+    pub(super) fn before_writes(
         &self,
         buffers: impl IntoIterator<Item = u64>,
-        surfaces: impl IntoIterator<Item = &'a ResidentSurfaceKey>,
+        surfaces: impl IntoIterator<Item = ImageHandle>,
         graphics: Stg,
     ) -> Stg {
         let mut stages = Stg::empty();
@@ -224,10 +234,10 @@ impl PendingReads {
             if self.draw_buffers.contains(buffer) {
                 stages |= graphics;
             }
-            if self.dispatch_buffers.contains(&buffer) {
+            if self.dispatch_buffers.contains(buffer) {
                 stages |= Stg::COMPUTE_SHADER;
             }
-            if self.copied_buffers.contains(&buffer) {
+            if self.copied_buffers.contains(buffer) {
                 stages |= Stg::TRANSFER;
             }
         }
@@ -235,7 +245,9 @@ impl PendingReads {
             if self.drew {
                 stages |= graphics;
             }
-            if self.dispatch_reads_heap || self.dispatch_surfaces.contains(surface) {
+            if self.dispatch_reads_heap
+                || self.dispatch_surfaces.contains(image_handle_key(surface))
+            {
                 stages |= Stg::COMPUTE_SHADER;
             }
             if self.copied_surface {
@@ -271,45 +283,47 @@ impl PendingReads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resident_surfaces::tests::dummy_key;
 
     const GRAPHICS: Stg = Stg::VERTEX_SHADER;
     const COMPUTE: Stg = Stg::COMPUTE_SHADER;
 
     #[test]
     fn a_program_waits_only_for_the_readers_of_what_it_writes() {
-        let [read, other] = [0x1000, 0x8000].map(|at| dummy_key(at, 0x1000, false));
+        let [read, other] = [
+            ImageHandle::from_raw_parts(1, 1).unwrap(),
+            ImageHandle::from_raw_parts(2, 1).unwrap(),
+        ];
         let mut reads = PendingReads::default();
-        reads.dispatch([1], [&read], false);
-        let stages = |reads: &PendingReads, buffer: u64, surface: Option<&ResidentSurfaceKey>| {
+        reads.dispatch([1], [read], false);
+        let stages = |reads: &PendingReads, buffer: u64, surface: Option<ImageHandle>| {
             reads.before_writes([buffer], surface, GRAPHICS)
         };
-        assert_eq!(stages(&reads, 2, Some(&other)), Stg::empty());
+        assert_eq!(stages(&reads, 2, Some(other)), Stg::empty());
         assert_eq!(stages(&reads, 1, None), COMPUTE);
-        assert_eq!(stages(&reads, 2, Some(&read)), COMPUTE);
+        assert_eq!(stages(&reads, 2, Some(read)), COMPUTE);
 
         // Nobody knows which surfaces a draw reads.
         reads.draw([3]);
         assert_eq!(stages(&reads, 1, None), COMPUTE);
         assert_eq!(stages(&reads, 3, None), GRAPHICS);
-        assert_eq!(stages(&reads, 2, Some(&other)), GRAPHICS);
+        assert_eq!(stages(&reads, 2, Some(other)), GRAPHICS);
         reads.copy_buffer(4);
         assert_eq!(stages(&reads, 4, None), Stg::TRANSFER);
         reads.copied_surface = true;
         reads.dispatch([], [], true);
         assert_eq!(stages(&reads, 3, None), GRAPHICS);
         let all = GRAPHICS | COMPUTE | Stg::TRANSFER;
-        assert_eq!(stages(&reads, 2, Some(&other)), all);
+        assert_eq!(stages(&reads, 2, Some(other)), all);
 
         reads.barrier(COMPUTE | GRAPHICS, Stg::HOST | Stg::FRAGMENT_SHADER);
-        assert_eq!(stages(&reads, 2, Some(&other)), all);
+        assert_eq!(stages(&reads, 2, Some(other)), all);
         reads.barrier(COMPUTE, COMPUTE);
         let left = GRAPHICS | Stg::TRANSFER;
-        assert_eq!(stages(&reads, 1, Some(&read)), left);
+        assert_eq!(stages(&reads, 1, Some(read)), left);
         reads.barrier(Stg::TRANSFER, Stg::ALL_COMMANDS);
-        assert_eq!(stages(&reads, 3, Some(&read)), GRAPHICS);
+        assert_eq!(stages(&reads, 3, Some(read)), GRAPHICS);
         assert_eq!(stages(&reads, 4, None), Stg::empty());
         reads.barrier(Stg::VERTEX_INPUT | GRAPHICS, COMPUTE);
-        assert_eq!(stages(&reads, 3, Some(&read)), Stg::empty());
+        assert_eq!(stages(&reads, 3, Some(read)), Stg::empty());
     }
 }

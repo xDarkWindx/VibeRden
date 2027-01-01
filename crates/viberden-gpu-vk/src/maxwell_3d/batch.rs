@@ -174,7 +174,6 @@ impl Maxwell3dVkSession {
         self.active_pass_wrote_zeta = false;
         self.active_pass_wrote_color = false;
         self.deferred_fragment_barrier = false;
-        self.bound_instance_id_offset = None;
         if self.active_render_pass.take().is_some() {
             self.zpass.end_query(dev, cb);
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.
@@ -203,10 +202,6 @@ impl Maxwell3dVkSession {
                 cmd_post_render_pass_general_barrier(dev, cb);
             }
         }
-        self.bound_graphics_pipeline = vk::Pipeline::null();
-        self.bound_set0 = None;
-        self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
-        self.reset_bound_compute_state();
     }
 
     #[inline]
@@ -214,6 +209,7 @@ impl Maxwell3dVkSession {
         self.bound_compute_pipeline = vk::Pipeline::null();
         self.bound_compute_set0 = None;
         self.bound_compute_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+        self.bound_instance_id_offset = None;
     }
 
     pub(super) fn restore_resident_to_general_if_needed(
@@ -1310,8 +1306,8 @@ impl Maxwell3dVkSession {
         }
         if self.active_render_pass.is_some() {
             super::resident_draw::record_rp_end_cause(1);
+            self.end_active_render_pass(dev, cb);
         }
-        self.end_active_render_pass(dev, cb);
         let mem_bar = vk::MemoryBarrier::default()
             .src_access_mask(write_access)
             .dst_access_mask(read_access);

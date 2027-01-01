@@ -10,7 +10,7 @@ use crate::ir::{AttrId, ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 53;
+pub const TRANSLATOR_REVISION: u32 = 54;
 
 /// Revision of what fragment shaders become on a host without subgroup operations there. Apart from
 /// [`TRANSLATOR_REVISION`], so that a change to it leaves the saved shaders of all other hosts.

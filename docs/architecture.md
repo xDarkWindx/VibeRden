@@ -1758,7 +1758,9 @@ estourar o L2 em `e7713307` → `346935d1`):
   vários caminhos chegam fica logo depois do trecho que o domina, e quem sai de vários trechos de uma vez
   grava o destino numa variável de rota. Laço com mais de uma entrada ganha um cabeçalho próprio. A identidade de um bloco inclui só as barreiras `B0..B15` que algum caminho
   ainda espera (`barriers.rs`): levar barreira morta duplicava o código comum, e uma votação passava a contar
-  só parte das threads. O salto para si mesmo que o compilador põe no fim encerra o programa.
+  só parte das threads. O destino de cada `BSYNC` vem só dos `BSSY` que chegam até ele, porque o programa reusa os
+  números: juntar todos os `BSSY` do mesmo número mantinha viva a barreira de outro trecho, e no *Ocarina* as
+  plantas sumiam por um quadro. O salto para si mesmo que o compilador põe no fim encerra o programa.
 - **Contas exatas.** Toda operação de ponto flutuante sai com `NoContraction`: o arredondamento de `FMUL`
   seguido de `FADD` é visível no guest.
 - **Constante lida em posição calculada** declara os 64 KiB do hardware, e o descritor cobre só o que o

@@ -16,7 +16,7 @@ A campanha de desempenho do Switch 2 e os experimentos dela estão todos na `dev
 **Marco atual:** Fire Emblem e Ocarina (Switch 2) rodam com imagem certa e estão na fila de desempenho.
 
 - **Base Switch 1 madura (Waves 1–29):** CPU A64 + A32 (`Interp`, `dynarmic-base`, `dynarmic-fast`, oráculos nas duas
-  bibliotecas), `viberden-shader` (`TRANSLATOR_REVISION 51`), 3D + compute + 2D + apresentação em Vulkan, VIC/NVDEC com
+  bibliotecas), `viberden-shader` (`TRANSLATOR_REVISION 54`), 3D + compute + 2D + apresentação em Vulkan, VIC/NVDEC com
   vídeo, HOS com 97 serviços, `.vrtrace`, saves, atualizações, DLC, mods, cheats, perfis por jogo e GUI.
 - **Biblioteca comercial Switch 1 (RX 9070 XT):** rodada em partes em 23 e 24/12, antes deste lote. A rodada inteira no código
   atual está pendente.

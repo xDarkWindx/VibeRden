@@ -2708,6 +2708,57 @@ fn threads_that_leave_a_region_early_vote_with_the_others() {
     assert_eq!(votes, 1, "each copy of the vote counts only some threads");
 }
 
+/// The barrier `B1` is used again after a region of `B0` that had a `B1` of its own inside. Nobody
+/// waits on `B0` any more when the threads meet, whether they left its region by a jump or not.
+#[test]
+fn a_barrier_number_used_again_keeps_no_other_barrier_alive() {
+    const fn enc_break(barrier: u8, pred: u8) -> [u32; 4] {
+        [w0(0x942, pred, false, barrier & 0xF, 0), 0, 7 << 23, 0]
+    }
+    // VOTE.ANY R4, PT, P0
+    let vote = [pt_w0(0x806, 4, 0), 0, (1 << 8) | (7 << 17), 0];
+    let insns = [
+        enc_ald(0, 0x80, 1),
+        enc_isetp_imm(0, 0, 5, 1, false),
+        // 2: BSSY B0 -> 6, with BSSY B1 -> 5 inside
+        enc_bssy(0, 3 * 16),
+        enc_bssy(1, 16),
+        enc_bsync(1),
+        enc_bsync(0),
+        // 6: BSSY B1 -> 14, with BSSY B0 -> 12 inside
+        enc_bssy(1, 7 * 16),
+        enc_bssy(0, 4 * 16),
+        // 8: threads that pass leave both for 13
+        enc_break(0, 0),
+        enc_bra(3 * 16, 0, false),
+        enc_mov32i(2, 7),
+        enc_bsync(0),
+        enc_mov32i(3, 9),
+        // 13: everybody
+        enc_bsync(1),
+        vote,
+        // 15: BSSY B1 -> 17
+        enc_bssy(1, 16),
+        enc_bsync(1),
+        enc_ast(4, 0x80, 1),
+        enc_exit(),
+    ];
+    let bytes = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0x1)]);
+    let header = MaxwellHeader::parse(&bytes).expect("header");
+    let program = viberden_shader::frontend::ampere::lower_ampere(
+        &header,
+        &pack_instructions(&insns),
+        &TranslateConfig::default(),
+    )
+    .expect("lower")
+    .program;
+    let votes = ir_insts(&program)
+        .iter()
+        .filter(|i| matches!(i, Inst::SubgroupBallot { .. }))
+        .count();
+    assert_eq!(votes, 1, "each copy of the vote counts only some threads");
+}
+
 #[test]
 fn ampere_uvote_writes_the_ballot_to_a_uniform_register() {
     // UVOTE.ANY UPT, UR4, UPT, then the uniform register is stored.

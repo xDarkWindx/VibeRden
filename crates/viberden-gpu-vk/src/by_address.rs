@@ -404,6 +404,37 @@ impl RecentChanges {
         }
         false
     }
+
+    /// Like [`Self::any_since_ranges`], rejecting each recent change against precomputed
+    /// `(min_start, max_end)` bounds before scanning `ranges`.
+    #[inline]
+    pub(crate) fn any_since_ranges_bounded(
+        &self,
+        then: u64,
+        bounds: (u64, u64),
+        ranges: &Ranges,
+    ) -> bool {
+        if ranges.is_empty() || self.count == then {
+            return false;
+        }
+        if self.forgotten > then {
+            return true;
+        }
+        for &(number, (start, end)) in self.last.iter().rev() {
+            if number <= then {
+                break;
+            }
+            if start >= bounds.1 || bounds.0 >= end {
+                continue;
+            }
+            for &(rs, rl) in ranges {
+                if rl > 0 && start < rs.saturating_add(rl) && rs < end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]

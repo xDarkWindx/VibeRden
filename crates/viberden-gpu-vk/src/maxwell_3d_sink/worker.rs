@@ -988,9 +988,6 @@ pub(super) struct SetRenderConditionMsg {
 
 /// What the stream does to the counters of samples that pass the depth test.
 pub(super) enum ZPassMsg {
-    Select(Option<ChannelHandle>),
-    Clear(ChannelHandle),
-    Report(Box<(Maxwell3dReportValue, ZPassReportTarget)>),
     /// Value after every draw sent before.
     Read(Box<(ChannelHandle, SyncSender<Result<u64, VkBackendError>>)>),
     /// Evaluate deferred render condition on GPU in stream order.
@@ -1300,6 +1297,15 @@ pub(super) struct SetWindowDisplayMsg {
     pub(super) reply: SyncSender<Result<(), VkBackendError>>,
 }
 
+/// Compact ZPass stream operation coalesced into [`WorkerMsg::ZPassOpBatch`] so alternating
+/// `Select` / `Clear` / `Report` bursts avoid per-op `WorkerMsg` slots and recycle locks.
+#[derive(Clone, Copy)]
+pub(super) enum ZPassBatchOp {
+    Select(Option<ChannelHandle>),
+    Clear(ChannelHandle),
+    Report(Maxwell3dReportValue, ZPassReportTarget),
+}
+
 pub(super) enum WorkerMsg {
     QueryDeviceCaps(Box<QueryDeviceCapsMsg>),
     Clear(Box<ClearMsg>),
@@ -1348,8 +1354,8 @@ pub(super) enum WorkerMsg {
     /// SL-5: download raw 3-word payloads for `slots` to host memory.
     ReadListSlots(Box<ReadListSlotsMsg>),
     ZPass(ZPassMsg),
-    /// Coalesced batch of deferred `ZPass` reports (avoids per-report `Box::new` allocations).
-    ZPassReportBatch(Vec<(Maxwell3dReportValue, ZPassReportTarget)>),
+    /// Coalesced batch of deferred `ZPass` `Select` / `Clear` / `Report` ops.
+    ZPassOpBatch(Vec<ZPassBatchOp>),
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
     },
@@ -1396,7 +1402,7 @@ pub(super) enum WorkerMsg {
     /// Executes a one-shot host initialization callback on the Vulkan worker thread (e.g. thread
     /// placement / affinity) when configured after eager worker startup.
     RunInitHook(Arc<dyn Fn() + Send + Sync>),
-    Batch(Vec<WorkerMsg>),
+    Batch(Vec<WorkerMsg>, bool),
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
     },
@@ -1431,7 +1437,7 @@ impl WorkerMsg {
             Self::CopyResidentSsbo { .. } => "CopyResidentSsbo",
             Self::ReadListSlots { .. } => "ReadListSlots",
             Self::ZPass { .. } => "ZPass",
-            Self::ZPassReportBatch(_) => "ZPassReportBatch",
+            Self::ZPassOpBatch(_) => "ZPassOpBatch",
             Self::FlushPendingBatch { .. } => "FlushPendingBatch",
             Self::ReadbackDirtySurfaces { .. } => "ReadbackDirtySurfaces",
             Self::ApplyBufferUpdates { .. } => "ApplyBufferUpdates",
@@ -2063,12 +2069,10 @@ fn is_rp_transparent_snapshot(snap: &SnapshotListWordsAsyncMsg) -> bool {
 #[inline]
 fn is_rp_transparent_msg(msg: &WorkerMsg) -> bool {
     match msg {
-        WorkerMsg::ZPassReportBatch(_)
+        WorkerMsg::ZPassOpBatch(_)
         | WorkerMsg::ForgetLeftoversAsync(_)
         | WorkerMsg::ZPass(
-            ZPassMsg::Select(_)
-            | ZPassMsg::SetRenderCondition(_)
-            | ZPassMsg::SetRenderConditionImmediate(..),
+            ZPassMsg::SetRenderCondition(_) | ZPassMsg::SetRenderConditionImmediate(..),
         ) => true,
         WorkerMsg::SnapshotListWordsAsync(snap) => is_rp_transparent_snapshot(snap),
         _ => false,
@@ -3713,12 +3717,6 @@ impl WorkerState {
         let Some(session) = self.session.as_mut() else {
             let ledger = &mut self.zpass_without_session;
             match msg {
-                ZPassMsg::Select(counter) => ledger.select(counter),
-                ZPassMsg::Clear(counter) => ledger.clear(counter),
-                ZPassMsg::Report(b) => {
-                    let (value, target) = *b;
-                    ledger.report(value, target);
-                }
                 ZPassMsg::Read(b) => {
                     let (counter, reply) = *b;
                     let _ = reply.send(Ok(ledger.total(counter)));
@@ -3744,15 +3742,6 @@ impl WorkerState {
             return;
         };
         let done = match msg {
-            ZPassMsg::Select(counter) => {
-                session.select_zpass_counter(counter);
-                Ok(())
-            }
-            ZPassMsg::Clear(counter) => session.clear_zpass_counter(counter),
-            ZPassMsg::Report(b) => {
-                let (value, target) = *b;
-                session.write_report(value, target)
-            }
             ZPassMsg::Read(b) => {
                 let (counter, reply) = *b;
                 let _ = reply.send(session.read_zpass_counter(counter));
@@ -4847,27 +4836,47 @@ impl WorkerState {
                 self.handle_zpass(msg);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_zpass_ns, t0);
             }
-            WorkerMsg::ZPassReportBatch(mut batch) => {
+            WorkerMsg::ZPassOpBatch(mut batch) => {
                 let t0 = self.perf.start_timer();
                 let mut first_err = None;
                 if let Some(session) = self.session.as_mut() {
-                    for (value, target) in batch.drain(..) {
-                        if let Err(e) = session.write_report(value, target) {
-                            if first_err.is_none() {
-                                first_err = Some(e);
+                    for op in batch.drain(..) {
+                        let res = match op {
+                            ZPassBatchOp::Select(counter) => {
+                                session.select_zpass_counter(counter);
+                                Ok(())
                             }
+                            ZPassBatchOp::Clear(counter) => session.clear_zpass_counter(counter),
+                            ZPassBatchOp::Report(value, target) => {
+                                session.write_report(value, target)
+                            }
+                        };
+                        if let Err(e) = res
+                            && first_err.is_none()
+                        {
+                            first_err = Some(e);
                         }
                     }
                 } else {
-                    for (value, target) in batch.drain(..) {
-                        self.zpass_without_session.report(value, target);
+                    for op in batch.drain(..) {
+                        match op {
+                            ZPassBatchOp::Select(counter) => {
+                                self.zpass_without_session.select(counter);
+                            }
+                            ZPassBatchOp::Clear(counter) => {
+                                self.zpass_without_session.clear(counter);
+                            }
+                            ZPassBatchOp::Report(value, target) => {
+                                self.zpass_without_session.report(value, target);
+                            }
+                        }
                     }
                     self.zpass_without_session.settle_without_draws();
                 }
                 if let Some(e) = first_err {
                     self.note_async_error(Err(e));
                 }
-                self.pending_async.recycle_report_batch(batch);
+                self.pending_async.recycle_zpass_batch(batch);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_zpass_ns, t0);
             }
             WorkerMsg::SnapshotListWordsAsync(b) => {
@@ -5211,14 +5220,15 @@ impl WorkerState {
                 self.drain_completed_eager_ssbos_throttled();
             }
             WorkerMsg::CopyForCpu(images) => self.copy_for_cpu(&images),
-            WorkerMsg::Batch(mut msgs) => {
+            WorkerMsg::Batch(mut msgs, has_hoistable_ssbo_updates) => {
                 let mut keep_running = true;
                 let mut idx = 0_usize;
                 // Monotonic cursor to the next `ResidentDrawAsync` carrying non-empty
                 // `ssbo_updates`, turning per-draw lookahead scans from O(N * LOOKAHEAD) into O(N).
                 let mut next_ssbo_upd_idx = 0_usize;
                 while idx < msgs.len() {
-                    if idx.saturating_add(1) < msgs.len()
+                    if has_hoistable_ssbo_updates
+                        && idx.saturating_add(1) < msgs.len()
                         && matches!(
                             msgs.get(idx),
                             Some(WorkerMsg::ResidentDrawAsync { .. })
@@ -5460,14 +5470,15 @@ const ASYNC_MSG_BATCH_CAP: usize = 64;
 #[derive(Default)]
 struct PendingAsyncInner {
     msgs: Vec<WorkerMsg>,
+    has_hoistable_ssbo_updates: bool,
     free_batches: Vec<Vec<WorkerMsg>>,
-    free_report_batches: Vec<Vec<(Maxwell3dReportValue, ZPassReportTarget)>>,
+    free_zpass_batches: Vec<Vec<ZPassBatchOp>>,
 }
 
 #[derive(Default)]
 pub(super) struct PendingAsyncMsgs {
     /// Non-zero whenever `inner.msgs` is non-empty. Updated only on `0 -> 1` and `N -> 0`
-    /// transitions inside `inner` so hot draws 2..63 skip a `Release` atomic store.
+    /// transitions inside `inner` so hot draws 2..127 skip a `Release` atomic store.
     pub(super) has_pending: AtomicBool,
     /// True while a thread holds `send_gate` and is sending a taken batch onto `tx`.
     /// Set before clearing `has_pending` and cleared after `tx.send` so fast-path callers of
@@ -5481,7 +5492,11 @@ pub(super) struct PendingAsyncMsgs {
 }
 
 impl PendingAsyncMsgs {
-    fn send_batch(batch: Vec<WorkerMsg>, tx: &SyncSender<WorkerMsg>) -> Result<(), GpuExecError> {
+    fn send_batch(
+        batch: Vec<WorkerMsg>,
+        has_hoistable_ssbo_updates: bool,
+        tx: &SyncSender<WorkerMsg>,
+    ) -> Result<(), GpuExecError> {
         let res = if batch.len() == 1 {
             if let Some(single) = batch.into_iter().next() {
                 tx.send(single)
@@ -5489,7 +5504,7 @@ impl PendingAsyncMsgs {
                 Ok(())
             }
         } else {
-            tx.send(WorkerMsg::Batch(batch))
+            tx.send(WorkerMsg::Batch(batch, has_hoistable_ssbo_updates))
         };
         if res.is_err() {
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -5502,45 +5517,44 @@ impl PendingAsyncMsgs {
         _gate: &std::sync::MutexGuard<'_, ()>,
         tx: &SyncSender<WorkerMsg>,
     ) -> Result<(), GpuExecError> {
-        let batch = {
+        let (batch, has_hoistable) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.msgs.is_empty() {
                 self.has_pending.store(false, Ordering::Release);
                 return Ok(());
             }
-            let batch = Self::take_batch_locked(&mut guard);
+            let taken = Self::take_batch_locked(&mut guard);
             self.flushing.store(true, Ordering::Release);
             self.has_pending.store(false, Ordering::Release);
-            batch
+            taken
         };
-        let res = Self::send_batch(batch, tx);
+        let res = Self::send_batch(batch, has_hoistable, tx);
         self.flushing.store(false, Ordering::Release);
         res
     }
 
-    fn recycle_report_batch(&self, mut batch: Vec<(Maxwell3dReportValue, ZPassReportTarget)>) {
+    fn recycle_zpass_batch(&self, mut batch: Vec<ZPassBatchOp>) {
         batch.clear();
-        if batch.capacity() > 512 {
+        if batch.capacity() > 1024 {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.free_report_batches.len() < 64 {
-            guard.free_report_batches.push(batch);
+        if guard.free_zpass_batches.len() < 64 {
+            guard.free_zpass_batches.push(batch);
         }
     }
 
-    pub(super) fn push_zpass_report(
+    pub(super) fn push_zpass_op(
         &self,
-        value: Maxwell3dReportValue,
-        target: ZPassReportTarget,
+        op: ZPassBatchOp,
         tx: &SyncSender<WorkerMsg>,
     ) -> Result<(), GpuExecError> {
         let should_flush = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(WorkerMsg::ZPassReportBatch(v)) = guard.msgs.last_mut()
-                && v.len() < 256
+            if let Some(WorkerMsg::ZPassOpBatch(v)) = guard.msgs.last_mut()
+                && v.len() < 512
             {
-                v.push((value, target));
+                v.push(op);
                 return Ok(());
             }
             if guard.msgs.capacity() == 0 {
@@ -5550,11 +5564,11 @@ impl PendingAsyncMsgs {
                     .unwrap_or_else(|| Vec::with_capacity(ASYNC_MSG_BATCH_CAP));
             }
             let mut v = guard
-                .free_report_batches
+                .free_zpass_batches
                 .pop()
                 .unwrap_or_else(|| Vec::with_capacity(256));
-            v.push((value, target));
-            guard.msgs.push(WorkerMsg::ZPassReportBatch(v));
+            v.push(op);
+            guard.msgs.push(WorkerMsg::ZPassOpBatch(v));
             let len = guard.msgs.len();
             if len == 1 {
                 self.has_pending.store(true, Ordering::Release);
@@ -5577,12 +5591,13 @@ impl PendingAsyncMsgs {
         }
     }
 
-    fn take_batch_locked(guard: &mut PendingAsyncInner) -> Vec<WorkerMsg> {
+    fn take_batch_locked(guard: &mut PendingAsyncInner) -> (Vec<WorkerMsg>, bool) {
         let replacement = guard
             .free_batches
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(ASYNC_MSG_BATCH_CAP));
-        std::mem::replace(&mut guard.msgs, replacement)
+        let has_hoistable = std::mem::take(&mut guard.has_hoistable_ssbo_updates);
+        (std::mem::replace(&mut guard.msgs, replacement), has_hoistable)
     }
 
     pub(super) fn push(
@@ -5590,6 +5605,7 @@ impl PendingAsyncMsgs {
         msg: WorkerMsg,
         tx: &SyncSender<WorkerMsg>,
     ) -> Result<(), GpuExecError> {
+        let hoistable = msg_has_hoistable_ssbo_updates(&msg);
         let should_flush = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.msgs.capacity() == 0 {
@@ -5597,6 +5613,9 @@ impl PendingAsyncMsgs {
                     .free_batches
                     .pop()
                     .unwrap_or_else(|| Vec::with_capacity(ASYNC_MSG_BATCH_CAP));
+            }
+            if hoistable {
+                guard.has_hoistable_ssbo_updates = true;
             }
             guard.msgs.push(msg);
             let len = guard.msgs.len();
@@ -5811,6 +5830,6 @@ mod kind_name_tests {
             WorkerMsg::EndSubmitEagerLand.kind_name(),
             "EndSubmitEagerLand"
         );
-        assert_eq!(WorkerMsg::Batch(Vec::new()).kind_name(), "Batch");
+        assert_eq!(WorkerMsg::Batch(Vec::new(), false).kind_name(), "Batch");
     }
 }

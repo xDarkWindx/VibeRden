@@ -143,7 +143,14 @@ impl GeomEpochSnapshot {
 
     #[inline]
     pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
-        let ep = bus.bus_epoch_snapshot(true);
+        Self::from_bus_snapshot(bus.bus_epoch_snapshot(true), dirty_ssbos)
+    }
+
+    #[inline]
+    pub(super) fn from_bus_snapshot(
+        ep: viberden_gpu_core::maxwell::BusEpochSnapshot,
+        dirty_ssbos: &DirtySsboIndex,
+    ) -> Self {
         let has_dirty_ssbos = dirty_ssbos.count.load(Ordering::Acquire) != 0;
         let (dirty_va_min, dirty_va_max) = if has_dirty_ssbos {
             let lo = dirty_ssbos.va_bbox_min.load(Ordering::Acquire);

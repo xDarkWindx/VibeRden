@@ -44,6 +44,9 @@ struct LocalWholeReportState {
     expected_record_gen: u64,
     write_seq: Arc<AtomicU64>,
     last_op_seq: Arc<AtomicU64>,
+    /// Last `dirty_ssbo_surface_overlap_gen` synced for this page (eliminates `page_overlap_gens`
+    /// `FxHashMap` lookup on the `3.3M`-hit `sub_whole` fast path).
+    last_overlap_gen: u64,
     /// 512-bit mask of 8-byte aligned slots within the 4 KiB page already registered in
     /// `DirtySsboRecord::exact_dirty_spans`.
     covered_slots8: [u64; 8],
@@ -96,6 +99,7 @@ pub(super) struct ZPassReports {
     last_cached: Option<(u64, CachedReportPage)>,
     page_cache: FxHashMap<u64, CachedReportPage>,
     local_whole: FxHashMap<u64, LocalWholeReportState>,
+    pending_sub_whole: u64,
 }
 
 impl ZPassReports {
@@ -403,7 +407,7 @@ impl ImageStage {
         // a `whole_page_registered` report page (paired with `begin_early_land_batch`'s
         // `bump_record_gen()` + `write_seq_seqcst()` check and `try_record_overlays`).
         if !self.dirty_ssbos.has_pending_overlays_for(page)
-            && let Some(local) = self.zpass_reports.local_whole.get(&page)
+            && let Some(local) = self.zpass_reports.local_whole.get_mut(&page)
             && local.covers(start, end)
             && local.record_gen.load(Ordering::Acquire) == local.expected_record_gen
         {
@@ -412,13 +416,21 @@ impl ImageStage {
                 if op_seq > local.last_op_seq.load(Ordering::Relaxed) {
                     local.last_op_seq.store(op_seq, Ordering::Release);
                 }
-                self.perf.zpass_sub_whole.fetch_add(1, Ordering::Relaxed);
-                if self.zpass_reports.should_advance_work_seq(
-                    page,
-                    false,
-                    false,
-                    self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
-                ) {
+                let cur_overlap_gen = self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire);
+                let need_advance = local.last_overlap_gen != cur_overlap_gen;
+                if need_advance {
+                    local.last_overlap_gen = cur_overlap_gen;
+                }
+                self.zpass_reports.pending_sub_whole =
+                    self.zpass_reports.pending_sub_whole.wrapping_add(1);
+                if self.zpass_reports.pending_sub_whole >= 64 {
+                    let delta = std::mem::take(&mut self.zpass_reports.pending_sub_whole);
+                    self.perf.zpass_sub_whole.fetch_add(delta, Ordering::Relaxed);
+                }
+                if need_advance {
+                    self.zpass_reports
+                        .page_overlap_gens
+                        .insert(page, cur_overlap_gen);
                     let producer = ssbo_producer_id(page);
                     let whole = [(frame, PAGE_BYTES)];
                     bus.advance_gpu_image_producer_work_seq(producer, &whole, work_seq)?;
@@ -440,6 +452,7 @@ impl ImageStage {
         let producer = ssbo_producer_id(page);
         if added.is_new_record {
             self.zpass_reports.local_whole.remove(&page);
+            let cur_overlap_gen = self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire);
             if added.allow_whole_page {
                 let exact = (frame.saturating_add(start), end.saturating_sub(start));
                 let whole = bus.mark_report_page_or_exact(producer, frame, exact, work_seq)?;
@@ -457,6 +470,7 @@ impl ImageStage {
                             expected_record_gen,
                             write_seq,
                             last_op_seq,
+                            last_overlap_gen: cur_overlap_gen,
                             covered_slots8: [0; 8],
                         };
                         st.mark_covered(start, end);
@@ -476,9 +490,10 @@ impl ImageStage {
                 page,
                 true,
                 false,
-                self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
+                cur_overlap_gen,
             );
         } else {
+            let cur_overlap_gen = self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire);
             if added.whole_page_registered {
                 self.perf.zpass_sub_whole.fetch_add(1, Ordering::Relaxed);
                 if let Some((record_gen, expected_record_gen, write_seq, last_op_seq)) =
@@ -489,6 +504,7 @@ impl ImageStage {
                         && st.expected_record_gen == expected_record_gen
                     {
                         st.mark_covered(start, end);
+                        st.last_overlap_gen = cur_overlap_gen;
                     } else {
                         if self.zpass_reports.local_whole.len() >= 1024 {
                             self.zpass_reports.local_whole.clear();
@@ -498,6 +514,7 @@ impl ImageStage {
                             expected_record_gen,
                             write_seq,
                             last_op_seq,
+                            last_overlap_gen: cur_overlap_gen,
                             covered_slots8: [0; 8],
                         };
                         st.mark_covered(start, end);
@@ -519,7 +536,7 @@ impl ImageStage {
                 page,
                 false,
                 added.early_landing,
-                self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
+                cur_overlap_gen,
             ) {
                 if added.whole_page_registered {
                     let whole = [(frame, PAGE_BYTES)];

@@ -497,6 +497,7 @@ impl VkMaxwell3dSink {
             draw_scratch_pool: Vec::with_capacity(512),
             compute_scratch_pool: Vec::with_capacity(256),
             local_shader_tr_hits: 0,
+            local_draw_ssbo_memo_hits: 0,
             list_slots: Arc::clone(&list_slots),
         };
         let image = ImageStage {

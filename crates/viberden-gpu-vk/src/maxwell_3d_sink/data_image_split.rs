@@ -2352,9 +2352,7 @@ impl SplitImageStage {
                 self.selected_zpass = counter;
                 self.image.send_zpass_selection(counter)
             }
-            ImageOpInner::ClearZPass { counter, .. } => self
-                .image
-                .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
+            ImageOpInner::ClearZPass { counter, .. } => self.image.send_async_zpass_clear(counter),
             ImageOpInner::ResolveGpuCond {
                 cond_seq, reply, ..
             } => {
@@ -2681,9 +2679,7 @@ impl SplitImageStage {
                 self.selected_zpass = counter;
                 self.image.send_zpass_selection(counter)
             }
-            ImageOpInner::ClearZPass { counter, .. } => self
-                .image
-                .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
+            ImageOpInner::ClearZPass { counter, .. } => self.image.send_async_zpass_clear(counter),
             ImageOpInner::SetGpuRenderCondition(b) => self.image.set_gpu_render_condition(
                 b.cond_seq,
                 b.addr,

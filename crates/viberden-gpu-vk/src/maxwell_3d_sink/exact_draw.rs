@@ -64,7 +64,7 @@ use super::textures::{
 };
 use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, OptionalDrawStages,
-    ResidentDrawInputs, WorkerDrawReq, WorkerMsg, ZPassMsg, build_precomputed_draw_cbuf_plan,
+    ResidentDrawInputs, WorkerDrawReq, WorkerMsg, build_precomputed_draw_cbuf_plan,
     compute_stream_attr_ends,
 };
 use crate::cache_budget::CacheBudget;
@@ -685,8 +685,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
     }
 
     fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Result<(), GpuExecError> {
-        self.image
-            .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter)))
+        self.image.send_async_zpass_clear(counter)
     }
 
     fn write_report(
@@ -1254,7 +1253,7 @@ impl super::data_stage::DataStage {
         {
             let cur_demote = env.demote_supported;
             let cur_dual_src_sup = env.dual_src_blend_supported;
-            let ep = bus.bus_epoch_snapshot(false);
+            let ep = bus.bus_epoch_snapshot(true);
             let mapping_ok = if ep.gmmu_raw.is_some()
                 && ep.gmmu_raw == cached.last_raw_gmmu
                 && ep.host_raw == cached.last_raw_host
@@ -1690,13 +1689,21 @@ impl super::data_stage::DataStage {
                             &payload_arc.ro_ssbo_plan,
                             &cbufs,
                             cmd.native_root_tables.as_deref(),
+                            fast_taken.then_some(ep),
                             bus,
                         )
                     } else {
                         None
                     };
+                    let memo_hit_ok = memo_hit.is_some();
                     let mut fetched_ssbos = if let Some(hit) = memo_hit {
-                        self.perf.draw_ssbo_memo_hits.fetch_add(1, Ordering::Relaxed);
+                        self.local_draw_ssbo_memo_hits =
+                            self.local_draw_ssbo_memo_hits.wrapping_add(1);
+                        if self.local_draw_ssbo_memo_hits & 63 == 0 {
+                            self.perf
+                                .draw_ssbo_memo_hits
+                                .fetch_add(64, Ordering::Relaxed);
+                        }
                         hit
                     } else {
                         if has_ro_plan {
@@ -1738,6 +1745,8 @@ impl super::data_stage::DataStage {
                     );
                     let ext_si_formats = env.ext_si_formats;
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
+                    let geom_shared_ep =
+                        (fast_taken && (memo_hit_ok || !has_ro_plan)).then_some(ep);
                     if let Err(e) = self.prepare_resident_draw_geometry_into(
                         cmd,
                         &payload_arc.vertex_layout,
@@ -1745,6 +1754,7 @@ impl super::data_stage::DataStage {
                         indirect_indexed_slot,
                         indirect_array_slot,
                         host_restart,
+                        geom_shared_ep,
                         bus,
                         &mut out_resident.geom,
                     ) {
@@ -2584,6 +2594,7 @@ impl super::data_stage::DataStage {
                     indirect_indexed_slot,
                     indirect_array_slot,
                     host_restart,
+                    None,
                     bus,
                     &mut out_resident.geom,
                 ) {
@@ -2675,6 +2686,7 @@ impl super::data_stage::DataStage {
                 indirect_indexed_slot,
                 indirect_array_slot,
                 host_restart,
+                None,
                 bus,
                 &mut out_resident.geom,
             ) {

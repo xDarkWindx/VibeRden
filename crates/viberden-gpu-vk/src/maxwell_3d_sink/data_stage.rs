@@ -179,6 +179,7 @@ pub(super) struct DataStage {
     pub(super) draw_scratch_pool: Vec<RecycledDrawScratch>,
     pub(super) compute_scratch_pool: Vec<RecycledComputeScratch>,
     pub(super) local_shader_tr_hits: u64,
+    pub(super) local_draw_ssbo_memo_hits: u64,
     pub(super) list_slots: Arc<ListSlotTable>,
 }
 
@@ -187,6 +188,12 @@ impl Drop for DataStage {
         let rem = self.local_shader_tr_hits & 255;
         if rem != 0 {
             self.perf.shader_tr_hits.fetch_add(rem, Ordering::Relaxed);
+        }
+        let ssbo_rem = self.local_draw_ssbo_memo_hits & 63;
+        if ssbo_rem != 0 {
+            self.perf
+                .draw_ssbo_memo_hits
+                .fetch_add(ssbo_rem, Ordering::Relaxed);
         }
     }
 }
@@ -416,13 +423,14 @@ impl DataStage {
         plan: &[super::worker::PrecomputedRoSsboBinding],
         cbufs: &[(ShaderStage, u32, C)],
         native_root_tables: Option<&NativeRootTables>,
+        shared_ep: Option<viberden_gpu_core::maxwell::BusEpochSnapshot>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<FetchedDrawSsbos> {
         if plan.is_empty() {
             return None;
         }
         let t_ssbo = self.perf.start_timer();
-        let ep = bus.bus_epoch_snapshot(false);
+        let ep = shared_ep.unwrap_or_else(|| bus.bus_epoch_snapshot(false));
         let Some(cur_gmmu_raw) = ep.gmmu_raw else {
             super::ssbo_cache::bump_draw_ssbo_miss_ep();
             return None;
@@ -1070,13 +1078,17 @@ impl DataStage {
         indirect_indexed_slot: Option<u32>,
         indirect_array_slot: Option<u32>,
         host_restart: ListRestart,
+        shared_ep: Option<viberden_gpu_core::maxwell::BusEpochSnapshot>,
         bus: &mut dyn GpuMemoryBus,
         out: &mut PreparedDrawGeometry,
     ) -> Result<(), GpuExecError> {
         let t_geom = self.perf.start_timer();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
         self.geom_buffer_cache.begin_draw();
-        let geom_epochs = GeomEpochSnapshot::capture(bus, &self.dirty_ssbos);
+        let geom_epochs = match shared_ep {
+            Some(ep) => GeomEpochSnapshot::from_bus_snapshot(ep, &self.dirty_ssbos),
+            None => GeomEpochSnapshot::capture(bus, &self.dirty_ssbos),
+        };
         let has_dirty_ssbos_geom = geom_epochs.has_dirty_ssbos;
         let (mut kind, resident_ib, cached_max_index, mut vertex_end) =
             resolve_worker_draw_kind_cached(

@@ -44,10 +44,17 @@ const fn chunk_bloom_bit(chunk: u64) -> usize {
 pub(super) struct PhysChunkIndex<K: Copy + Eq> {
     bloom: [u64; CHUNK_INDEX_BLOOM_WORDS],
     bloom_counts: Box<[u32; CHUNK_INDEX_BLOOM_BITS]>,
+    /// 256-bit ref-counted bloom matching [`phys_mask_for_ranges`] for 4-instruction O(1)
+    /// fast-reject of disjoint queries before walking `sorted_pa_len`.
+    mask_bloom: [u64; PHYS_MASK_WORDS],
+    mask_bloom_counts: Box<[u32; 256]>,
     min_pa: u64,
     max_pa: u64,
     chunks: crate::resident_surfaces::FxHashMap<u64, Vec<K>>,
-    wide: Vec<K>,
+    /// Wide entries stored with their `[min_pa, max_pa)` bounds (`(0, u64::MAX)` when empty-ranged).
+    wide: Vec<(K, u64, u64)>,
+    wide_min_pa: u64,
+    wide_max_pa: u64,
     insert_gen: u64,
 }
 
@@ -64,10 +71,14 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
         Self {
             bloom: [0; CHUNK_INDEX_BLOOM_WORDS],
             bloom_counts: Box::new([0_u32; CHUNK_INDEX_BLOOM_BITS]),
+            mask_bloom: [0; PHYS_MASK_WORDS],
+            mask_bloom_counts: Box::new([0_u32; 256]),
             min_pa: u64::MAX,
             max_pa: 0,
             chunks: crate::resident_surfaces::FxHashMap::default(),
             wide: Vec::new(),
+            wide_min_pa: u64::MAX,
+            wide_max_pa: 0,
             insert_gen: 0,
         }
     }
@@ -85,8 +96,12 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
         self.wide.clear();
         self.bloom = [0; CHUNK_INDEX_BLOOM_WORDS];
         self.bloom_counts.fill(0);
+        self.mask_bloom = [0; PHYS_MASK_WORDS];
+        self.mask_bloom_counts.fill(0);
         self.min_pa = u64::MAX;
         self.max_pa = 0;
+        self.wide_min_pa = u64::MAX;
+        self.wide_max_pa = 0;
         self.insert_gen = self.insert_gen.wrapping_add(1);
     }
 
@@ -104,6 +119,15 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
                     && let Some(word) = self.bloom.get_mut(bit >> 6)
                 {
                     *word |= 1_u64 << (bit & 63);
+                }
+                *cnt = cnt.saturating_add(1);
+            }
+            let mbit = usize::try_from((chunk ^ (chunk >> 9)) & 255).unwrap_or(0);
+            if let Some(cnt) = self.mask_bloom_counts.get_mut(mbit) {
+                if *cnt == 0
+                    && let Some(word) = self.mask_bloom.get_mut(mbit >> 6)
+                {
+                    *word |= 1_u64 << (mbit & 63);
                 }
                 *cnt = cnt.saturating_add(1);
             }
@@ -129,14 +153,38 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
                     *word &= !(1_u64 << (bit & 63));
                 }
             }
+            let mbit = usize::try_from((chunk ^ (chunk >> 9)) & 255).unwrap_or(0);
+            if let Some(cnt) = self.mask_bloom_counts.get_mut(mbit) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0
+                    && let Some(word) = self.mask_bloom.get_mut(mbit >> 6)
+                {
+                    *word &= !(1_u64 << (mbit & 63));
+                }
+            }
         }
     }
 
     /// Removes `key` from `wide`.
     pub(super) fn remove_wide(&mut self, key: K) {
-        if let Some(pos) = self.wide.iter().position(|&k| k == key) {
+        if let Some(pos) = self.wide.iter().position(|&(k, _, _)| k == key) {
             let _ = self.wide.swap_remove(pos);
+            if self.wide.is_empty() {
+                self.wide_min_pa = u64::MAX;
+                self.wide_max_pa = 0;
+            }
         }
+    }
+
+    fn push_wide(&mut self, key: K, wmin: u64, wmax: u64) {
+        if let Some(existing) = self.wide.iter_mut().find(|(k, _, _)| *k == key) {
+            existing.1 = existing.1.min(wmin);
+            existing.2 = existing.2.max(wmax);
+        } else {
+            self.wide.push((key, wmin, wmax));
+        }
+        self.wide_min_pa = self.wide_min_pa.min(wmin);
+        self.wide_max_pa = self.wide_max_pa.max(wmax);
     }
 
     /// Inserts `key` covering `ranges`. Returns `true` if placed in `wide` (`0` chunks or
@@ -144,24 +192,31 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
     pub(super) fn insert_ranges(&mut self, key: K, ranges: &[(u64, u64)]) -> bool {
         self.insert_gen = self.insert_gen.wrapping_add(1);
         let mut total_chunks = 0_u64;
+        let mut rmin = u64::MAX;
+        let mut rmax = 0_u64;
+        let mut exceed_wide = false;
         for &(pa, len) in ranges {
             if len == 0 {
                 continue;
             }
-            let c0 = pa >> CHUNK_SHIFT;
-            let c1 = pa.saturating_add(len).saturating_sub(1) >> CHUNK_SHIFT;
-            total_chunks = total_chunks.saturating_add(c1.saturating_sub(c0).saturating_add(1));
-            if total_chunks > CHUNK_INDEX_MAX_CHUNKS_PER_ENTRY {
-                if !self.wide.contains(&key) {
-                    self.wide.push(key);
+            let end = pa.saturating_add(len);
+            rmin = rmin.min(pa);
+            rmax = rmax.max(end);
+            if !exceed_wide {
+                let c0 = pa >> CHUNK_SHIFT;
+                let c1 = end.saturating_sub(1) >> CHUNK_SHIFT;
+                total_chunks = total_chunks.saturating_add(c1.saturating_sub(c0).saturating_add(1));
+                if total_chunks > CHUNK_INDEX_MAX_CHUNKS_PER_ENTRY {
+                    exceed_wide = true;
                 }
-                return true;
             }
         }
+        if exceed_wide {
+            self.push_wide(key, rmin, rmax);
+            return true;
+        }
         if total_chunks == 0 {
-            if !self.wide.contains(&key) {
-                self.wide.push(key);
-            }
+            self.push_wide(key, 0, u64::MAX);
             return true;
         }
         for &(pa, len) in ranges {
@@ -207,7 +262,8 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
     }
 
     /// Collects candidate keys (possibly with duplicates; caller sorts/dedups) that may overlap
-    /// `sorted_pa_len`. Always includes `wide`.
+    /// `sorted_pa_len`, fast-rejecting both disjoint `wide` entries and disjoint `chunks` via the
+    /// 256-bit `mask_bloom`.
     pub(super) fn collect_candidates(
         &self,
         sorted_pa_len: &[(u64, u64)],
@@ -215,10 +271,16 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
         out: &mut Vec<K>,
     ) {
         out.clear();
-        if !self.wide.is_empty() {
-            out.extend_from_slice(&self.wide);
+        if !self.wide.is_empty() && mask.1 > self.wide_min_pa && self.wide_max_pa > mask.0 {
+            for &(key, wmin, wmax) in &self.wide {
+                if mask.1 > wmin && wmax > mask.0 {
+                    out.push(key);
+                }
+            }
         }
-        if self.chunks.is_empty() || mask.1 <= self.min_pa || self.max_pa <= mask.0 {
+        if self.chunks.is_empty()
+            || !phys_masks_overlap((self.min_pa, self.max_pa, self.mask_bloom), mask)
+        {
             return;
         }
         for &(pa, len) in sorted_pa_len {

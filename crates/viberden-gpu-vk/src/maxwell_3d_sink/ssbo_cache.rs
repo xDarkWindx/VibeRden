@@ -839,9 +839,9 @@ impl SsboHotPage {
     }
 }
 
-const HOT_DIFF_STACK_CAP: usize = 16;
+const HOT_DIFF_STACK_CAP: usize = 32;
 
-/// Stack-backed batch of up to 16 [`HotPageDiffItem`]s that spills to a `Vec` only for larger
+/// Stack-backed batch of up to 32 [`HotPageDiffItem`]s that spills to a `Vec` only for larger
 /// refreshes, avoiding per-call heap allocation on selective same-submit hot-page checks.
 struct HotDiffBatch<'a> {
     stack: [HotPageDiffItem<'a>; HOT_DIFF_STACK_CAP],
@@ -1766,6 +1766,30 @@ impl SsboContentEntry {
         self.hot_checked_count = 0;
     }
 
+    /// Returns `true` when no hot page in `self` overlaps any currently dirty resident surface,
+    /// refining 512 KiB `ChunkBloom` false positives with one stack-batched exact interval lookup.
+    #[inline]
+    fn hot_pages_disjoint_from_surfaces(&self, s: &DirtySurfaceIndex) -> bool {
+        if !s.may_overlap_pa_bounds(self.hot_phys_min, self.hot_phys_max) {
+            return true;
+        }
+        if self.hot_pages.len() > 128 {
+            return false;
+        }
+        let mut cands = [(0_u64, 0_u64); 128];
+        let mut n = 0_usize;
+        for hp in &self.hot_pages {
+            let len = hp.len as u64;
+            if len > 0
+                && s.may_overlap_pa_bounds(hp.phys_addr, hp.phys_addr.saturating_add(len))
+            {
+                cands[n] = (hp.phys_addr, len);
+                n += 1;
+            }
+        }
+        n == 0 || !s.overlaps(&cands[..n])
+    }
+
     #[inline]
     fn recount_hot_checked(&mut self) {
         if self.hot_checked_count_seq == 0 {
@@ -2618,15 +2642,7 @@ impl SsboContentCache {
                 && s.generation() != e.hot_surfaces_checked_gen
             {
                 let cur_surf_gen = s.generation();
-                let disjoint = !s.may_overlap_pa_bounds(e.hot_phys_min, e.hot_phys_max)
-                    || (e.hot_pages.len() <= 128
-                        && !e.hot_pages.iter().any(|hp| {
-                            s.may_overlap_pa_bounds(
-                                hp.phys_addr,
-                                hp.phys_addr.saturating_add(hp.len as u64),
-                            )
-                        }));
-                if disjoint {
+                if e.hot_pages_disjoint_from_surfaces(s) {
                     e.hot_surfaces_checked_gen = cur_surf_gen;
                     false
                 } else {
@@ -2655,9 +2671,7 @@ impl SsboContentCache {
             .is_some_and(|g| g != cur_land_gen)
         {
             entry.hot_written_covered_land_gen = None;
-            entry.hot_checked_submit_seq = 0;
-            entry.hot_checked_count_seq = 0;
-            entry.hot_checked_count = 0;
+            entry.reset_all_hot_checked(0);
             entry.hot_regions_submit_seq = 0;
         }
         let was_checked = !entry.hot_overlaps(asked)
@@ -3632,15 +3646,7 @@ impl SsboContentCache {
             && s.generation() != entry.hot_surfaces_checked_gen
         {
             let cur_surf_gen = s.generation();
-            let disjoint = !s.may_overlap_pa_bounds(entry.hot_phys_min, entry.hot_phys_max)
-                || (entry.hot_pages.len() <= 128
-                    && !entry.hot_pages.iter().any(|hp| {
-                        s.may_overlap_pa_bounds(
-                            hp.phys_addr,
-                            hp.phys_addr.saturating_add(hp.len as u64),
-                        )
-                    }));
-            if disjoint {
+            if entry.hot_pages_disjoint_from_surfaces(s) {
                 entry.hot_surfaces_checked_gen = cur_surf_gen;
             } else {
                 return true;
@@ -4430,24 +4436,19 @@ impl SsboContentCache {
                 .hot_written_covered_land_gen
                 .is_some_and(|g| g != cur_dirty_ssbo_land_gen)
             {
-                DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
-                DRAW_SSBO_HOT_CAUSES[0].fetch_add(1, Ordering::Relaxed);
-                return None;
+                // An SSBO landing completed since we last marked GPU-written-covered hot pages:
+                // reset per-submit/per-page checked state in O(hot_pages) so the inline path below
+                // re-classifies and diffs `asked` without falling back to `fetch_draw_ssbos_recorded`.
+                entry.hot_written_covered_land_gen = None;
+                entry.reset_all_hot_checked(0);
+                entry.hot_regions_submit_seq = 0;
             }
             let surf_ok = dirty_surfaces.is_none_or(|s| {
                 let g = s.generation();
                 if g == entry.hot_surfaces_checked_gen {
                     return true;
                 }
-                let disjoint = !s.may_overlap_pa_bounds(entry.hot_phys_min, entry.hot_phys_max)
-                    || (entry.hot_pages.len() <= 128
-                        && !entry.hot_pages.iter().any(|hp| {
-                            s.may_overlap_pa_bounds(
-                                hp.phys_addr,
-                                hp.phys_addr.saturating_add(hp.len as u64),
-                            )
-                        }));
-                if disjoint {
+                if entry.hot_pages_disjoint_from_surfaces(s) {
                     entry.hot_surfaces_checked_gen = g;
                     true
                 } else {
@@ -4482,15 +4483,33 @@ impl SsboContentCache {
                 if !surf_ok
                     && let Some(s) = dirty_surfaces
                 {
-                    let asked_surf_hit =
-                        entry.hot_va_overlap_slice(&asked).iter().any(|&(_, _, hp_idx)| {
-                            entry.hot_pages.get(hp_idx).is_none_or(|hp| {
-                                s.may_overlap_pa_bounds(
-                                    hp.phys_addr,
-                                    hp.phys_addr.saturating_add(hp.len as u64),
-                                )
-                            })
-                        });
+                    let mut surf_cands = [(0_u64, 0_u64); HOT_DIFF_STACK_CAP];
+                    let mut surf_n = 0_usize;
+                    let mut asked_surf_hit = false;
+                    for &(_, _, hp_idx) in entry.hot_va_overlap_slice(&asked) {
+                        let Some(hp) = entry.hot_pages.get(hp_idx) else {
+                            asked_surf_hit = true;
+                            break;
+                        };
+                        let len = hp.len as u64;
+                        if len > 0
+                            && s.may_overlap_pa_bounds(
+                                hp.phys_addr,
+                                hp.phys_addr.saturating_add(len),
+                            )
+                        {
+                            if surf_n < HOT_DIFF_STACK_CAP {
+                                surf_cands[surf_n] = (hp.phys_addr, len);
+                                surf_n += 1;
+                            } else if s.overlaps(&[(hp.phys_addr, len)]) {
+                                asked_surf_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !asked_surf_hit && surf_n > 0 && s.overlaps(&surf_cands[..surf_n]) {
+                        asked_surf_hit = true;
+                    }
                     if asked_surf_hit {
                         DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
                         DRAW_SSBO_HOT_CAUSES[1].fetch_add(1, Ordering::Relaxed);
@@ -4505,7 +4524,7 @@ impl SsboContentCache {
                     entry.hot_global_write_epoch = g;
                 }
             } else {
-                // Inline selective diff for 1..=16 RAM-backed hot pages overlapping `asked`
+                // Inline selective diff for 1..=32 RAM-backed hot pages overlapping `asked`
                 // directly inside the window fast path — rescues 2 MiB region collisions
                 // (`!hot_clean`), new submits (`is_new_submit`), newly touched slices, windows
                 // with unrelated subpage hot entries or GPU-written-covered pages, landed
@@ -4516,6 +4535,8 @@ impl SsboContentCache {
                 let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
                 let mut idxs = [0usize; HOT_DIFF_STACK_CAP];
                 let mut hp_spans = [(0u64, 0u64); HOT_DIFF_STACK_CAP];
+                let mut surf_cands = [(0_u64, 0_u64); HOT_DIFF_STACK_CAP];
+                let mut surf_n = 0_usize;
                 let mut n = 0usize;
                 let mut bail_cause: Option<usize> = None;
                 for &(_, _, hp_idx) in entry.hot_va_overlap_slice(&asked) {
@@ -4525,13 +4546,19 @@ impl SsboContentCache {
                     };
                     if !surf_ok
                         && let Some(s) = dirty_surfaces
+                        && hp.len > 0
                         && s.may_overlap_pa_bounds(
                             hp.phys_addr,
                             hp.phys_addr.saturating_add(hp.len as u64),
                         )
                     {
-                        bail_cause = Some(1);
-                        break;
+                        if surf_n < HOT_DIFF_STACK_CAP {
+                            surf_cands[surf_n] = (hp.phys_addr, hp.len as u64);
+                            surf_n += 1;
+                        } else if s.overlaps(&[(hp.phys_addr, hp.len as u64)]) {
+                            bail_cause = Some(1);
+                            break;
+                        }
                     }
                     if !must_recheck_all_asked && hp.checked_submit_seq == cur_submit_seq {
                         continue;
@@ -4550,6 +4577,12 @@ impl SsboContentCache {
                     idxs[n] = hp_idx;
                     hp_spans[n] = hp.span();
                     n += 1;
+                }
+                if bail_cause.is_none()
+                    && surf_n > 0
+                    && dirty_surfaces.is_some_and(|s| s.overlaps(&surf_cands[..surf_n]))
+                {
+                    bail_cause = Some(1);
                 }
                 if let Some(cause) = bail_cause {
                     DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
@@ -6944,7 +6977,7 @@ impl SsboContentCache {
                 let cur_surf_gen = s.generation();
                 if cur_surf_gen == entry.hot_surfaces_checked_gen {
                     false
-                } else if !s.may_overlap_pa_bounds(entry.hot_phys_min, entry.hot_phys_max) {
+                } else if entry.hot_pages_disjoint_from_surfaces(s) {
                     entry.hot_surfaces_checked_gen = cur_surf_gen;
                     false
                 } else {
@@ -6958,9 +6991,7 @@ impl SsboContentCache {
                 .is_some_and(|g| g != cur_dirty_ssbo_land_gen)
             {
                 entry.hot_written_covered_land_gen = None;
-                entry.hot_checked_submit_seq = 0;
-                entry.hot_checked_count_seq = 0;
-                entry.hot_checked_count = 0;
+                entry.reset_all_hot_checked(0);
                 entry.hot_regions_submit_seq = 0;
             }
             let asked_hot_checked = !hot_overlaps_asked

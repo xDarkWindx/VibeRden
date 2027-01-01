@@ -122,6 +122,9 @@ impl Maxwell3dVkSession {
         self.bound_graphics_pipeline = vk::Pipeline::null();
         self.bound_set0 = None;
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+        self.bound_compute_pipeline = vk::Pipeline::null();
+        self.bound_compute_set0 = None;
+        self.bound_compute_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
         self.bound_viewport = None;
         self.bound_scissor = None;
         self.bound_blend_constants = None;
@@ -208,6 +211,14 @@ impl Maxwell3dVkSession {
         self.bound_graphics_pipeline = vk::Pipeline::null();
         self.bound_set0 = None;
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+        self.reset_bound_compute_state();
+    }
+
+    #[inline]
+    pub(super) fn reset_bound_compute_state(&mut self) {
+        self.bound_compute_pipeline = vk::Pipeline::null();
+        self.bound_compute_set0 = None;
+        self.bound_compute_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
     }
 
     pub(super) fn restore_resident_to_general_if_needed(

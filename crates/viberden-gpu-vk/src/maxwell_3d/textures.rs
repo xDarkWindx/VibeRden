@@ -825,6 +825,9 @@ impl Maxwell3dVkSession {
                             &uploads,
                             &mut transient,
                         )?;
+                        if uploads.iter().any(|u| u.astc_gpu_block_dims.is_some()) {
+                            self.reset_bound_compute_state();
+                        }
                     }
                     uploads.clear();
                     chunk_bytes = 0;
@@ -918,6 +921,9 @@ impl Maxwell3dVkSession {
                         &uploads,
                         &mut transient,
                     )?;
+                    if uploads.iter().any(|u| u.astc_gpu_block_dims.is_some()) {
+                        self.reset_bound_compute_state();
+                    }
                 }
                 let pending_now = std::mem::take(&mut transient.pending_textures);
                 for (k, img) in pending_now {

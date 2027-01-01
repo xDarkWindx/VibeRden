@@ -794,11 +794,11 @@ impl ImageStage {
                     &kept,
                     &[],
                     &target,
-                    &snapshots,
+                    &mut snapshots,
                     &mut work_seqs,
                     bus,
                 )? {
-                    HandedOver::Done => snapshots = self.mirror.list(),
+                    HandedOver::Done => {}
                     HandedOver::Refused(why) => {
                         let surfaces = self.mirror.surfaces(&snapshots);
                         self.cached_land_handle

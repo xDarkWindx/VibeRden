@@ -403,10 +403,15 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(completed);
         }
+        let mut popped_any = false;
         while let Some(batch) =
             (self.in_flight_batches).pop_front_if(|front| front.fence.get() <= completed)
         {
+            popped_any = true;
             self.free_batch(batch);
+        }
+        if popped_any {
+            self.recompute_oldest_in_flight_ubo_ref();
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
@@ -451,17 +456,41 @@ impl Maxwell3dVkSession {
         counted
     }
 
+    #[inline]
+    fn recompute_oldest_in_flight_ubo_ref(&mut self) {
+        self.oldest_in_flight_ubo_ref_abs = self
+            .in_flight_batches
+            .iter()
+            .filter_map(|b| b.ubo_ring_min_ref_abs)
+            .min();
+    }
+
     /// Ensures `self.ubo_ring` has at least `need_bytes` of safe non-overlapping headroom before
     /// overwriting any in-flight batch's referenced bytes, returning `safe_end_abs`.
+    #[inline]
     pub(super) fn ensure_ubo_ring_headroom(&mut self, need_bytes: u64) -> Res<u64> {
+        let ring_size = self.ubo_ring.size_bytes();
+        let head = self.ubo_ring.head_abs();
+        let oldest_in_flight = self.oldest_in_flight_ubo_ref_abs;
+        let cur_batch_min = self.ubo_ring.batch_min_ref_abs();
+        let effective_min = match (oldest_in_flight, cur_batch_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let safe_end = effective_min.map_or(u64::MAX, |m| m.saturating_add(ring_size));
+        if head.saturating_add(need_bytes) <= safe_end {
+            return Ok(safe_end);
+        }
+        self.ensure_ubo_ring_headroom_slow(need_bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_ubo_ring_headroom_slow(&mut self, need_bytes: u64) -> Res<u64> {
         let ring_size = self.ubo_ring.size_bytes();
         loop {
             let head = self.ubo_ring.head_abs();
-            let oldest_in_flight = self
-                .in_flight_batches
-                .iter()
-                .filter_map(|b| b.ubo_ring_min_ref_abs)
-                .min();
+            let oldest_in_flight = self.oldest_in_flight_ubo_ref_abs;
             let cur_batch_min = self.ubo_ring.batch_min_ref_abs();
             let effective_min = match (oldest_in_flight, cur_batch_min) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -631,6 +660,7 @@ impl Maxwell3dVkSession {
         while let Some(batch) = self.in_flight_batches.pop_front() {
             self.free_batch(batch);
         }
+        self.oldest_in_flight_ubo_ref_abs = None;
         self.recycle_stale_eager_readbacks(u64::MAX);
         self.flush_gpu_prof_timestamps();
         Ok(())
@@ -1000,6 +1030,12 @@ impl Maxwell3dVkSession {
         let retired_persistent_pools = std::mem::take(&mut self.pending_retired_persistent_pools);
         self.batch_retained_pipelines.clear();
         self.pending_ops = 0;
+        if let Some(m) = ubo_ring_min_ref_abs {
+            self.oldest_in_flight_ubo_ref_abs = Some(
+                self.oldest_in_flight_ubo_ref_abs
+                    .map_or(m, |cur| cur.min(m)),
+            );
+        }
         self.in_flight_batches.push_back(InFlightBatch {
             cb,
             upload_cb,

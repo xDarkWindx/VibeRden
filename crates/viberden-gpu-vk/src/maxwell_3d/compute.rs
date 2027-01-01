@@ -36,12 +36,12 @@ use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::{VkBackendError as E, VkHeadlessContext};
 
-const COMPUTE_SET0_L0_SLOTS: usize = 32;
+const COMPUTE_SET0_L0_SLOTS: usize = 64;
 const COMPUTE_SET0_L0_MASK: usize = COMPUTE_SET0_L0_SLOTS - 1;
 const COMPUTE_SET0_L0_WAYS: usize = 4;
 const COMPUTE_SET0_L0_MAX_UBOS: usize = 8;
 const COMPUTE_SET0_L0_MAX_SSBOS: usize = 8;
-const COMPUTE_SET0_L0_MAX_IMGS: usize = 4;
+const COMPUTE_SET0_L0_MAX_IMGS: usize = 8;
 const COMPUTE_SET0_L0_MAX_SIMGS: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -91,7 +91,7 @@ impl Default for ComputeSet0L0Cache {
 impl ComputeSet0L0Cache {
     #[inline]
     const fn slot(layout_raw: u64) -> usize {
-        ((layout_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize) & COMPUTE_SET0_L0_MASK
+        ((layout_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize) & COMPUTE_SET0_L0_MASK
     }
 
     #[inline]
@@ -1228,7 +1228,7 @@ impl Maxwell3dVkSession {
                     }
                 }
             }
-            if ubo_descs.len() > 1 {
+            if ubo_descs.len() > 1 && ubo_descs.windows(2).any(|w| w[0].0 > w[1].0) {
                 ubo_descs.sort_unstable_by_key(|&(b, ..)| b);
             }
             if use_dynamic_ubos {

@@ -10,8 +10,36 @@
 //! `Vibeden/src/video_core/gpu_written_list_indirect_front.h`.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+#[derive(Default)]
+struct U64MixHasher(u64);
+
+impl Hasher for U64MixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (i ^ (i >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+}
+
+type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<U64MixHasher>>;
 
 use viberden_hw_spec::maxwell::MaxwellEngineClass;
 
@@ -241,7 +269,7 @@ pub struct ListSlotTable {
     /// Fast-path count of active QMD addresses holding a slot in `qmd_holds`.
     qmd_hold_count: AtomicU32,
     /// Maps 256-byte-aligned QMD GPU VA -> held slot index on `GPUBack`.
-    qmd_holds: Mutex<HashMap<u64, u32>>,
+    qmd_holds: Mutex<FastU64Map<u32>>,
     pub carried_compute: AtomicU64,
     pub carried_draw: AtomicU64,
     pub refused_dry_run: AtomicU64,
@@ -281,7 +309,7 @@ impl ListSlotTable {
             is_used: AtomicBool::new(false),
             cursor: AtomicU32::new(0),
             qmd_hold_count: AtomicU32::new(0),
-            qmd_holds: Mutex::new(HashMap::new()),
+            qmd_holds: Mutex::new(FastU64Map::default()),
             carried_compute: AtomicU64::new(0),
             carried_draw: AtomicU64::new(0),
             refused_dry_run: AtomicU64::new(0),

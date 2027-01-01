@@ -12919,6 +12919,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             }
             ca_not_owed_gen = s.ca_not_owed_gen;
             ca_clean_gen = s.ca_clean_gen;
+            let has_rep = rep_min < rep_max;
             let mut all_done = true;
             for i in 0..n_check {
                 let Some(f_arc) = found[i].as_ref() else {
@@ -12930,16 +12931,13 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 let id = f.id;
                 let end_pa = f.phys.saturating_add(u64::from(f.read));
                 let rep_iw_clear = f.read == 0
-                    || (!(f.phys < rep_max && rep_min < end_pa)
+                    || ((!has_rep || !(f.phys < rep_max && rep_min < end_pa))
                         && iw_snap
                             .is_none_or(|snap| !snap.may_overlap_range(f.phys, u64::from(f.read))));
                 if rep_iw_clear {
-                    let slot = if id != 0 {
-                        (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize
-                    } else {
-                        0
-                    };
+                    let mut slot = 0usize;
                     if id != 0 {
+                        slot = (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
                         let e = s.ca_verified[slot];
                         if e.0 == id && e.1 == f.phys && e.2 == f.writes {
                             if e.4 == ca_clean_gen {

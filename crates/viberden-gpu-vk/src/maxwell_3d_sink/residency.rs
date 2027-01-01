@@ -174,10 +174,9 @@ impl ImageStage {
                         handed_over = handed_over.saturating_add(1);
                         // Earlier keys in `clean_now` were checked before this hand-over.
                         clean_now.clear();
-                        *snapshots = self.mirror.list();
-                        // `try_hand_over` recorded all touched physical ranges in
-                        // `self.mirror.changes()`, so keep `pre_land_clean_keys` warm and force
-                        // per-key `any_since` checks instead of wiping the whole table.
+                        // `try_hand_over` refreshed `*snapshots` and recorded all touched physical
+                        // ranges in `self.mirror.changes()`, so keep `pre_land_clean_keys` warm
+                        // and force per-key `any_since` checks instead of wiping the whole table.
                         cur_mirror_epoch = self.effective_mirror_epoch();
                         cache_base_valid = !is_verify
                             && cur_mirror_epoch != 0

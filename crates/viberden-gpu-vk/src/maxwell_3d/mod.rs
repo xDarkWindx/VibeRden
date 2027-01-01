@@ -753,6 +753,10 @@ pub struct Maxwell3dVkSession {
     /// Uses the device, so it ends before that goes.
     shaders_ahead: Option<ShadersAhead>,
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
+    /// Cached `in_flight_batches.iter().filter_map(|b| b.ubo_ring_min_ref_abs).min()` so
+    /// `ensure_ubo_ring_headroom` stays O(1) across 5M+ draws/dispatches instead of striding
+    /// across `InFlightBatch` structs on every draw.
+    oldest_in_flight_ubo_ref_abs: Option<u64>,
     free_cbs: Vec<vk::CommandBuffer>,
     free_desc_pools: Vec<vk::DescriptorPool>,
     free_persistent_desc_pools: Vec<vk::DescriptorPool>,
@@ -1060,6 +1064,7 @@ impl Maxwell3dVkSession {
             clock_hold,
             shaders_ahead: None,
             in_flight_batches: std::collections::VecDeque::new(),
+            oldest_in_flight_ubo_ref_abs: None,
             free_cbs: Vec::new(),
             free_desc_pools: Vec::new(),
             free_persistent_desc_pools: Vec::new(),
@@ -1419,6 +1424,7 @@ impl Maxwell3dVkSession {
         }
         std::mem::take(&mut self.upload_arena).destroy(ctx);
         std::mem::take(&mut self.ubo_ring).destroy(ctx);
+        self.oldest_in_flight_ubo_ref_abs = None;
         for batch in self.in_flight_batches.drain(..) {
             batch.transient.destroy(ctx);
             if let Some(pool) = batch.desc_pool

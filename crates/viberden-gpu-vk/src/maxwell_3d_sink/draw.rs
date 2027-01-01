@@ -5512,6 +5512,9 @@ impl ImageStage {
                         RT_MISS_CLEAN_MIRROR_UPD.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                // Drop the local `SurfaceList` clone before mutating `self.mirror` so `SharedList`
+                // updates chunks in-place (`Arc::strong_count == 1`) with zero CoW chunk clones.
+                drop(snapshots);
                 let optimistic_sync = if added_snaps.is_empty() {
                     None
                 } else if newly_dirty_producers.is_empty() {

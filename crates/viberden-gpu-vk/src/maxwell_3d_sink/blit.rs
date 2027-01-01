@@ -539,6 +539,9 @@ impl ImageStage {
                 }
             }
         }
+        // From here on only the part of the surfaces that their images show counts.
+        let src_surface = shown_by(op.src, &src_key);
+        let dst_surface = shown_by(op.dst, &dst_key);
         self.perf.rblit_image_path.fetch_add(1, Ordering::Relaxed);
         let dst_full_overwrite = dst_offsets[0].x == 0
             && dst_offsets[0].y == 0
@@ -655,19 +658,14 @@ impl ImageStage {
             }
             return Ok(false);
         }
-        let packing = |surface: &Fermi2dSurface, key: &ResidentSurfaceKey, bpp_bytes| {
-            let mut s = *surface;
-            s.width = key.width;
-            s.height = key.height;
-            ResidentSurfacePackingMeta::Fermi2d {
-                surface: s,
-                bpp_bytes,
-            }
+        let src_packing = ResidentSurfacePackingMeta::Fermi2d {
+            surface: src_surface,
+            bpp_bytes: src_bpp,
         };
-        let (src_packing, dst_packing) = (
-            packing(&op.src, &src_key, src_bpp),
-            packing(&op.dst, &dst_key, dst_bpp),
-        );
+        let dst_packing = ResidentSurfacePackingMeta::Fermi2d {
+            surface: dst_surface,
+            bpp_bytes: dst_bpp,
+        };
         let target_keys = [
             NextSurface {
                 key: &src_key,
@@ -710,7 +708,7 @@ impl ImageStage {
             (src_region_write_epoch, src_page_stamps) =
                 watch_before_read(&[(op.src.address, ByteLen::new(src_footprint))], bus);
             Some(read_fermi2d_surface_layer_with_gob_swap(
-                &op.src,
+                &src_surface,
                 src_bpp,
                 self.config.turing_gob_swap,
                 bus,
@@ -747,7 +745,7 @@ impl ImageStage {
                 (dst_region_write_epoch, dst_page_stamps) =
                     watch_before_read(&[(op.dst.address, ByteLen::new(dst_footprint))], bus);
                 Some(read_fermi2d_surface_layer_with_gob_swap(
-                    &op.dst,
+                    &dst_surface,
                     dst_bpp,
                     self.config.turing_gob_swap,
                     bus,
@@ -815,20 +813,14 @@ impl ImageStage {
             })
         };
         let src_packing_meta = if src_is_depth_copy {
-            fermi2d_to_z32_meta(&op.src, src_footprint)?
+            fermi2d_to_z32_meta(&src_surface, src_footprint)?
         } else {
-            ResidentSurfacePackingMeta::Fermi2d {
-                surface: op.src,
-                bpp_bytes: src_bpp,
-            }
+            src_packing
         };
         let dst_packing_meta = if dst_is_depth_copy {
-            fermi2d_to_z32_meta(&op.dst, dst_footprint)?
+            fermi2d_to_z32_meta(&dst_surface, dst_footprint)?
         } else {
-            ResidentSurfacePackingMeta::Fermi2d {
-                surface: op.dst,
-                bpp_bytes: dst_bpp,
-            }
+            dst_packing
         };
         let mut req = Box::new(WorkerResidentBlit2dReq {
             target,
@@ -1179,6 +1171,14 @@ impl ImageStage {
     }
 }
 
+/// The part of `surface` that the image of `key` shows. An image leaves out the columns that only
+/// pad the surface, and its rows would go to the wrong places with the width of the whole.
+const fn shown_by(mut surface: Fermi2dSurface, key: &ResidentSurfaceKey) -> Fermi2dSurface {
+    surface.width = key.width;
+    surface.height = key.height;
+    surface
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1416,5 +1416,92 @@ mod tests {
         assert!(cache.contains_content_id(entry_base, bytes.content_id));
         assert!(!cache.contains_content_id(entry_base, bytes.content_id.wrapping_add(1)));
         assert!(!cache.contains_content_id(entry_base.saturating_add(0x1000), bytes.content_id));
+    }
+
+    /// Memory of a single surface at address zero.
+    struct SurfaceBus(Vec<u8>);
+
+    impl viberden_gpu_core::maxwell::GpuMemoryReader for SurfaceBus {
+        fn read_gpu(&mut self, at: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            let at = usize::try_from(at.get()).unwrap();
+            dst.copy_from_slice(&self.0[at..at + dst.len()]);
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for SurfaceBus {
+        fn write_gpu(&mut self, _at: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn an_image_without_the_padding_of_its_surface_keeps_every_row_in_place() {
+        // Both widths fill two GOBs of 64 bytes, so the bytes of the surface lie the same.
+        let (padded, shown, height) = (20_u32, 17_u32, 16_u32);
+        let surface = Fermi2dSurface {
+            layout: Fermi2dSurfaceLayout::BlockLinear {
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            ..linear_surface(0, padded, height, 0)
+        };
+        let key = ResidentSurfaceKey {
+            phys_ranges: Arc::from([(0, 2048)]),
+            width: shown,
+            height,
+            depth: 1,
+            is_3d: false,
+            array_layers: 1,
+            bpp_bytes: 4,
+            layout: crate::resident_surfaces::ResidentSurfaceLayout::BlockLinear {
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            sample_count: crate::maxwell_3d_state::Maxwell3dSampleCount::S1,
+            is_depth_stencil: false,
+            canonical_format: vk::Format::R8G8B8A8_UNORM,
+            zeta_guest_format: None,
+        };
+        let mut bus = SurfaceBus((0..=250).cycle().take(2048).collect());
+        let mut read = |surface: &Fermi2dSurface| {
+            read_fermi2d_surface_layer_with_gob_swap(surface, 4, false, &mut bus).unwrap()
+        };
+        let whole = read(&surface);
+        let of_image = read(&shown_by(surface, &key));
+        for y in 0..height as usize {
+            let (wide, narrow) = (padded as usize * 4, shown as usize * 4);
+            assert_eq!(of_image[y * narrow..][..narrow], whole[y * wide..][..narrow], "row {y}");
+        }
+        assert_eq!(of_image.len(), (shown * height * 4) as usize);
+
+        let back = crate::maxwell_3d::DirtySurfaceReadback {
+            packing_meta: ResidentSurfacePackingMeta::Fermi2d {
+                surface: shown_by(surface, &key),
+                bpp_bytes: 4,
+            },
+            key,
+            owned_rows: None,
+            image_id: 1,
+            producer_gen: 1,
+            color_or_depth_bytes: of_image,
+            stencil_bytes: None,
+            origin: crate::resident_surfaces::SurfaceOrigin::Blit2d,
+        };
+        let packed = super::super::surface_io::pack_dirty_surface_for_guest(&back, false).unwrap();
+        let mut bus = SurfaceBus(packed.into_owned());
+        let again = read_fermi2d_surface_layer_with_gob_swap(
+            &shown_by(surface, &back.key),
+            4,
+            false,
+            &mut bus,
+        );
+        assert_eq!(again.unwrap(), back.color_or_depth_bytes);
     }
 }

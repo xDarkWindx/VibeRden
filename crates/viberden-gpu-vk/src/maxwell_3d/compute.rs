@@ -421,6 +421,33 @@ impl DispatchObjects {
         }
     }
 
+    /// Merges all tracked transient objects into `dst` without stack-moving `DrawTransient` on the
+    /// dominant zero-transient resident compute dispatch path.
+    fn merge_into(&mut self, dst: &mut DrawTransient) {
+        dst.merge_from(&mut self.transient);
+        if (self.ssbos.len()
+            | self.storage_images.len()
+            | self.sampled_images.len()
+            | self.texel_buffers.len())
+            == 0
+            && self.descriptors == vk::DescriptorPool::null()
+        {
+            return;
+        }
+        dst.compute_ssbo_bufs
+            .extend(self.ssbos.drain(..).map(|(_, buffer, ..)| buffer));
+        dst.compute_transient_images
+            .extend(self.storage_images.drain(..));
+        dst.compute_transient_images
+            .extend(self.sampled_images.drain(..));
+        dst.compute_texel_buffers
+            .extend(self.texel_buffers.drain(..));
+        if self.descriptors != vk::DescriptorPool::null() {
+            dst.extra_desc_pools
+                .push(std::mem::replace(&mut self.descriptors, vk::DescriptorPool::null()));
+        }
+    }
+
     /// Everything, for the end of the batch.
     fn into_transient(self) -> DrawTransient {
         let mut transient = self.transient;
@@ -489,6 +516,19 @@ impl Maxwell3dVkSession {
         &mut self,
         req: &ResidentComputeReq,
     ) -> Res<ResidentComputeOutput> {
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            Arc::clone(dev)
+        };
+        self.execute_resident_compute_dispatch_with_dev(&dev, req)
+    }
+
+    pub(crate) fn execute_resident_compute_dispatch_with_dev(
+        &mut self,
+        dev: &ash::Device,
+        req: &ResidentComputeReq,
+    ) -> Res<ResidentComputeOutput> {
         if !req.evict_texture_content_ids.is_empty() {
             let mut retired_textures = Vec::new();
             self.evict_resident_textures_by_content_ids(
@@ -503,7 +543,7 @@ impl Maxwell3dVkSession {
         let mut scratch = std::mem::take(&mut self.resident_compute_scratch);
         scratch.clear();
         let mut objects = DispatchObjects::empty();
-        let output = self.run_resident_compute_dispatch(req, &mut objects, &mut scratch);
+        let output = self.run_resident_compute_dispatch(dev, req, &mut objects, &mut scratch);
         scratch.clear();
         self.resident_compute_scratch = scratch;
         if output.is_err() {
@@ -522,6 +562,7 @@ impl Maxwell3dVkSession {
     )]
     fn run_resident_compute_dispatch(
         &mut self,
+        dev: &ash::Device,
         req: &ResidentComputeReq,
         objects: &mut DispatchObjects,
         scratch: &mut ResidentComputeScratch,
@@ -1095,8 +1136,8 @@ impl Maxwell3dVkSession {
         let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
         let min_ubo_align = self.device_limits.effective_ubo_offset_align();
         let ubo_ring_align = min_ubo_align.max(min_ssbo_align);
-        let ubo_ring_safe_end = if req.ubos.is_empty() {
-            u64::MAX
+        let (ubo_ring_safe_end, ubo_static_safe_end) = if req.ubos.is_empty() {
+            (u64::MAX, u64::MAX)
         } else {
             self.ensure_ubo_ring_headroom(1024 * 1024)?
         };
@@ -1133,6 +1174,7 @@ impl Maxwell3dVkSession {
                                     *cbuf_id,
                                     slen,
                                     self.ubo_ring.head_abs(),
+                                    self.ubo_ring.static_head_abs(),
                                 ) {
                                     Ok((off, pos_abs)) => {
                                         let buf = self.ubo_ring.vk_buffer();
@@ -1143,16 +1185,34 @@ impl Maxwell3dVkSession {
                                         }
                                         None
                                     }
-                                    Err(set_idx) => Some((set_idx, slen)),
+                                    Err((set_idx, promote_static)) => {
+                                        Some((set_idx, slen, promote_static))
+                                    }
                                 }
                             } else {
                                 None
                             };
-                            let (vk_buf, offset) = if let Some((buf, off, pos_abs)) = self
-                                .ubo_ring
-                                .stage_ubo(ctx, src, ubo_ring_align, ubo_ring_safe_end)
-                            {
-                                if let Some((set_idx, slen)) = miss_set {
+                            let staged = if miss_set.is_some_and(|(_, _, promote)| promote) {
+                                self.ubo_ring
+                                    .stage_static_ubo(ctx, src, ubo_ring_align, ubo_static_safe_end)
+                                    .or_else(|| {
+                                        self.ubo_ring.stage_ubo(
+                                            ctx,
+                                            src,
+                                            ubo_ring_align,
+                                            ubo_ring_safe_end,
+                                        )
+                                    })
+                            } else {
+                                self.ubo_ring.stage_ubo(
+                                    ctx,
+                                    src,
+                                    ubo_ring_align,
+                                    ubo_ring_safe_end,
+                                )
+                            };
+                            let (vk_buf, offset) = if let Some((buf, off, pos_abs)) = staged {
+                                if let Some((set_idx, slen, _)) = miss_set {
                                     self.uniform_keep_cache
                                         .insert_at_set_after_miss_for_binding(
                                             binding_idx,
@@ -2209,11 +2269,8 @@ impl Maxwell3dVkSession {
 
         let cb = self.acquire_batched_command_buffer()?;
         if self.active_render_pass.is_some() {
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
-            let dev = dev.clone();
             super::resident_draw::record_rp_end_cause(6);
-            self.end_active_render_pass(&dev, cb);
+            self.end_active_render_pass(dev, cb);
         }
         let prof_haz_mask: u32;
         {
@@ -2277,10 +2334,7 @@ impl Maxwell3dVkSession {
                 | (u32::from(haz_ssbo) << 6);
             let cp_hazard = prof_haz_mask != 0;
             if cp_hazard {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (_, dev) = dev_handles(ctx)?;
-                let dev = dev.clone();
-                self.flush_pending_cp_barriers(&dev, cb);
+                self.flush_pending_cp_barriers(dev, cb);
             }
             if self.list_slots.has_direct_indexed() {
                 for &(_, id, _, _) in resident_writable_ssbos.iter() {
@@ -2897,8 +2951,7 @@ impl Maxwell3dVkSession {
             }
             let newly_dirty_surfaces =
                 self.note_written_images(&req.storage_images, resident_storage_views);
-            let mut used = std::mem::replace(objects, DispatchObjects::empty()).into_transient();
-            self.pending_transient.merge_from(&mut used);
+            objects.merge_into(&mut self.pending_transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
             self.resident_ssbos.ask_early_copies(&req.early_copies);
             if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS

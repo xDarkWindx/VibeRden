@@ -408,22 +408,74 @@ pub(super) struct PreparedComputeData {
     pub(super) timers_enabled: bool,
 }
 
+/// Per-preamble L0 memo of up to 8 RO SSBO bindings resolved from immutable `cbuf_id`s.
+#[derive(Clone, Copy)]
+pub(super) struct DrawRoSsboL0Entry {
+    stage: ShaderStage,
+    binding: u32,
+    src_stage: ShaderStage,
+    src_slot: u32,
+    src_cbuf_idx: u8,
+    src_cbuf_id: u64,
+    is_null: bool,
+    slab_slot: usize,
+    content_id: u64,
+    aligned_base: u64,
+    rel_off: usize,
+    byte_len: usize,
+    min_aligned: u64,
+}
+
+impl DrawRoSsboL0Entry {
+    const EMPTY: Self = Self {
+        stage: ShaderStage::Vertex,
+        binding: 0,
+        src_stage: ShaderStage::Vertex,
+        src_slot: 0,
+        src_cbuf_idx: 0,
+        src_cbuf_id: 0,
+        is_null: false,
+        slab_slot: 0,
+        content_id: 0,
+        aligned_base: 0,
+        rel_off: 0,
+        byte_len: 0,
+        min_aligned: 0,
+    };
+}
+
+pub(super) const DRAW_RO_SSBO_L0_MAX: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct DrawRoSsboL0 {
+    len: u8,
+    gmmu_raw: u64,
+    host_raw: Option<u64>,
+    armed: u64,
+    probed_bytes: u64,
+    any_cap_hit: bool,
+    entries: [DrawRoSsboL0Entry; DRAW_RO_SSBO_L0_MAX],
+}
+
 impl DataStage {
-    /// Resolves all direct read-only draw SSBO bindings in `plan` directly against the small MRU
-    /// `self.ro_ssbo_windows` table (handling dynamic per-draw pointer offsets inside the same
-    /// cached SSBO windows and validating each unique `slab_slot` at most once per draw).
-    /// Returns `None` on any cold/hot/overlay/unmapped binding so the caller falls back cleanly to
-    /// [`Self::fetch_draw_ssbos_recorded`].
+    /// Resolves all direct read-only draw SSBO bindings in `plan` directly against the per-preamble
+    /// L0 memo or the small MRU `self.ro_ssbo_windows` table (handling dynamic per-draw pointer
+    /// offsets inside the same cached SSBO windows and validating each unique `slab_slot` at most
+    /// once per draw). Returns `None` on any cold/hot/overlay/unmapped binding so the caller falls
+    /// back cleanly to [`Self::fetch_draw_ssbos_recorded`].
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "single linear pass over up to 16 precomputed RO SSBO bindings"
+        reason = "hot-path RO SSBO draw memo avoids intermediate allocations"
     )]
     pub(super) fn try_fetch_draw_ro_ssbos_by_windows<C: AsRef<[u8]>>(
         &mut self,
         plan: &[super::worker::PrecomputedRoSsboBinding],
         cbufs: &[(ShaderStage, u32, C)],
+        cbuf_ids: &[u64],
         native_root_tables: Option<&NativeRootTables>,
         shared_ep: Option<viberden_gpu_core::maxwell::BusEpochSnapshot>,
+        ro_ssbo_l0: &mut Option<DrawRoSsboL0>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<FetchedDrawSsbos> {
         if plan.is_empty() {
@@ -440,14 +492,137 @@ impl DataStage {
             super::ssbo_cache::bump_draw_ssbo_miss_ep();
             return None;
         };
-        let cur_global = ep.global;
-        let cur_non_inline = ep.non_inline;
         let has_pending_syncs = self.ssbo_content_cache.dirty_ssbos.has_pending_syncs();
         let maybe_overlays = self
             .ssbo_content_cache
             .dirty_ssbos
             .has_pending_overlays
             .load(Ordering::Acquire);
+
+        // Per-preamble L0 shortcut: when all RO SSBO source `cbuf_id`s and `(gmmu, host, armed)`
+        // match the previous draw on this preamble with no pending syncs/overlays/hot-overlaps,
+        // emit `FetchedDrawSsbos` directly by slab slot without parsing cbuf bytes or scanning
+        // `ro_ssbo_windows`.
+        if !has_pending_syncs
+            && !maybe_overlays
+            && cbuf_ids.len() == cbufs.len()
+            && let Some(l0) = ro_ssbo_l0.as_ref()
+            && usize::from(l0.len) == plan.len()
+            && l0.gmmu_raw == cur_gmmu_raw
+            && l0.host_raw == cur_host_raw
+            && l0.armed == cur_armed
+        {
+            let l0_len = usize::from(l0.len);
+            let mut cbufs_match = true;
+            for e in &l0.entries[..l0_len] {
+                let ci = usize::from(e.src_cbuf_idx);
+                if cbuf_ids.get(ci) != Some(&e.src_cbuf_id)
+                    || !cbufs
+                        .get(ci)
+                        .is_some_and(|(st, sl, _)| *st == e.src_stage && *sl == e.src_slot)
+                {
+                    cbufs_match = false;
+                    break;
+                }
+            }
+            if cbufs_match {
+                let mut slices = std::mem::take(&mut self.scratch_ssbo_acc.slices);
+                slices.clear();
+                let mut null_slices = std::mem::take(&mut self.scratch_ssbo_acc.null_slices);
+                null_slices.clear();
+                let mut ranges = std::mem::take(&mut self.scratch_ssbo_acc.ranges);
+                ranges.clear();
+                let mut range_min_ends = std::mem::take(&mut self.scratch_ssbo_acc.min_ends);
+                range_min_ends.clear();
+                let mut range_owners = std::mem::take(&mut self.scratch_ssbo_owners);
+                range_owners.clear();
+                let mut hit_slots = [0usize; DRAW_RO_SSBO_L0_MAX];
+                let mut hit_slots_len = 0usize;
+                let mut l0_ok = true;
+                for e in &l0.entries[..l0_len] {
+                    if e.is_null {
+                        static ZEROS: std::sync::OnceLock<Arc<Vec<u8>>> =
+                            std::sync::OnceLock::new();
+                        let zeros = ZEROS.get_or_init(|| {
+                            Arc::new(crate::maxwell_3d::NULL_SSBO_BYTES.to_vec())
+                        });
+                        let mut bytes = super::ssbos::SsboBytes::shared(
+                            Arc::clone(zeros),
+                            crate::maxwell_3d::NULL_SSBO_CONTENT_ID,
+                        );
+                        bytes.truncate(e.byte_len);
+                        null_slices.push((e.stage, e.binding, bytes));
+                        continue;
+                    }
+                    let Some(bytes) = self.ssbo_content_cache.validate_ro_l0_slot(
+                        e.slab_slot,
+                        e.content_id,
+                        cur_gmmu_raw,
+                        cur_host_raw,
+                        cur_armed,
+                        e.rel_off,
+                        e.byte_len,
+                    ) else {
+                        l0_ok = false;
+                        break;
+                    };
+                    let Ok(phys_range) = viberden_gpu_core::GpuVAddrRange::new(
+                        viberden_types::GpuVAddr::new(e.aligned_base),
+                        viberden_types::ByteLen::new(e.byte_len as u64),
+                    ) else {
+                        l0_ok = false;
+                        break;
+                    };
+                    let slice_idx = slices.len();
+                    ranges.push((phys_range, false));
+                    range_min_ends
+                        .push(e.aligned_base.saturating_add(e.min_aligned.min(e.byte_len as u64)));
+                    range_owners.push(SsboRangeOwner::slice(slice_idx));
+                    slices.push((e.stage, e.binding, bytes));
+                    hit_slots[hit_slots_len] = e.slab_slot;
+                    hit_slots_len += 1;
+                }
+                if l0_ok {
+                    slices.extend(null_slices.drain(..));
+                    self.scratch_ssbo_acc.null_slices = null_slices;
+                    self.ssbo_probed_bytes =
+                        self.ssbo_probed_bytes.saturating_add(l0.probed_bytes);
+                    if hit_slots_len > 0 {
+                        self.ssbo_content_cache.note_ro_l0_draw_hit(
+                            &hit_slots[..hit_slots_len],
+                            hit_slots_len as u64,
+                            Some(&self.perf),
+                        );
+                    }
+                    Vk3dPerfAtomics::add_ns_opt(&self.perf.ssbo_fetch_ns, t_ssbo);
+                    return Some(FetchedDrawSsbos {
+                        slices,
+                        shared_groups: Vec::new(),
+                        writebacks: Vec::new(),
+                        ranges,
+                        range_min_ends,
+                        range_owners,
+                        written: Vec::new(),
+                        any_cap_hit: l0.any_cap_hit,
+                        #[cfg(test)]
+                        probed_bytes: l0.probed_bytes,
+                    });
+                }
+                slices.clear();
+                null_slices.clear();
+                ranges.clear();
+                range_min_ends.clear();
+                range_owners.clear();
+                self.scratch_ssbo_acc.slices = slices;
+                self.scratch_ssbo_acc.null_slices = null_slices;
+                self.scratch_ssbo_acc.ranges = ranges;
+                self.scratch_ssbo_acc.min_ends = range_min_ends;
+                self.scratch_ssbo_owners = range_owners;
+            }
+        }
+
+        let cur_global = ep.global;
+        let cur_non_inline = ep.non_inline;
         let cur_dirty_ssbo_land_gen = self.ssbo_content_cache.dirty_ssbos.land_gen();
         let align_u64 = u64::from(
             self.translate_config
@@ -473,8 +648,12 @@ impl DataStage {
         let mut hit_count: u64 = 0;
         let mut probed_bytes: u64 = 0;
         let mut ok = true;
+        let mut can_build_l0 = plan.len() <= DRAW_RO_SSBO_L0_MAX && cbuf_ids.len() == cbufs.len();
+        let mut l0_entries = [DrawRoSsboL0Entry::EMPTY; DRAW_RO_SSBO_L0_MAX];
+        let mut l0_n = 0usize;
 
         for &b in plan {
+            let mut src_cbuf_meta: Option<(ShaderStage, u32, u8, u64)> = None;
             let (ptr_u64, size_opt) = match b.source {
                 super::worker::PrecomputedRoSsboSource::CbufWord {
                     slot,
@@ -496,6 +675,15 @@ impl DataStage {
                         ok = false;
                         break;
                     };
+                    if can_build_l0 {
+                        if let (Ok(ci_u8), Some(&cid)) = (u8::try_from(idx), cbuf_ids.get(idx))
+                            && cid != 0
+                        {
+                            src_cbuf_meta = Some((b.stage, slot, ci_u8, cid));
+                        } else {
+                            can_build_l0 = false;
+                        }
+                    }
                     let bytes = cbufs[idx].2.as_ref();
                     let bo = usize::from(byte_offset);
                     if let Some(ptr_slice) = bytes.get(bo..bo.saturating_add(8)) {
@@ -531,6 +719,7 @@ impl DataStage {
                     }
                 }
                 super::worker::PrecomputedRoSsboSource::RootWord { bank, word_idx } => {
+                    can_build_l0 = false;
                     if let Some(rt_words) = native_root_tables.and_then(|rt| rt.data(bank)) {
                         let wi = usize::from(word_idx);
                         if let Some(ptr_pair) = rt_words.get(wi..wi.saturating_add(2)) {
@@ -605,6 +794,26 @@ impl DataStage {
                     crate::maxwell_3d::NULL_SSBO_CONTENT_ID,
                 );
                 bytes.truncate(len);
+                if can_build_l0 && let Some((ss, ssl, sci, scid)) = src_cbuf_meta {
+                    l0_entries[l0_n] = DrawRoSsboL0Entry {
+                        stage: b.stage,
+                        binding: b.binding,
+                        src_stage: ss,
+                        src_slot: ssl,
+                        src_cbuf_idx: sci,
+                        src_cbuf_id: scid,
+                        is_null: true,
+                        slab_slot: 0,
+                        content_id: crate::maxwell_3d::NULL_SSBO_CONTENT_ID,
+                        aligned_base: 0,
+                        rel_off: 0,
+                        byte_len: len,
+                        min_aligned: 0,
+                    };
+                    l0_n += 1;
+                } else {
+                    can_build_l0 = false;
+                }
                 null_slices.push((b.stage, b.binding, bytes));
                 continue;
             }
@@ -672,6 +881,33 @@ impl DataStage {
                 break;
             };
             probed_bytes = probed_bytes.saturating_add(phys_len);
+            if can_build_l0 && let Some((ss, ssl, sci, scid)) = src_cbuf_meta {
+                if let Some(w) = self.ro_ssbo_windows[..self.ro_ssbo_windows_len]
+                    .iter()
+                    .find(|w| w.content_id == bytes.content_id)
+                {
+                    l0_entries[l0_n] = DrawRoSsboL0Entry {
+                        stage: b.stage,
+                        binding: b.binding,
+                        src_stage: ss,
+                        src_slot: ssl,
+                        src_cbuf_idx: sci,
+                        src_cbuf_id: scid,
+                        is_null: false,
+                        slab_slot: w.slab_slot,
+                        content_id: bytes.content_id,
+                        aligned_base,
+                        rel_off: bytes.offset,
+                        byte_len: bytes.len(),
+                        min_aligned,
+                    };
+                    l0_n += 1;
+                } else {
+                    can_build_l0 = false;
+                }
+            } else {
+                can_build_l0 = false;
+            }
             let slice_idx = slices.len();
             ranges.push((phys_range, false));
             range_min_ends.push(aligned_base.saturating_add(min_aligned.min(phys_len)));
@@ -691,6 +927,17 @@ impl DataStage {
             self.scratch_ssbo_acc.min_ends = range_min_ends;
             self.scratch_ssbo_owners = range_owners;
             return None;
+        }
+        if can_build_l0 && l0_n == plan.len() {
+            *ro_ssbo_l0 = Some(DrawRoSsboL0 {
+                len: l0_n as u8,
+                gmmu_raw: cur_gmmu_raw,
+                host_raw: cur_host_raw,
+                armed: cur_armed,
+                probed_bytes,
+                any_cap_hit,
+                entries: l0_entries,
+            });
         }
         slices.extend(null_slices.drain(..));
         self.scratch_ssbo_acc.null_slices = null_slices;

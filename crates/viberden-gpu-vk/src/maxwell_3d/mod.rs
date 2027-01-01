@@ -759,6 +759,7 @@ pub struct Maxwell3dVkSession {
     /// `ensure_ubo_ring_headroom` stays O(1) across 5M+ draws/dispatches instead of striding
     /// across `InFlightBatch` structs on every draw.
     oldest_in_flight_ubo_ref_abs: Option<u64>,
+    oldest_in_flight_ubo_static_ref_abs: Option<u64>,
     free_cbs: Vec<vk::CommandBuffer>,
     free_desc_pools: Vec<vk::DescriptorPool>,
     free_persistent_desc_pools: Vec<vk::DescriptorPool>,
@@ -1073,6 +1074,7 @@ impl Maxwell3dVkSession {
             shaders_ahead: None,
             in_flight_batches: std::collections::VecDeque::new(),
             oldest_in_flight_ubo_ref_abs: None,
+            oldest_in_flight_ubo_static_ref_abs: None,
             free_cbs: Vec::new(),
             free_desc_pools: Vec::new(),
             free_persistent_desc_pools: Vec::new(),
@@ -1243,6 +1245,16 @@ impl Maxwell3dVkSession {
             .as_ref()
             .and_then(|ctx| ctx.handles().ok())
             .map_or(0, VkContextHandles::device_local_bytes)
+    }
+
+    /// Returns a shared handle to the active Vulkan device so the worker can borrow `&ash::Device`
+    /// across draws and compute dispatches without per-draw `Arc::clone` atomic traffic.
+    #[must_use]
+    pub(crate) fn device_arc(&self) -> Option<Arc<ash::Device>> {
+        self.context
+            .as_ref()
+            .and_then(|ctx| dev_handles(ctx).ok())
+            .map(|(_, dev)| Arc::clone(dev))
     }
 
     /// Returns the physical-device limits snapshot captured at session creation.
@@ -1437,6 +1449,7 @@ impl Maxwell3dVkSession {
         std::mem::take(&mut self.upload_arena).destroy(ctx);
         std::mem::take(&mut self.ubo_ring).destroy(ctx);
         self.oldest_in_flight_ubo_ref_abs = None;
+        self.oldest_in_flight_ubo_static_ref_abs = None;
         for batch in self.in_flight_batches.drain(..) {
             batch.transient.destroy(ctx);
             if let Some(pool) = batch.desc_pool

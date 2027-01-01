@@ -1252,7 +1252,7 @@ impl Maxwell3dVkSession {
         for &tic in input.cleared_tics.iter().chain(guest_textures) {
             self.resident_surfaces.held.release(tic);
         }
-        for binding in &input.resident_bindings {
+        for binding in input.resident_bindings {
             match &binding.source {
                 ResidentTexSource::Direct {
                     handle,
@@ -1331,7 +1331,7 @@ impl Maxwell3dVkSession {
                         });
                     }
                 }
-                for r in &input.resident_bindings {
+                for r in input.resident_bindings {
                     if let Some(binding) =
                         crate::bindless_heap::heap_binding_for_view_type(r.view_type)
                         && let Some(b) = self.bound_textures.get(&(HEAP_BIND_STAGE, r.slot))

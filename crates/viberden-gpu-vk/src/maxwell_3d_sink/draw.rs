@@ -882,11 +882,6 @@ impl ImageStage {
         clippy::similar_names,
         reason = "stage prefixes vs, tcs, tes, gs and fs are the names used across the backend; tic and tsc are the hardware names of the two descriptor pools"
     )]
-    #[inline(always)]
-    #[expect(
-        clippy::inline_always,
-        reason = "on the path of every draw or dispatch"
-    )]
     fn resident_draw_inner(
         &mut self,
         cmd: &super::data_stage::PreparedDrawImageCmd,
@@ -3894,7 +3889,7 @@ impl ImageStage {
                     if let (Some(gmmu_gen), Some(tic_epoch), Some(tsc_epoch)) =
                         (pre_inval_gmmu, pre_tic_ep, pre_tsc_ep)
                     {
-                        let mut seen = std::collections::HashSet::new();
+                        let mut seen = crate::resident_surfaces::FxHashSet::default();
                         let mut watched_ranges = Vec::new();
                         let mut all_trackable = true;
                         for tex in &fetch.textures {
@@ -4083,6 +4078,10 @@ impl ImageStage {
                                 unarmed_watch_regions_dirty: false,
                                 watched_region_epochs: Vec::new(),
                                 watched_region_entries: Vec::new(),
+                                watched_region_live: Vec::new(),
+                                watched_region_sub_epochs: Vec::new(),
+                                watched_region_sub_masks: Vec::new(),
+                                watched_subregions_supported: true,
                                 watched_region_map: FxHashMap::default(),
                                 resident_slots,
                                 mip_chain_slots,

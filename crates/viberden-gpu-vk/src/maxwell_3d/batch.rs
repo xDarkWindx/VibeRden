@@ -39,6 +39,7 @@ pub(super) struct InFlightBatch {
     pub(super) retired_persistent_pools: Vec<vk::DescriptorPool>,
     pub(super) upload_arena: Option<UploadArena>,
     pub(super) ubo_ring_min_ref_abs: Option<u64>,
+    pub(super) ubo_static_min_ref_abs: Option<u64>,
     pub(super) transient: DrawTransient,
     pub(super) fence: GpuFenceSeq,
 }
@@ -458,36 +459,65 @@ impl Maxwell3dVkSession {
 
     #[inline]
     fn recompute_oldest_in_flight_ubo_ref(&mut self) {
-        self.oldest_in_flight_ubo_ref_abs = self
-            .in_flight_batches
-            .iter()
-            .filter_map(|b| b.ubo_ring_min_ref_abs)
-            .min();
+        let mut min_dyn: Option<u64> = None;
+        let mut min_static: Option<u64> = None;
+        for b in &self.in_flight_batches {
+            if let Some(m) = b.ubo_ring_min_ref_abs {
+                min_dyn = Some(min_dyn.map_or(m, |cur| cur.min(m)));
+            }
+            if let Some(m) = b.ubo_static_min_ref_abs {
+                min_static = Some(min_static.map_or(m, |cur| cur.min(m)));
+            }
+        }
+        self.oldest_in_flight_ubo_ref_abs = min_dyn;
+        self.oldest_in_flight_ubo_static_ref_abs = min_static;
     }
 
-    /// Ensures `self.ubo_ring` has at least `need_bytes` of safe non-overlapping headroom before
-    /// overwriting any in-flight batch's referenced bytes, returning `safe_end_abs`.
+    /// Ensures `self.ubo_ring` has at least `need_bytes` of safe non-overlapping headroom in its
+    /// dynamic ring and `256 KiB` in its static slab, returning `(dyn_safe_end, static_safe_end)`.
     #[inline]
-    pub(super) fn ensure_ubo_ring_headroom(&mut self, need_bytes: u64) -> Res<u64> {
+    pub(super) fn ensure_ubo_ring_headroom(&mut self, need_bytes: u64) -> Res<(u64, u64)> {
+        const STATIC_HEADROOM_BYTES: u64 = 256 * 1024;
         let ring_size = self.ubo_ring.size_bytes();
         let head = self.ubo_ring.head_abs();
-        let oldest_in_flight = self.oldest_in_flight_ubo_ref_abs;
-        let cur_batch_min = self.ubo_ring.batch_min_ref_abs();
-        let effective_min = match (oldest_in_flight, cur_batch_min) {
+        let effective_min = match (
+            self.oldest_in_flight_ubo_ref_abs,
+            self.ubo_ring.batch_min_ref_abs(),
+        ) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         let safe_end = effective_min.map_or(u64::MAX, |m| m.saturating_add(ring_size));
-        if head.saturating_add(need_bytes) <= safe_end {
-            return Ok(safe_end);
+
+        let static_size = self.ubo_ring.static_size_bytes();
+        let static_head = self.ubo_ring.static_head_abs();
+        let effective_static_min = match (
+            self.oldest_in_flight_ubo_static_ref_abs,
+            self.ubo_ring.batch_static_min_ref_abs(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let static_safe_end =
+            effective_static_min.map_or(u64::MAX, |m| m.saturating_add(static_size));
+
+        if head.saturating_add(need_bytes) <= safe_end
+            && static_head.saturating_add(STATIC_HEADROOM_BYTES) <= static_safe_end
+        {
+            return Ok((safe_end, static_safe_end));
         }
-        self.ensure_ubo_ring_headroom_slow(need_bytes)
+        self.ensure_ubo_ring_headroom_slow(need_bytes, STATIC_HEADROOM_BYTES)
     }
 
     #[cold]
     #[inline(never)]
-    fn ensure_ubo_ring_headroom_slow(&mut self, need_bytes: u64) -> Res<u64> {
+    fn ensure_ubo_ring_headroom_slow(
+        &mut self,
+        need_bytes: u64,
+        static_need_bytes: u64,
+    ) -> Res<(u64, u64)> {
         let ring_size = self.ubo_ring.size_bytes();
+        let static_size = self.ubo_ring.static_size_bytes();
         loop {
             let head = self.ubo_ring.head_abs();
             let oldest_in_flight = self.oldest_in_flight_ubo_ref_abs;
@@ -497,12 +527,29 @@ impl Maxwell3dVkSession {
                 (a, b) => a.or(b),
             };
             let safe_end = effective_min.map_or(u64::MAX, |m| m.saturating_add(ring_size));
-            if head.saturating_add(need_bytes) <= safe_end {
-                return Ok(safe_end);
+
+            let static_head = self.ubo_ring.static_head_abs();
+            let oldest_static = self.oldest_in_flight_ubo_static_ref_abs;
+            let cur_static_min = self.ubo_ring.batch_static_min_ref_abs();
+            let effective_static_min = match (oldest_static, cur_static_min) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let static_safe_end =
+                effective_static_min.map_or(u64::MAX, |m| m.saturating_add(static_size));
+
+            let dyn_ok = head.saturating_add(need_bytes) <= safe_end;
+            let static_ok = static_head.saturating_add(static_need_bytes) <= static_safe_end;
+            if dyn_ok && static_ok {
+                return Ok((safe_end, static_safe_end));
             }
-            if oldest_in_flight.is_some()
-                && oldest_in_flight.unwrap_or(u64::MAX) <= cur_batch_min.unwrap_or(u64::MAX)
-            {
+            let can_recycle_dyn = !dyn_ok
+                && oldest_in_flight.is_some()
+                && oldest_in_flight.unwrap_or(u64::MAX) <= cur_batch_min.unwrap_or(u64::MAX);
+            let can_recycle_static = !static_ok
+                && oldest_static.is_some()
+                && oldest_static.unwrap_or(u64::MAX) <= cur_static_min.unwrap_or(u64::MAX);
+            if can_recycle_dyn || can_recycle_static {
                 self.recycle_completed_in_flight_batches(true)?;
                 continue;
             }
@@ -510,7 +557,7 @@ impl Maxwell3dVkSession {
                 self.submit_pending_batch_async()?;
                 continue;
             }
-            return Ok(safe_end);
+            return Ok((safe_end, static_safe_end));
         }
     }
 
@@ -661,6 +708,7 @@ impl Maxwell3dVkSession {
             self.free_batch(batch);
         }
         self.oldest_in_flight_ubo_ref_abs = None;
+        self.oldest_in_flight_ubo_static_ref_abs = None;
         self.wait_side_queue_idle()?;
         self.recycle_stale_eager_readbacks(u64::MAX);
         self.flush_gpu_prof_timestamps();
@@ -1078,13 +1126,20 @@ impl Maxwell3dVkSession {
             (None, None)
         };
         let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
-        let ubo_ring_min_ref_abs = self.ubo_ring.take_batch_watermark();
+        let (ubo_ring_min_ref_abs, ubo_static_min_ref_abs) =
+            self.ubo_ring.take_batch_watermarks();
         let retired_persistent_pools = std::mem::take(&mut self.pending_retired_persistent_pools);
         self.batch_retained_pipelines.clear();
         self.pending_ops = 0;
         if let Some(m) = ubo_ring_min_ref_abs {
             self.oldest_in_flight_ubo_ref_abs = Some(
                 self.oldest_in_flight_ubo_ref_abs
+                    .map_or(m, |cur| cur.min(m)),
+            );
+        }
+        if let Some(m) = ubo_static_min_ref_abs {
+            self.oldest_in_flight_ubo_static_ref_abs = Some(
+                self.oldest_in_flight_ubo_static_ref_abs
                     .map_or(m, |cur| cur.min(m)),
             );
         }
@@ -1095,6 +1150,7 @@ impl Maxwell3dVkSession {
             retired_persistent_pools,
             upload_arena: old_arena,
             ubo_ring_min_ref_abs,
+            ubo_static_min_ref_abs,
             transient: old_transient,
             fence: next_fence,
         });

@@ -307,7 +307,9 @@ pub(super) struct GeomBufferCache {
     /// 64-slot direct-mapped `(inval_sig, phys_insert_gen)` memo skipping repeated
     /// `invalidate_phys_ranges_with_sig` walks for the same render-target signature when no new
     /// geometry entries were indexed in between.
-    pub(super) inval_sig_cache: Box<[(u64, u64); 512]>,
+    /// Direct-mapped `(sig, gen, chunk_disjoint)` memo skipping repeated disjoint Rule 2 checks;
+    /// `chunk_disjoint == true` entries validate against `phys_index.new_chunk_gen()`.
+    pub(super) inval_sig_cache: Box<[(u64, u64, bool); 512]>,
     /// 2 KiB L1 bloom filter of 4 KiB physical pages currently in `hot_pages` across all geometry
     /// entries so unrelated `InlineCbufBatch` writes sharing a 2 MiB region never trigger
     /// `bytes_equal_physical` shadow re-checks or invalidate `vb_memo`/`ib_memo`.
@@ -343,7 +345,7 @@ impl Default for GeomBufferCache {
             phys_index: super::image_writes::PhysChunkIndex::new(),
             inval_scratch: Vec::new(),
             to_remove_scratch: Vec::new(),
-            inval_sig_cache: Box::new([(0, 0); 512]),
+            inval_sig_cache: Box::new([(0, 0, false); 512]),
             hot_pages_bloom: Box::new([0_u64; GEOM_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
@@ -471,49 +473,67 @@ impl GeomBufferCache {
         self.bump_mutation_gen();
     }
 
-    /// Like [`Self::invalidate_phys_ranges`], memoizing clean `(sig, phys_insert_gen)` pairs so
-    /// repeated GPU writes to the same render targets skip `phys_index` candidate collection.
+    /// Like [`Self::invalidate_phys_ranges`], memoizing clean `(sig, gen, chunk_disjoint)` triples
+    /// so repeated GPU writes to the same render targets skip `phys_index` candidate collection.
     pub(super) fn invalidate_phys_ranges_with_sig(
         &mut self,
         sig: u64,
         sorted_pa_len: &[(u64, u64)],
         mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
     ) -> bool {
-        let cur_gen = self.phys_index.insert_gen();
+        let cur_new_chunk_gen = self.phys_index.new_chunk_gen();
+        let cur_insert_gen = self.phys_index.insert_gen();
         let slot_idx = if sig != 0 {
             let idx = usize::try_from(sig.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55).unwrap_or(0);
-            if self.inval_sig_cache.get(idx).copied() == Some((sig, cur_gen)) {
+            if let Some(e) = self.inval_sig_cache.get(idx).copied()
+                && e.0 == sig
+                && ((e.2 && e.1 == cur_new_chunk_gen) || (!e.2 && e.1 == cur_insert_gen))
+            {
                 return false;
             }
             Some(idx)
         } else {
             None
         };
-        let touched = self.invalidate_phys_ranges(sorted_pa_len, mask);
+        let (touched, chunk_disjoint) = self.invalidate_phys_ranges_inner(sorted_pa_len, mask);
         if let Some(idx) = slot_idx
             && let Some(slot) = self.inval_sig_cache.get_mut(idx)
         {
-            *slot = (sig, self.phys_index.insert_gen());
+            let gen_now = if chunk_disjoint {
+                self.phys_index.new_chunk_gen()
+            } else {
+                self.phys_index.insert_gen()
+            };
+            *slot = (sig, gen_now, chunk_disjoint);
         }
         touched
     }
 
     /// Evicts any cached geometry buffer whose tracked pages overlap `sorted_pa_len`
     /// (`docs/architecture.md` §5.4 Rule 2).
+    #[cfg(test)]
     pub(super) fn invalidate_phys_ranges(
         &mut self,
         sorted_pa_len: &[(u64, u64)],
         mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
     ) -> bool {
+        self.invalidate_phys_ranges_inner(sorted_pa_len, mask).0
+    }
+
+    fn invalidate_phys_ranges_inner(
+        &mut self,
+        sorted_pa_len: &[(u64, u64)],
+        mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
+    ) -> (bool, bool) {
         if sorted_pa_len.is_empty() || self.base_to_slot.is_empty() {
-            return false;
+            return (false, true);
         }
         let mut candidates = std::mem::take(&mut self.inval_scratch);
         self.phys_index
             .collect_candidates(sorted_pa_len, mask, &mut candidates);
         if candidates.is_empty() {
             self.inval_scratch = candidates;
-            return false;
+            return (false, true);
         }
         candidates.sort_unstable();
         candidates.dedup();
@@ -562,13 +582,13 @@ impl GeomBufferCache {
         self.inval_scratch = candidates;
         if to_remove.is_empty() {
             self.to_remove_scratch = to_remove;
-            return false;
+            return (false, false);
         }
         for base in to_remove.drain(..) {
             let _ = self.remove_entry(base);
         }
         self.to_remove_scratch = to_remove;
-        true
+        (true, false)
     }
 
     fn remove_entry(&mut self, base: u64) -> Option<GeomBufferEntry> {

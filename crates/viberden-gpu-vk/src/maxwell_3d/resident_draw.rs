@@ -508,6 +508,20 @@ impl Maxwell3dVkSession {
         req: &ResidentDrawRequest<'_>,
         force_flush: bool,
     ) -> Res<ResidentDrawOutput> {
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            Arc::clone(dev)
+        };
+        self.execute_resident_draw_with_dev(&dev, req, force_flush)
+    }
+
+    pub(crate) fn execute_resident_draw_with_dev(
+        &mut self,
+        dev: &ash::Device,
+        req: &ResidentDrawRequest<'_>,
+        force_flush: bool,
+    ) -> Res<ResidentDrawOutput> {
         let t_draw = self.perf.start_timer();
         const EAGER_PHASE_MIN_OPS: u32 = 160;
         const EAGER_PHASE_MIN_INTERVAL: std::time::Duration =
@@ -516,9 +530,10 @@ impl Maxwell3dVkSession {
             if self.active_render_pass.is_none()
                 && self.has_unsubmitted_eager_ssbo_readbacks()
                 && (self.pending_ops >= EAGER_PHASE_MIN_OPS
-                    || self
-                        .last_submit_at
-                        .is_none_or(|t| t.elapsed() >= EAGER_PHASE_MIN_INTERVAL))
+                    || ((self.pending_ops & 15) == 0
+                        && self
+                            .last_submit_at
+                            .is_none_or(|t| t.elapsed() >= EAGER_PHASE_MIN_INTERVAL)))
             {
                 self.submit_if_eager_ssbo_pending(super::perf::SubmitCause::EagerPhase)?;
             } else if self.pending_ops >= super::batch::SOFT_BATCHED_RESIDENT_OPS
@@ -586,6 +601,7 @@ impl Maxwell3dVkSession {
             }
             let (prepared_ib, zero_draw) = self.validate_resident_draw_kind(req)?;
             self.execute_resident_draw_inner(
+                dev,
                 req,
                 prepared_ib.as_deref(),
                 zero_draw,
@@ -605,7 +621,7 @@ impl Maxwell3dVkSession {
             if !transient.pending_textures.is_empty() {
                 if !tex_uploads_recorded && !tex_uploads.is_empty() {
                     let upload_ok = self
-                        .record_draw_texture_uploads(&tex_uploads, &mut transient)
+                        .record_draw_texture_uploads(dev, &tex_uploads, &mut transient)
                         .is_ok();
                     tex_uploads_recorded = upload_ok;
                 }
@@ -649,16 +665,14 @@ impl Maxwell3dVkSession {
 
     fn record_draw_texture_uploads(
         &mut self,
+        dev: &ash::Device,
         uploads: &[FusedTexUpload],
         transient: &mut DrawTransient,
     ) -> Res<()> {
         let cb = self.acquire_batched_command_buffer()?;
+        self.end_active_render_pass(dev, cb);
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let (_, dev) = dev_handles(ctx)?;
-        let dev = dev.clone();
-        self.end_active_render_pass(&dev, cb);
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        Self::record_fused_tex_uploads(&mut self.astc_gpu, ctx, &dev, cb, uploads, transient)
+        Self::record_fused_tex_uploads(&mut self.astc_gpu, ctx, dev, cb, uploads, transient)
     }
 
     #[expect(
@@ -672,6 +686,7 @@ impl Maxwell3dVkSession {
     )]
     fn execute_resident_draw_inner(
         &mut self,
+        dev: &ash::Device,
         req: &ResidentDrawRequest<'_>,
         prepared_ib: Option<&[u8]>,
         zero_draw: bool,
@@ -703,7 +718,7 @@ impl Maxwell3dVkSession {
         // Like buffer uploads, the texels live in the arena of this batch: binding the heap below may
         // submit it, and the copies have to go with it.
         if !tex_uploads_out.is_empty() {
-            self.record_draw_texture_uploads(tex_uploads_out, transient)?;
+            self.record_draw_texture_uploads(dev, tex_uploads_out, transient)?;
             *tex_uploads_recorded = true;
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
@@ -1345,12 +1360,12 @@ impl Maxwell3dVkSession {
         };
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_pipe_ns, t_pipe);
 
-        let (pipe_is_mesh, pipe_uses_bindless_heap) =
+        let pipe_uses_bindless_heap =
             if let Some(p) = pipe.as_ref().and_then(|r| r.as_ref(&self.local_pipeline_slab)) {
                 check_mesh_groups(p, req.kind, self.device_limits.max_mesh_draw_groups)?;
-                (p.is_mesh, p.uses_bindless_heap())
+                p.uses_bindless_heap()
             } else {
-                (false, false)
+                false
             };
         // The draws that follow count on the content, also when this one draws nothing.
         if req.heap.is_some() || pipe_uses_bindless_heap {
@@ -1674,44 +1689,6 @@ impl Maxwell3dVkSession {
 
         let t_rec = self.perf.start_timer();
         let cb = self.acquire_batched_command_buffer()?;
-        let db_state_preview = (
-            [
-                depth_bias.0.to_bits(),
-                depth_bias.1.to_bits(),
-                depth_bias.2.to_bits(),
-            ],
-            force_unorm_depth_bias,
-        );
-        let need_depth_bias_ctrl = self.bound_depth_bias != Some(db_state_preview);
-        let need_mesh_dev =
-            matches!(req.kind, super::DrawKind::Arrays { .. }) && pipe_is_mesh;
-        let (dev, depth_bias_ctrl, tfb_dev, mesh_dev, cond_dev) = {
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (h, dev) = dev_handles(ctx)?;
-            (
-                Arc::clone(dev),
-                if need_depth_bias_ctrl {
-                    h.depth_bias_control.clone()
-                } else {
-                    None
-                },
-                if !req.xfb_buffers.is_empty() {
-                    h.transform_feedback.clone()
-                } else {
-                    None
-                },
-                if need_mesh_dev {
-                    h.mesh_shader.clone()
-                } else {
-                    None
-                },
-                if req.cond_seq != 0 {
-                    h.conditional_rendering.clone()
-                } else {
-                    None
-                },
-            )
-        };
         if self.deferred_fragment_barrier {
             let has_stores = self.gfx_wrote_general_surface || !self.gfx_dirty_ssbos.is_empty();
             let wrote_color = self.active_pass_wrote_color;
@@ -2624,8 +2601,13 @@ impl Maxwell3dVkSession {
                     force_unorm_depth_bias,
                 );
                 if self.bound_depth_bias != Some(db_state) {
+                    let depth_bias_ctrl = self
+                        .context
+                        .as_ref()
+                        .and_then(|ctx| dev_handles(ctx).ok())
+                        .and_then(|(h, _)| h.depth_bias_control.as_ref());
                     cmd_set_depth_bias_with_repr(
-                        depth_bias_ctrl.as_ref(),
+                        depth_bias_ctrl,
                         &dev,
                         cb,
                         depth_bias,
@@ -2785,7 +2767,10 @@ impl Maxwell3dVkSession {
                         .as_ref(&self.local_pipeline_slab)
                         .ok_or_else(finished_err)?;
                     if let Some(ref xfb) = transient.xfb {
-                        let tfb = tfb_dev
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let tfb = dev_handles(ctx)?
+                            .0
+                            .transform_feedback
                             .as_ref()
                             .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
                         cmd_begin_xfb(tfb, cb, xfb);
@@ -2801,7 +2786,12 @@ impl Maxwell3dVkSession {
                             mesh_draw_if = Some((buffer, offset));
                             record_gpu_cond_draw_predicated();
                             false
-                        } else if let Some(ref cond) = cond_dev {
+                        } else if let Some(cond) = self
+                            .context
+                            .as_ref()
+                            .and_then(|ctx| dev_handles(ctx).ok())
+                            .and_then(|(h, _)| h.conditional_rendering.as_ref())
+                        {
                             let info = vk::ConditionalRenderingBeginInfoEXT::default()
                                 .buffer(buffer)
                                 .offset(offset);
@@ -2828,10 +2818,24 @@ impl Maxwell3dVkSession {
                         None
                     };
                     let draw_inv_res = if let Some(count) = mesh_draw_if {
-                        let mesh_dev = (mesh_dev.as_ref())
+                        let mesh_dev = self
+                            .context
+                            .as_ref()
+                            .and_then(|ctx| dev_handles(ctx).ok())
+                            .and_then(|(h, _)| h.mesh_shader.clone())
                             .ok_or(E::UnsupportedDeviceFeature("VK_EXT_mesh_shader"))?;
-                        self.draw_mesh_if(mesh_dev, cb, req.kind, count, transient)
+                        self.draw_mesh_if(&mesh_dev, cb, req.kind, count, transient)
                     } else {
+                        let mesh_dev = if p.is_mesh
+                            && matches!(req.kind, super::DrawKind::Arrays { .. })
+                        {
+                            self.context
+                                .as_ref()
+                                .and_then(|ctx| dev_handles(ctx).ok())
+                                .and_then(|(h, _)| h.mesh_shader.as_ref())
+                        } else {
+                            None
+                        };
                         record_draw_invocation_cached(
                             &dev,
                             cb,
@@ -2840,7 +2844,7 @@ impl Maxwell3dVkSession {
                             transient,
                             Some(&mut self.bound_ib),
                             Some(&mut self.bound_instance_id_offset),
-                            mesh_dev.as_ref(),
+                            mesh_dev,
                             Some(&self.list_slots),
                         )
                     };
@@ -2849,12 +2853,21 @@ impl Maxwell3dVkSession {
                     {
                         self.crash_trail.end(ctx, cb, step);
                     }
-                    if pred_active && let Some(ref cond) = cond_dev {
+                    if pred_active
+                        && let Some(cond) = self
+                            .context
+                            .as_ref()
+                            .and_then(|ctx| dev_handles(ctx).ok())
+                            .and_then(|(h, _)| h.conditional_rendering.as_ref())
+                    {
                         // SAFETY: Paired with `cmd_begin_conditional_rendering_ext` in the same pass.
                         unsafe { (cond.fp().cmd_end_conditional_rendering_ext)(cb) };
                     }
                     if let Some(ref xfb) = transient.xfb {
-                        let tfb = tfb_dev
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let tfb = dev_handles(ctx)?
+                            .0
+                            .transform_feedback
                             .as_ref()
                             .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
                         cmd_end_xfb(tfb, cb, xfb);

@@ -468,8 +468,7 @@ impl ImageStage {
 
         self.check_async_error()?;
         let mut unknown_storage = false;
-        let image_id = self.alloc_image_id();
-        let next_snap = match format {
+        let (target_vk_format, target_supports_storage) = match format {
             TargetFormat::Color(vk_format) => {
                 let storage = self
                     .lookup_color_supports_storage(vk_format)
@@ -477,13 +476,22 @@ impl ImageStage {
                         unknown_storage = true;
                         false
                     });
-                drawn_snapshot(next.key, image_id, vk_format, storage)
+                (vk_format, storage)
             }
-            TargetFormat::Depth(depth_format) => {
-                let vk_format = self.host_depth_format(depth_format);
-                drawn_snapshot(next.key, image_id, vk_format, false)
-            }
+            TargetFormat::Depth(depth_format) => (self.host_depth_format(depth_format), false),
         };
+        let reuse_clean_id = clean_same_key_id.filter(|&cid| {
+            clean_ids.iter().all(|&other| other == cid)
+                && self.mirror.get(next.key).is_some_and(|s| {
+                    s.image_id == cid
+                        && !s.is_partial()
+                        && !s.dirty_on_gpu
+                        && s.base_format == target_vk_format
+                        && s.supports_storage == target_supports_storage
+                })
+        });
+        let image_id = reuse_clean_id.unwrap_or_else(|| self.alloc_image_id());
+        let next_snap = drawn_snapshot(next.key, image_id, target_vk_format, target_supports_storage);
 
         let mut removed = Vec::with_capacity(
             removed_drawn
@@ -492,10 +500,14 @@ impl ImageStage {
                 .saturating_add(usize::from(clean_same_key_id.is_some())),
         );
         removed.extend_from_slice(&removed_drawn);
-        if let Some(clean_id) = clean_same_key_id {
-            removed.push(clean_id);
+        if reuse_clean_id.is_none() {
+            if let Some(clean_id) = clean_same_key_id {
+                removed.push(clean_id);
+            }
+            removed.extend_from_slice(clean_ids);
+        } else if let Some(cid) = reuse_clean_id {
+            self.validated_clean_surfaces.remove(&cid);
         }
-        removed.extend_from_slice(clean_ids);
 
         let work_seq = work_seqs.next()?;
         let pre_mark_seq = self.next_pre_mark_seq();
@@ -557,7 +569,9 @@ impl ImageStage {
             );
         *snapshots = self.mirror.list();
         let mut worker_removed_ids = removed_drawn;
-        if let Some(clean_id) = clean_same_key_id {
+        if reuse_clean_id.is_none()
+            && let Some(clean_id) = clean_same_key_id
+        {
             worker_removed_ids.push(clean_id);
         }
         let sent = self.send_async_worker_msg(WorkerMsg::TrimAndCreateSurfaceAsync(Box::new(

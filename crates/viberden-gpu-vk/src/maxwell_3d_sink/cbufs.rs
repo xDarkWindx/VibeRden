@@ -952,7 +952,10 @@ pub(crate) struct CbufReadCache {
     pub(super) local_arc_count: usize,
     pub(super) phys_index: super::image_writes::PhysChunkIndex<u32>,
     pub(super) inval_scratch: Vec<u32>,
-    pub(super) inval_sig_cache: Box<[(u64, u64); 512]>,
+    /// Direct-mapped `(sig, gen, chunk_disjoint)` memo skipping repeated disjoint Rule 2 checks;
+    /// `chunk_disjoint == true` entries validate against `phys_index.new_chunk_gen()` instead of
+    /// `insert_gen()`, staying hot across cbuf churn in already-indexed 64 KiB chunks.
+    pub(super) inval_sig_cache: Box<[(u64, u64, bool); 512]>,
     /// Physical 4 KiB pages that suffered RO-arm false-sharing invalidations `(strikes, last_inval_frame)`.
     /// Pages with `>= 2` strikes pause RO-arming for 180 frames (permanent at `>= 6` strikes),
     /// unblocking load-time static pages while keeping truly dynamic pages unarmed.
@@ -984,7 +987,7 @@ impl Default for CbufReadCache {
             local_arc_count: 0,
             phys_index: super::image_writes::PhysChunkIndex::new(),
             inval_scratch: Vec::new(),
-            inval_sig_cache: Box::new([(0, 0); 512]),
+            inval_sig_cache: Box::new([(0, 0, false); 512]),
             hot_cbuf_pages: FxHashMap::default(),
             ahead_counters: super::constants_ahead::LocalBackAheadCounters::default(),
             diag: CbufCacheDiag::default(),
@@ -1463,8 +1466,9 @@ impl CbufReadCache {
     }
 
     /// Cached wrapper over [`Self::invalidate_phys_ranges`] skipping repeated non-overlapping
-    /// physical-range invalidations (e.g. `ZPass` reports or compute writes) while no new cbuf
-    /// slot has been inserted into `phys_index`.
+    /// physical-range invalidations (e.g. `ZPass` reports or RT/compute writes). Queries that
+    /// hit zero 64 KiB chunks (`chunk_disjoint == true`) validate against `new_chunk_gen()` so
+    /// cbuf churn within already-indexed chunks never busts the memo.
     #[inline]
     pub(super) fn invalidate_phys_ranges_with_sig(
         &mut self,
@@ -1472,39 +1476,56 @@ impl CbufReadCache {
         sorted_pa_len: &[(u64, u64)],
         mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
     ) -> bool {
-        let cur_gen = self.phys_index.insert_gen();
+        let cur_new_chunk_gen = self.phys_index.new_chunk_gen();
+        let cur_insert_gen = self.phys_index.insert_gen();
         let slot_idx = if sig != 0 {
             let idx = usize::try_from(sig.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55).unwrap_or(0);
-            if self.inval_sig_cache[idx] == (sig, cur_gen) {
+            let e = self.inval_sig_cache[idx];
+            if e.0 == sig && ((e.2 && e.1 == cur_new_chunk_gen) || (!e.2 && e.1 == cur_insert_gen))
+            {
                 return false;
             }
             Some(idx)
         } else {
             None
         };
-        let touched = self.invalidate_phys_ranges(sorted_pa_len, mask);
+        let (touched, chunk_disjoint) = self.invalidate_phys_ranges_inner(sorted_pa_len, mask);
         if let Some(idx) = slot_idx {
-            self.inval_sig_cache[idx] = (sig, self.phys_index.insert_gen());
+            let gen_now = if chunk_disjoint {
+                self.phys_index.new_chunk_gen()
+            } else {
+                self.phys_index.insert_gen()
+            };
+            self.inval_sig_cache[idx] = (sig, gen_now, chunk_disjoint);
         }
         touched
     }
 
     /// Evicts any alive slab entry whose physical backing overlaps `sorted_pa_len`
     /// (`docs/architecture.md` §5.4 Rule 2).
+    #[cfg(test)]
     pub(super) fn invalidate_phys_ranges(
         &mut self,
         sorted_pa_len: &[(u64, u64)],
         mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
     ) -> bool {
+        self.invalidate_phys_ranges_inner(sorted_pa_len, mask).0
+    }
+
+    fn invalidate_phys_ranges_inner(
+        &mut self,
+        sorted_pa_len: &[(u64, u64)],
+        mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
+    ) -> (bool, bool) {
         if sorted_pa_len.is_empty() || self.slab.is_empty() {
-            return false;
+            return (false, true);
         }
         let mut candidates = std::mem::take(&mut self.inval_scratch);
         self.phys_index
             .collect_candidates(sorted_pa_len, mask, &mut candidates);
         if candidates.is_empty() {
             self.inval_scratch = candidates;
-            return false;
+            return (false, true);
         }
         if candidates.len() > 1 {
             candidates.sort_unstable();
@@ -1575,7 +1596,7 @@ impl CbufReadCache {
         candidates.clear();
         self.inval_scratch = candidates;
         if evict_stack_len == 0 && evict_overflow.is_empty() {
-            return false;
+            return (false, false);
         }
         if evict_overflow.is_empty() {
             for &idx in evict_stack.get(..evict_stack_len).unwrap_or(&[]) {
@@ -1586,7 +1607,7 @@ impl CbufReadCache {
                 self.evict_slot(idx);
             }
         }
-        true
+        (true, false)
     }
 
     pub(crate) const fn diag(&self) -> CbufCacheDiag {
@@ -4299,34 +4320,26 @@ fn draw_stage_cpu_read_cbuf_mask(
     resolve_cpu_read_cbuf_mask(fixed, uses_bindless, bindless_cb_slot)
 }
 
-/// Fast-path batch constant-buffer adoption for cached VS/FS draw preambles when `constants_ahead`
-/// is `On` and every window matches precomputed bindings and passes `verify_constants_ahead_batch`.
-/// Leaves `ahead.found` untouched and returns `false` on any miss/partial/verify/arm_ro case so
-/// the caller can fall back seamlessly to [`fetch_all_draw_cbufs_cached`].
-#[cold]
-#[inline(never)]
-fn rollback_taken_cbufs_ahead(
-    cbufs: &mut Vec<(ShaderStage, u32, CbufData)>,
-    cbuf_ids: &mut Vec<u64>,
-    found_slots: &mut [Option<Arc<viberden_gpu_core::maxwell::FoundConstants>>],
-) -> bool {
-    let mut ahead_idx = 0usize;
-    for (_, binding, data) in cbufs.drain(..) {
-        if !NativeRootTables::is_bank(binding) {
-            if let CbufData::Found(arc, _) = data
-                && let Some(slot) = found_slots.get_mut(ahead_idx)
-            {
-                *slot = Some(arc);
-            }
-            ahead_idx = ahead_idx.saturating_add(1);
-        }
-    }
-    cbuf_ids.clear();
-    false
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrecomputedCbufTake {
+    /// Plan/mapping/needs did not match; caller runs `fetch_all_draw_cbufs_cached`.
+    Fallback,
+    /// Every slot adopted cleanly without mutating `bus` (`BusEpochSnapshot` remains valid).
+    AllFast,
+    /// Completed via per-slot partial-miss rescue or `arm_ro` (`BusEpochSnapshot` must refresh).
+    Rescued,
 }
 
+/// Fast-path batch constant-buffer adoption with per-slot partial-miss rescue for cached VS/FS
+/// draw preambles when `constants_ahead` is `On`.
+///
+/// Runs `verify_constants_ahead_batch` once, adopts every verified `Clean`/`EqualBytes` slot
+/// directly in O(1) (handling one-shot `request_arm_ro` hints inline without rolling back), and
+/// fetches only the individual missed slots through `cbuf_cache` / `resident_ubo_ctx` instead of
+/// rolling back and re-running `fetch_all_draw_cbufs_cached` across all N cbufs.
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "reuses caller scratch Vecs, preamble plan, and mapping epochs without extra wrappers"
 )]
 #[inline]
@@ -4336,25 +4349,28 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
     matched_needs: &mut Option<(Arc<DrawConstantNeeds>, bool)>,
     cmd: &Maxwell3dDrawSnapshot,
     cur_mapping: (Option<u64>, Option<u64>),
-    bus: &dyn GpuMemoryBus,
+    vs_cpu_read_mask: u32,
+    fs_cpu_read_mask: u32,
+    bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
-    resident_ubos: &mut Vec<(ShaderStage, u32, u64, u64, usize)>,
+    mut resident_ubo_ctx: Option<ResidentUboCtx<'_>>,
+    zero_cbuf_counter: &AtomicU64,
     cbufs: &mut Vec<(ShaderStage, u32, CbufData)>,
     cbuf_ids: &mut Vec<u64>,
     ahead: &mut ConstantsAhead,
     shared: &ConstantsShared,
-) -> bool {
+) -> Result<PrecomputedCbufTake, GpuExecError> {
     let n = plan.len();
     if n == 0
         || ahead.found.len() != ahead_len
         || shared.mode() != viberden_policy::ConstantsAheadMode::On
         || (ahead_len > 0 && cur_mapping != (Some(ahead.mapping.0), Some(ahead.mapping.1)))
     {
-        return false;
+        return Ok(PrecomputedCbufTake::Fallback);
     }
     let zero_past_range = cbuf_cache.zero_past_range;
     let Some(needs_arc) = ahead.needs.as_ref() else {
-        return false;
+        return Ok(PrecomputedCbufTake::Fallback);
     };
     let needs_ok = if let Some((cached_arc, cached_z)) = matched_needs.as_ref()
         && *cached_z == zero_past_range
@@ -4380,86 +4396,141 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
         false
     };
     if !needs_ok {
-        return false;
+        return Ok(PrecomputedCbufTake::Fallback);
     }
     let mut prechecked = [ConstantsAheadCheck::Unchecked; 32];
     let Some(prechecked_slice) = prechecked.get_mut(..ahead_len) else {
-        return false;
+        return Ok(PrecomputedCbufTake::Fallback);
     };
     if ahead_len > 0 && !bus.verify_constants_ahead_batch(&ahead.found, prechecked_slice) {
-        return false;
+        return Ok(PrecomputedCbufTake::Fallback);
     }
     cbufs.clear();
     cbuf_ids.clear();
-    resident_ubos.clear();
+    if let Some((_, _, out_res_ubos)) = resident_ubo_ctx.as_mut() {
+        out_res_ubos.clear();
+    }
     if cbufs.capacity() < n {
         cbufs.reserve(n);
     }
     if cbuf_ids.capacity() < n {
         cbuf_ids.reserve(n);
     }
-    // Fuse validation and extraction into one pass over `plan` (handling both memory-backed
-    // `ConstantsAhead` windows and Ampere `NativeRootTables` banks `24..=31`); the `<0.03%` miss
-    // path restores taken slots losslessly without atomic refcount churn on the 99.97% hit path.
+    let mut taken_count = 0_u64;
     let mut compared = 0_u64;
+    let mut mutated_bus = false;
     let mut ahead_idx = 0usize;
-    let mut all_ok = true;
+    let mut epochs: Option<CbufEpochSnapshot> = None;
     let native_root_tables = cmd.native_root_tables.as_deref();
+    let too_long = |_| GpuExecError::LimitExceeded {
+        field: "max_surface_bytes",
+        actual: usize::MAX,
+        limit: DEFAULT_MAX_SURFACE_BYTES,
+    };
     for p in plan {
         if p.is_root_table {
-            let Ok((data, cid)) = fetch_native_root_table_cached(
+            let (data, cid) = fetch_native_root_table_cached(
                 cbuf_cache,
                 native_root_tables,
                 u32::from(p.slot),
                 p.whole,
                 u64::from(p.declared).max(16),
-            ) else {
-                all_ok = false;
-                break;
-            };
+            )?;
             cbufs.push((p.stage, u32::from(p.slot), data));
             cbuf_ids.push(cid);
             continue;
         }
-        let Some(&status) = prechecked_slice.get(ahead_idx) else {
-            all_ok = false;
-            break;
-        };
-        let Some(opt_f) = ahead.found.get_mut(ahead_idx) else {
-            all_ok = false;
-            break;
-        };
+        let status = prechecked_slice
+            .get(ahead_idx)
+            .copied()
+            .unwrap_or(ConstantsAheadCheck::Unchecked);
+        let opt_f = ahead.found.get_mut(ahead_idx);
         ahead_idx = ahead_idx.saturating_add(1);
-        if status == ConstantsAheadCheck::EqualBytes {
-            compared = compared.saturating_add(1);
-        } else if status != ConstantsAheadCheck::Clean {
-            all_ok = false;
-            break;
-        }
-        let Some(found) = opt_f.as_deref() else {
-            all_ok = false;
-            break;
-        };
-        if found.request_arm_ro {
-            all_ok = false;
-            break;
-        }
-        let Some(bound) = cmd
+        let bound = cmd
             .const_buffers
             .get(usize::from(p.group))
             .and_then(|s| s.get(usize::from(p.slot)))
             .copied()
             .flatten()
-        else {
-            all_ok = false;
-            break;
+            .filter(|b| b.address.get() != 0 && b.size > 0);
+        let adopted = if (status == ConstantsAheadCheck::Clean
+            || status == ConstantsAheadCheck::EqualBytes)
+            && let Some(bound_val) = bound
+            && let Some(opt_slot) = opt_f
+            && let Some(found) = opt_slot.as_deref()
+            && found.va == bound_val.address.get()
+        {
+            let (exp_read, exp_len) = if !p.whole {
+                (p.declared.min(bound_val.size), p.declared)
+            } else {
+                ConstantWindow {
+                    group: p.group,
+                    slot: p.slot,
+                    whole: true,
+                    declared: p.declared,
+                }
+                .lens(bound_val.size, zero_past_range)
+            };
+            if found.read == exp_read && found.bytes_len == exp_len {
+                if found.request_arm_ro
+                    && found.read > 0
+                    && (!bus.has_in_flight_image_writes()
+                        || !bus.overlaps_in_flight_image_write(&[(
+                            found.phys,
+                            u64::from(found.read),
+                        )]))
+                {
+                    let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
+                        super::ssbo_cache::ARM_RO_SITE_CBUF,
+                    );
+                    let _ = bus.arm_ro_gpu_range(
+                        GpuVAddr::new(found.va),
+                        ByteLen::new(u64::from(found.read)),
+                    );
+                    mutated_bus = true;
+                }
+                let id = found.id;
+                if let Some(found_arc) = opt_slot.take() {
+                    if status == ConstantsAheadCheck::EqualBytes {
+                        compared = compared.saturating_add(1);
+                    }
+                    taken_count = taken_count.saturating_add(1);
+                    cbuf_ids.push(id);
+                    cbufs.push((p.stage, u32::from(p.slot), CbufData::Found(found_arc, exp_len)));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
         };
-        if bound.address.get() == 0 || bound.address.get() != found.va || bound.size == 0 {
-            all_ok = false;
-            break;
+        if adopted {
+            continue;
         }
-        let (exp_read, exp_len) = if !p.whole {
-            (p.declared.min(bound.size), p.declared)
+        // Partial-miss rescue: fetch only this single slot without rolling back the rest of the
+        // draw's verified constant buffers or re-running `verify_constants_ahead_batch`.
+        mutated_bus = true;
+        let slot_u32 = u32::from(p.slot);
+        let Some(bound_val) = bound else {
+            zero_cbuf_counter.fetch_add(1, Ordering::Relaxed);
+            let min_bytes = u64::from(p.declared).max(16);
+            let len = if p.whole {
+                cbuf_cache.whole_cbuf_len(0, min_bytes)
+            } else {
+                min_bytes
+            };
+            let len_usize = usize::try_from(len).map_err(too_long)?;
+            check_surface_limit(len_usize)?;
+            let (data, cid) = cbuf_cache.zero_cbuf_data(len_usize);
+            cbufs.push((p.stage, slot_u32, data));
+            cbuf_ids.push(cid);
+            continue;
+        };
+        let (read_bytes, buf_bytes) = if !p.whole {
+            (p.declared.min(bound_val.size), p.declared)
         } else {
             ConstantWindow {
                 group: p.group,
@@ -4467,28 +4538,68 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
                 whole: true,
                 declared: p.declared,
             }
-            .lens(bound.size, zero_past_range)
+            .lens(bound_val.size, zero_past_range)
         };
-        if found.read != exp_read || found.bytes_len != exp_len {
-            all_ok = false;
-            break;
+        let len_usize = usize::try_from(buf_bytes).map_err(too_long)?;
+        let read_usize = usize::try_from(read_bytes).map_err(too_long)?;
+        check_surface_limit(len_usize)?;
+        let cpu_mask = if usize::from(p.group) == BIND_GROUP_STAGE_VERTEX {
+            vs_cpu_read_mask
+        } else {
+            fs_cpu_read_mask
+        };
+        let is_cpu_read = 1u32
+            .checked_shl(slot_u32)
+            .is_none_or(|bit| (cpu_mask & bit) != 0);
+        let ep = *epochs.get_or_insert_with(|| {
+            CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos)
+        });
+        let mut known_overlaps_dirty: Option<bool> = None;
+        if !is_cpu_read
+            && read_usize == len_usize
+            && len_usize >= 16
+            && let Some((ssbo_cache, dirty_surfaces, out_res_ubos)) = resident_ubo_ctx.as_mut()
+        {
+            let overlaps = ep.may_overlap_dirty_ssbo(bound_val.address.get(), read_usize as u64)
+                && cbuf_cache.overlaps_dirty_va(bound_val.address.get(), read_usize as u64);
+            known_overlaps_dirty = Some(overlaps);
+            if overlaps
+                && let Some((content_id, buf_offset)) = ssbo_cache.try_get_dirty_resident_ubo_slice(
+                    bound_val.address.get(),
+                    len_usize as u64,
+                    Some(dirty_surfaces),
+                    bus,
+                )
+            {
+                out_res_ubos.push((p.stage, slot_u32, content_id, buf_offset, len_usize));
+                continue;
+            }
         }
-        let id = found.id;
-        if let Some(found_arc) = opt_f.take() {
-            cbuf_ids.push(id);
-            cbufs.push((p.stage, u32::from(p.slot), CbufData::Found(found_arc, exp_len)));
+        let (data, cid, zeroed_any) = cbuf_cache.read_cached_with_epochs(
+            bound_val.address,
+            read_usize,
+            len_usize,
+            ep,
+            known_overlaps_dirty,
+            bus,
+        )?;
+        if zeroed_any {
+            zero_cbuf_counter.fetch_add(1, Ordering::Relaxed);
         }
-    }
-    if !all_ok {
-        return rollback_taken_cbufs_ahead(cbufs, cbuf_ids, &mut ahead.found);
+        cbufs.push((p.stage, slot_u32, data));
+        cbuf_ids.push(cid);
     }
     ahead.found.clear();
-    if ahead_len > 0 {
+    if taken_count > 0 {
         cbuf_cache
             .ahead_counters
-            .record_fast_batch(shared, ahead_len as u64, compared);
+            .record_fast_batch(shared, taken_count, compared);
     }
-    true
+    Ok(if mutated_bus {
+        PrecomputedCbufTake::Rescued
+    } else {
+        PrecomputedCbufTake::AllFast
+    })
 }
 
 #[expect(

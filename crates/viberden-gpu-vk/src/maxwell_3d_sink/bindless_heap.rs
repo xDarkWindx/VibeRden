@@ -1800,10 +1800,15 @@ pub(super) struct CachedBindlessHeapState {
     /// fast-path skips when inline cbuf writes touch unrelated 2 MiB regions.
     pub(super) unarmed_watch_regions: RegionEpochs,
     pub(super) unarmed_watch_regions_dirty: bool,
-    /// Parallel `SoA` arrays for 2 MiB physical region armed-invalidation epochs (`16 B/entry`)
-    /// and the `watched_ranges` indices sharing each region.
+    /// Parallel `SoA` arrays for 2 MiB physical region armed-invalidation epochs (`16 B/entry`),
+    /// `watched_ranges` indices sharing each region, live texture refcounts (so unwatched/evicted
+    /// textures cleanly prune dead regions), and per-region refcounted 64 KiB subregions.
     pub(super) watched_region_epochs: Vec<(usize, u64)>,
     pub(super) watched_region_entries: Vec<Vec<usize>>,
+    pub(super) watched_region_live: Vec<u32>,
+    pub(super) watched_region_sub_epochs: Vec<Vec<(u8, u32, u32)>>,
+    pub(super) watched_region_sub_masks: Vec<u32>,
+    pub(super) watched_subregions_supported: bool,
     /// Maps `region_idx` -> index in `watched_region_epochs` / `watched_region_entries`.
     pub(super) watched_region_map: FxHashMap<usize, usize>,
     /// Resident RT slots currently bound in the heap (`Direct` vs `FeedbackCopy` re-evaluated per draw).
@@ -2010,40 +2015,297 @@ impl CachedBindlessHeapState {
                 }
             }
         }
-        let mut last_region = None;
+        let is_known = seen.nobody_wrote_watched_pages(bus);
+        let mut last_region: Option<(usize, usize)> = None;
+        let mut last_subregion: Option<usize> = None;
         for &(page, _) in stamps.iter() {
-            let region = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT);
-            let Ok(region) = region else { continue };
-            if last_region.replace(region) == Some(region) {
-                continue;
-            }
-            let Some(epoch) = read_armed_region_epoch(bus, region) else {
-                continue;
-            };
-            if let Some(&place) = self.watched_region_map.get(&region)
-                && let Some(textures) = self.watched_region_entries.get_mut(place)
+            let place_opt = if let Ok(region) =
+                usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT)
             {
-                // The epoch stays: the others in the region may have changed since they were
-                // compared with it.
-                if !textures.contains(&at) {
-                    textures.push(at);
+                if let Some((prev_reg, prev_place)) = last_region
+                    && prev_reg == region
+                {
+                    Some(prev_place)
+                } else if let Some(epoch) = read_armed_region_epoch(bus, region) {
+                    let place = if let Some(&place) = self.watched_region_map.get(&region) {
+                        // The epoch stays: the others in the region may have changed since they
+                        // were compared with it.
+                        if let Some(textures) = self.watched_region_entries.get_mut(place)
+                            && !textures.contains(&at)
+                        {
+                            textures.push(at);
+                        }
+                        if let Some(live) = self.watched_region_live.get_mut(place) {
+                            *live = live.saturating_add(1);
+                        }
+                        place
+                    } else {
+                        let epoch = if is_known { epoch } else { u64::MAX };
+                        let place = self.watched_region_epochs.len();
+                        self.watched_region_map.insert(region, place);
+                        self.watched_region_epochs.push((region, epoch));
+                        self.watched_region_entries.push(vec![at]);
+                        self.watched_region_live.push(1);
+                        if self.watched_subregions_supported {
+                            self.watched_region_sub_epochs.push(Vec::new());
+                            self.watched_region_sub_masks.push(0);
+                        }
+                        place
+                    };
+                    last_region = Some((region, place));
+                    Some(place)
+                } else {
+                    None
                 }
             } else {
-                let is_known = seen.nobody_wrote_watched_pages(bus);
-                let epoch = if is_known { epoch } else { u64::MAX };
-                self.watched_region_map
-                    .insert(region, self.watched_region_epochs.len());
-                self.watched_region_epochs.push((region, epoch));
-                self.watched_region_entries.push(vec![at]);
+                None
+            };
+            if self.watched_subregions_supported
+                && let Some(place) = place_opt
+                && let Ok(sub) = usize::try_from(
+                    page.get() >> viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT,
+                )
+                && last_subregion.replace(sub) != Some(sub)
+            {
+                let sub_off = (sub & 31) as u8;
+                let bit = 1_u32 << sub_off;
+                if let Some(mask) = self.watched_region_sub_masks.get_mut(place) {
+                    if (*mask & bit) != 0 {
+                        if let Some(subs) = self.watched_region_sub_epochs.get_mut(place)
+                            && let Some((_, _, sub_live)) =
+                                subs.iter_mut().find(|(off, _, _)| *off == sub_off)
+                        {
+                            *sub_live = sub_live.saturating_add(1);
+                        }
+                    } else if let Some(sub_ep) = bus.physical_subregion_armed_invalidation_epoch(sub)
+                    {
+                        *mask |= bit;
+                        let ep = if is_known { sub_ep } else { u32::MAX };
+                        if let Some(subs) = self.watched_region_sub_epochs.get_mut(place) {
+                            subs.push((sub_off, ep, 1));
+                        }
+                    } else {
+                        self.watched_subregions_supported = false;
+                        self.watched_region_sub_epochs.clear();
+                        self.watched_region_sub_masks.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Retires `watched_ranges[at]` and decrements live refcounts on its 2 MiB regions and 64 KiB
+    /// subregions, swap-removing any bucket whose live count hits 0 so evicted/replaced dynamic
+    /// textures never trigger ghost `wat` alarms forever.
+    fn retire_watched_range(&mut self, at: usize) {
+        let Some(watched) = self.watched_ranges.get_mut(at) else {
+            return;
+        };
+        if watched.0 == u32::MAX {
+            return;
+        }
+        watched.0 = u32::MAX;
+        let stamps = std::mem::replace(&mut watched.4, Arc::from([]));
+        if stamps.is_empty() || self.watched_region_live.len() != self.watched_region_epochs.len() {
+            return;
+        }
+        let has_subs = self.watched_subregions_supported
+            && self.watched_region_sub_epochs.len() == self.watched_region_epochs.len()
+            && self.watched_region_sub_masks.len() == self.watched_region_epochs.len();
+        let mut regions_to_dec: Vec<usize> = Vec::new();
+        let mut last_region: Option<usize> = None;
+        let mut last_sub: Option<usize> = None;
+        for &(page, _) in stamps.iter() {
+            let Ok(region) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
+                continue;
+            };
+            if last_region.replace(region) != Some(region) {
+                regions_to_dec.push(region);
+            }
+            if has_subs
+                && let Ok(sub) = usize::try_from(
+                    page.get() >> viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT,
+                )
+                && last_sub.replace(sub) != Some(sub)
+                && let Some(&place) = self.watched_region_map.get(&region)
+                && let Some(subs) = self.watched_region_sub_epochs.get_mut(place)
+            {
+                let sub_off = (sub & 31) as u8;
+                if let Some(pos) = subs.iter().position(|&(off, _, _)| off == sub_off) {
+                    let rem = subs[pos].2.saturating_sub(1);
+                    if rem == 0 {
+                        subs.swap_remove(pos);
+                        if let Some(mask) = self.watched_region_sub_masks.get_mut(place) {
+                            *mask &= !(1_u32 << sub_off);
+                        }
+                    } else {
+                        subs[pos].2 = rem;
+                    }
+                }
+            }
+        }
+        for region in regions_to_dec {
+            let Some(&place) = self.watched_region_map.get(&region) else {
+                continue;
+            };
+            let rem = self.watched_region_live[place].saturating_sub(1);
+            if rem == 0 {
+                self.watched_region_map.remove(&region);
+                self.watched_region_epochs.swap_remove(place);
+                self.watched_region_entries.swap_remove(place);
+                self.watched_region_live.swap_remove(place);
+                if has_subs {
+                    self.watched_region_sub_epochs.swap_remove(place);
+                    self.watched_region_sub_masks.swap_remove(place);
+                }
+                if let Some(&(moved_reg, _)) = self.watched_region_epochs.get(place) {
+                    self.watched_region_map.insert(moved_reg, place);
+                }
+            } else {
+                self.watched_region_live[place] = rem;
+            }
+        }
+    }
+
+    /// Returns `true` when every live RO-armed watched texture is proved untouched via either its
+    /// 2 MiB region epochs (L1) or its per-region 64 KiB subregion epochs (L2, settling coarse
+    /// 2 MiB region bumps in place when only unrelated 64 KiB subregions changed).
+    #[inline]
+    fn watched_regions_or_subregions_clean(&mut self, bus: &dyn GpuMemoryBus) -> bool {
+        if self.watched_region_epochs.is_empty() {
+            return false;
+        }
+        if bus.all_physical_region_armed_epochs_match(&self.watched_region_epochs) == Some(true) {
+            return true;
+        }
+        if !self.watched_subregions_supported
+            || self.watched_region_sub_epochs.len() != self.watched_region_epochs.len()
+        {
+            return false;
+        }
+        const SUB_SHIFT: usize = (REGION_WRITE_EPOCH_PAGE_SHIFT
+            - viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT)
+            as usize;
+        for ((region_idx, last_reg_ep), subs) in self
+            .watched_region_epochs
+            .iter_mut()
+            .zip(&self.watched_region_sub_epochs)
+        {
+            let Some(cur_reg) = read_armed_region_epoch(bus, *region_idx) else {
+                return false;
+            };
+            if cur_reg == *last_reg_ep {
+                continue;
+            }
+            if subs.is_empty() {
+                return false;
+            }
+            let sub_base = *region_idx << SUB_SHIFT;
+            for &(sub_off, saved_sub_ep, _) in subs {
+                if bus.physical_subregion_armed_invalidation_epoch(sub_base | usize::from(sub_off))
+                    != Some(saved_sub_ep)
+                {
+                    return false;
+                }
+            }
+            // Safe: `cur_reg` was loaded with Acquire BEFORE checking `subs` with Acquire, and
+            // `HostMemory` stores `subs` with Release BEFORE storing `regs` with Release.
+            *last_reg_ep = cur_reg;
+        }
+        true
+    }
+
+    fn refresh_watched_region_subregions(
+        &mut self,
+        region_idx: usize,
+        writes_seen: WritesSeen,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        if !self.watched_subregions_supported {
+            return;
+        }
+        let Some(&place) = self.watched_region_map.get(&region_idx) else {
+            return;
+        };
+        const SUB_SHIFT: usize = (REGION_WRITE_EPOCH_PAGE_SHIFT
+            - viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT)
+            as usize;
+        let sub_base = region_idx << SUB_SHIFT;
+        let Some(subs) = self.watched_region_sub_epochs.get_mut(place) else {
+            return;
+        };
+        let mut all_ok = true;
+        for (sub_off, last_ep, _) in subs.iter_mut() {
+            if let Some(cur_ep) =
+                bus.physical_subregion_armed_invalidation_epoch(sub_base | usize::from(*sub_off))
+            {
+                *last_ep = cur_ep;
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if !all_ok {
+            self.watched_subregions_supported = false;
+            self.watched_region_sub_epochs.clear();
+            self.watched_region_sub_masks.clear();
+        } else if !writes_seen.nobody_wrote_watched_pages(bus) {
+            for (_, last_ep, _) in subs.iter_mut() {
+                *last_ep = u32::MAX;
+            }
+        }
+    }
+
+    fn refresh_all_watched_subregions_after_scan(
+        &mut self,
+        writes_seen: WritesSeen,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        if !self.watched_subregions_supported
+            || self.watched_region_sub_epochs.len() != self.watched_region_epochs.len()
+        {
+            return;
+        }
+        const SUB_SHIFT: usize = (REGION_WRITE_EPOCH_PAGE_SHIFT
+            - viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT)
+            as usize;
+        let mut all_ok = true;
+        for (&(region_idx, _), subs) in self
+            .watched_region_epochs
+            .iter()
+            .zip(&mut self.watched_region_sub_epochs)
+        {
+            let sub_base = region_idx << SUB_SHIFT;
+            for (sub_off, last_ep, _) in subs.iter_mut() {
+                if let Some(cur_ep) = bus
+                    .physical_subregion_armed_invalidation_epoch(sub_base | usize::from(*sub_off))
+                {
+                    *last_ep = cur_ep;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok {
+                break;
+            }
+        }
+        if !all_ok {
+            self.watched_subregions_supported = false;
+            self.watched_region_sub_epochs.clear();
+            self.watched_region_sub_masks.clear();
+        } else if !writes_seen.nobody_wrote_watched_pages(bus) {
+            for subs in &mut self.watched_region_sub_epochs {
+                for (_, last_ep, _) in subs.iter_mut() {
+                    *last_ep = u32::MAX;
+                }
             }
         }
     }
 
     pub(super) fn unwatch(&mut self, slot: u32) {
         if let Some(&at) = self.watch_of_slot.get(&slot) {
-            if let Some(watched) = self.watched_ranges.get_mut(at) {
-                watched.0 = u32::MAX;
-            }
+            self.retire_watched_range(at);
             self.unarmed_watch_snapshots.remove(&at);
             let before = self.unarmed_watch_indices.len();
             self.unarmed_watch_indices.retain(|&unarmed| unarmed != at);
@@ -2352,9 +2614,7 @@ impl CachedBindlessHeapState {
                     || (!self.tsc_page_stamps.is_empty()
                         && self.tsc_region_epochs.is_valid_or_settle(bus)))
                 && (self.watched_ranges.is_empty()
-                    || (!self.watched_region_epochs.is_empty()
-                        && bus.all_physical_region_armed_epochs_match(&self.watched_region_epochs)
-                            == Some(true)))
+                    || self.watched_regions_or_subregions_clean(bus))
             {
                 self.armed_invalidation_epoch = cur_armed;
                 true
@@ -2441,9 +2701,7 @@ impl CachedBindlessHeapState {
             let watched_ok = self.watched_ranges.is_empty()
                 || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch)
                 || (!mapping_changed
-                    && !self.watched_region_epochs.is_empty()
-                    && bus.all_physical_region_armed_epochs_match(&self.watched_region_epochs)
-                        == Some(true)
+                    && self.watched_regions_or_subregions_clean(bus)
                     && {
                         if cur_armed.is_some() {
                             self.watched_armed_epoch = cur_armed;
@@ -3321,13 +3579,9 @@ impl CachedBindlessHeapState {
             if armed_watches_unchanged {
                 // Every RO-armed watched texture stayed untouched since `watched_armed_epoch`;
                 // only check any unarmed watched slots (typically 0).
-            } else if !mapping_changed
-                && !self.watched_region_epochs.is_empty()
-                && bus.all_physical_region_armed_epochs_match(&self.watched_region_epochs)
-                    == Some(true)
-            {
-                // Single batched scan across contiguous `(region_idx, epoch)` pairs proved every
-                // watched 2 MiB region untouched.
+            } else if !mapping_changed && self.watched_regions_or_subregions_clean(bus) {
+                // Single batched scan across contiguous 2 MiB regions or 64 KiB subregions proved
+                // every live watched texture untouched.
                 if cur_armed.is_some() {
                     self.watched_armed_epoch = cur_armed;
                 }
@@ -3337,13 +3591,19 @@ impl CachedBindlessHeapState {
             {
                 // Fast path: either mappings are unchanged or we have exact invalidated VA/PA
                 // ranges. Check each unique 2 MiB physical region's armed-invalidation epoch with
-                // a single atomic load (completely immune to inline cbufs / unarmed writes in the
-                // same 2 MiB region and armed disarms in other regions).
+                // a single atomic load (and settle unrelated 64 KiB subregion bumps in place).
                 let mut invalidated_watch_indices: Vec<usize> = Vec::new();
-                for ((region_idx, last_epoch), entry_indices) in self
+                let mut refreshed_sub_regions: Vec<usize> = Vec::new();
+                const SUB_SHIFT: usize = (REGION_WRITE_EPOCH_PAGE_SHIFT
+                    - viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT)
+                    as usize;
+                let has_subs = self.watched_subregions_supported
+                    && self.watched_region_sub_epochs.len() == self.watched_region_epochs.len();
+                for (place, ((region_idx, last_epoch), entry_indices)) in self
                     .watched_region_epochs
                     .iter_mut()
                     .zip(&self.watched_region_entries)
+                    .enumerate()
                 {
                     let Some(cur_ep) = read_armed_region_epoch(bus, *region_idx) else {
                         return HeapCacheOutcome::Miss(HeapMissReason::Watch);
@@ -3353,7 +3613,26 @@ impl CachedBindlessHeapState {
                     if cur_ep == *last_epoch && !phys_inval {
                         continue;
                     }
+                    if !phys_inval
+                        && has_subs
+                        && let Some(subs) = self.watched_region_sub_epochs.get(place)
+                        && !subs.is_empty()
+                    {
+                        let sub_base = *region_idx << SUB_SHIFT;
+                        let subs_clean = subs.iter().all(|&(sub_off, saved_sub_ep, _)| {
+                            bus.physical_subregion_armed_invalidation_epoch(
+                                sub_base | usize::from(sub_off),
+                            ) == Some(saved_sub_ep)
+                        });
+                        if subs_clean {
+                            *last_epoch = cur_ep;
+                            continue;
+                        }
+                    }
                     *last_epoch = cur_ep;
+                    if has_subs {
+                        refreshed_sub_regions.push(*region_idx);
+                    }
                     for &w_idx in entry_indices {
                         let Some(&(slot, va, len, _ep, ref page_stamps)) =
                             self.watched_ranges.get(w_idx)
@@ -3387,12 +3666,13 @@ impl CachedBindlessHeapState {
                     }
                 }
                 for w_idx in invalidated_watch_indices {
-                    if let Some(entry) = self.watched_ranges.get_mut(w_idx) {
-                        entry.0 = u32::MAX;
-                    }
+                    self.retire_watched_range(w_idx);
                 }
                 if incremental_inval && !inval_gpu_vas.is_empty() {
-                    for (slot, va, len, expected_epoch, page_stamps) in &mut self.watched_ranges {
+                    let mut inval_va_indices: Vec<usize> = Vec::new();
+                    for (w_idx, (slot, va, len, expected_epoch, page_stamps)) in
+                        self.watched_ranges.iter_mut().enumerate()
+                    {
                         if *slot == u32::MAX
                             || page_stamps.is_empty()
                             || !va_range_overlaps_any(va.get(), len.get(), &inval_gpu_vas)
@@ -3418,15 +3698,22 @@ impl CachedBindlessHeapState {
                                 );
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
-                            *slot = u32::MAX;
+                            inval_va_indices.push(w_idx);
                         }
+                    }
+                    for w_idx in inval_va_indices {
+                        self.retire_watched_range(w_idx);
                     }
                 }
                 if cur_armed.is_some() {
                     self.watched_armed_epoch = cur_armed;
                 }
+                for region_idx in refreshed_sub_regions {
+                    self.refresh_watched_region_subregions(region_idx, writes_seen, bus);
+                }
             } else if !self.watched_ranges.is_empty() {
                 let mut watch_idx = 0usize;
+                let mut legacy_inval: Vec<usize> = Vec::new();
                 while let Some((slot, va, len, expected_epoch, page_stamps)) =
                     self.watched_ranges.get_mut(watch_idx)
                 {
@@ -3453,10 +3740,13 @@ impl CachedBindlessHeapState {
                                 );
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
-                            *slot = u32::MAX;
+                            legacy_inval.push(watch_idx);
                         }
                     }
                     watch_idx = watch_idx.saturating_add(1);
+                }
+                for w_idx in legacy_inval {
+                    self.retire_watched_range(w_idx);
                 }
                 if mapping_changed {
                     let mut regions_ok = read_armed_region_epoch(bus, 0).is_some();
@@ -3473,6 +3763,9 @@ impl CachedBindlessHeapState {
                     if !regions_ok {
                         self.watched_region_epochs.clear();
                         self.watched_region_entries.clear();
+                        self.watched_region_live.clear();
+                        self.watched_region_sub_epochs.clear();
+                        self.watched_region_sub_masks.clear();
                         self.watched_region_map.clear();
                     } else if !writes_seen.nobody_wrote_watched_pages(bus) {
                         // The numbers may count a write that came after the search above.
@@ -3483,6 +3776,9 @@ impl CachedBindlessHeapState {
                 }
                 if cur_armed.is_some() {
                     self.watched_armed_epoch = cur_armed;
+                }
+                if mapping_changed {
+                    self.refresh_all_watched_subregions_after_scan(writes_seen, bus);
                 }
             }
             if !self.unarmed_watch_indices.is_empty()
@@ -4230,6 +4526,10 @@ mod tests {
             unarmed_watch_regions_dirty: false,
             watched_region_epochs: Vec::new(),
             watched_region_entries: Vec::new(),
+            watched_region_live: Vec::new(),
+            watched_region_sub_epochs: Vec::new(),
+            watched_region_sub_masks: Vec::new(),
+            watched_subregions_supported: true,
             watched_region_map: FxHashMap::default(),
             resident_slots,
             mip_chain_slots,

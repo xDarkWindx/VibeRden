@@ -890,6 +890,9 @@ pub(super) struct LastDrawPreambleCache {
     /// Last `Arc<DrawConstantNeeds>` + `is_zero_past_range` proven identical to `payload.cbuf_plan`
     /// so consecutive draws validate front needs in a single `Arc::ptr_eq`.
     pub(super) matched_const_needs: Option<(Arc<DrawConstantNeeds>, bool)>,
+    /// Per-preamble L0 memo of resolved RO SSBO slices keyed on source `cbuf_id`s and mapping/arm
+    /// epochs, bypassing cbuf pointer parsing and 16-slot `ro_ssbo_windows` scans on steady draws.
+    pub(super) ro_ssbo_l0: Option<super::data_stage::DrawRoSsboL0>,
 }
 
 /// Immutable resident RT + ZETA attachment requirements shared across consecutive draws hitting
@@ -1738,7 +1741,7 @@ impl WorkerDropHandle {
         cbuf_arc_pool: CbufArcPool,
         preamble_arc_pool: PreambleArcPool,
     ) -> Option<Self> {
-        let (tx, rx) = mpsc::sync_channel::<WorkerDropBatch>(64);
+        let (tx, rx) = mpsc::sync_channel::<WorkerDropBatch>(512);
         let join = std::thread::Builder::new()
             .name(String::from("viberden-vk-drop"))
             .spawn(move || {
@@ -1804,6 +1807,9 @@ pub(super) struct WorkerState {
     #[cfg(test)]
     pub(super) allow_d24_unorm_s8: bool,
     pub(super) session: Option<Maxwell3dVkSession>,
+    /// Cached Vulkan device handle for the active `session` so hot draws and compute dispatches
+    /// pass `&ash::Device` without per-draw `Arc::clone` atomic traffic.
+    pub(super) session_dev: Option<Arc<ash::Device>>,
     /// Counters while there is no session to draw with.
     pub(super) zpass_without_session: ZPassLedger,
     pub(super) depth_reconfigures: Arc<AtomicU64>,
@@ -2498,6 +2504,7 @@ impl WorkerState {
             self.save_pipeline_cache_if_configured();
             self.cpu_copies.drop_copies();
             if let Some(mut old) = self.session.take() {
+                self.session_dev = None;
                 *self
                     .urgent_early_land
                     .session_alive
@@ -2618,6 +2625,7 @@ impl WorkerState {
             self.device_local_bytes
                 .store(session.device_local_bytes(), Ordering::Release);
             session.restore_zpass_ledger(std::mem::take(&mut self.zpass_without_session));
+            self.session_dev = session.device_arc();
             self.session = Some(session);
             *self
                 .urgent_early_land
@@ -2742,15 +2750,11 @@ impl WorkerState {
         let shared_ssbo_refs = map_worker_shared_ssbos(&req.shared_ssbo_groups);
         let si_refs = map_worker_storage_images(&req.storage_images);
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
-        let heap_resident = req
-            .heap
-            .as_mut()
-            .map_or_else(Vec::new, |h| std::mem::take(&mut h.resident));
         let kind = worker_draw_kind_to_draw_kind(req);
         let heap_textures = heap_texture_uploads(req.heap.as_ref());
         let heap = req.heap.as_ref().map(|h| HeapDrawInput {
             textures: &heap_textures,
-            resident_bindings: heap_resident,
+            resident_bindings: &h.resident,
             pool_slots: h.pool_slots,
             places: &h.places,
             cleared_tics: &h.cleared_tics,
@@ -2999,7 +3003,12 @@ impl WorkerState {
     ) -> Result<ResidentDrawOutput, VkBackendError> {
         let diag_tick = self.draw_diag_tick;
         self.draw_diag_tick = diag_tick.wrapping_add(1);
-        let session = self.ensure_session_resident(&req.target)?;
+        let _ = self.ensure_session_resident(&req.target)?;
+        let session = self
+            .session
+            .as_mut()
+            .ok_or(VkBackendError::RecorderStateViolation("session_missing"))?;
+        let session_dev = self.session_dev.as_deref();
         let mut vb_stack: [(u32, &[u8]); 8];
         let vb_heap: Vec<(u32, &[u8])>;
         let vb_refs: &[(u32, &[u8])] = if req.vertex_buffers.is_empty() {
@@ -3079,6 +3088,7 @@ impl WorkerState {
         }
         let ssbo_heap: Vec<(ShaderStage, u32, &[u8])>;
         let ssbo_refs: &[(ShaderStage, u32, &[u8])] = if req.ssbos.is_empty() {
+            session.resident_ssbos.clear_draw_resident_bindings();
             &[]
         } else {
             session.resident_ssbos.begin_resident_bindings();
@@ -3096,6 +3106,7 @@ impl WorkerState {
                     has_inline = true;
                 }
             }
+            session.resident_ssbos.finish_resident_bindings();
             if !has_inline {
                 &[]
             } else {
@@ -3128,14 +3139,10 @@ impl WorkerState {
             .as_deref()
             .map_or(req.zeta.as_ref(), |c| c.zeta.as_ref());
         let zeta_depth_fmt = req_zeta.map(|z| z.depth_format);
-        let heap_resident = req
-            .heap
-            .as_mut()
-            .map_or_else(Vec::new, |h| std::mem::take(&mut h.resident));
         let heap_textures = heap_texture_uploads(req.heap.as_ref());
         let heap = req.heap.as_ref().map(|h| HeapDrawInput {
             textures: &heap_textures,
-            resident_bindings: heap_resident,
+            resident_bindings: &h.resident,
             pool_slots: h.pool_slots,
             places: &h.places,
             cleared_tics: &h.cleared_tics,
@@ -3164,8 +3171,7 @@ impl WorkerState {
             .as_deref()
             .map(|p| &p.stream_attr_ends);
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
-        let out = session.execute_resident_draw(
-            &ResidentDrawRequest {
+        let draw_req = ResidentDrawRequest {
                 rts: req_rts,
                 zeta: req_zeta,
                 fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
@@ -3211,9 +3217,12 @@ impl WorkerState {
                 preamble_id,
                 cond_seq: req.cond_seq,
                 kind,
-            },
-            force_flush,
-        )?;
+            };
+        let out = if let Some(dev) = session_dev {
+            session.execute_resident_draw_with_dev(dev, &draw_req, force_flush)?
+        } else {
+            session.execute_resident_draw(&draw_req, force_flush)?
+        };
         if force_flush || (diag_tick & 63) == 0 {
             let pipelines_evicted = session.pipelines_evicted();
             let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
@@ -3554,6 +3563,7 @@ impl WorkerState {
         self.sync_swapchain_stats();
         self.cpu_copies.drop_copies();
         self.sample_vram();
+        self.session_dev = None;
         let res = match self.session.take() {
             Some(session) => {
                 *self
@@ -4761,9 +4771,19 @@ impl WorkerState {
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
-                let res = self
-                    .ensure_session_resident(&target)
-                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                let res = match self.ensure_session_resident(&target) {
+                    Ok(_) => match self.session.as_mut() {
+                        Some(session) => {
+                            if let Some(dev) = self.session_dev.as_deref() {
+                                session.execute_resident_compute_dispatch_with_dev(dev, &req)
+                            } else {
+                                session.execute_resident_compute_dispatch(&req)
+                            }
+                        }
+                        None => Err(VkBackendError::RecorderStateViolation("session_missing")),
+                    },
+                    Err(e) => Err(e),
+                };
                 self.ack_applied_overlay_patches();
                 self.finish_resident_op(
                     before_rev,
@@ -4787,9 +4807,19 @@ impl WorkerState {
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
-                let res = self
-                    .ensure_session_resident(&target)
-                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                let res = match self.ensure_session_resident(&target) {
+                    Ok(_) => match self.session.as_mut() {
+                        Some(session) => {
+                            if let Some(dev) = self.session_dev.as_deref() {
+                                session.execute_resident_compute_dispatch_with_dev(dev, &req)
+                            } else {
+                                session.execute_resident_compute_dispatch(&req)
+                            }
+                        }
+                        None => Err(VkBackendError::RecorderStateViolation("session_missing")),
+                    },
+                    Err(e) => Err(e),
+                };
                 self.ack_applied_overlay_patches();
                 if self
                     .session
@@ -5469,6 +5499,7 @@ impl WorkerState {
         self.sync_swapchain_stats();
         self.cpu_copies.drop_copies();
         self.sample_vram();
+        self.session_dev = None;
         if let Some(session) = self.session.take() {
             *self
                 .urgent_early_land

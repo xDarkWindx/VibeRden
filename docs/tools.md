@@ -592,7 +592,7 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
 
 - **O que mede:** o tempo que a placa leva em cada command buffer de uma janela de submits e, no modo
   completo, em cada passe de desenho (tamanho, número de draws e o `arquivo:linha` que o encerrou), cada
-  dispatch de compute e cada passagem de imagem (`HO`, com os bytes convertidos).
+  dispatch de compute e cada passagem de imagem (`HO`, com os bytes convertidos e os formatos dos dois lados).
 - **Como ligar:** `VIBERDEN_GPU_PROFILE=cb` (só command buffers) ou qualquer outro valor (tudo);
   `VIBERDEN_GPU_PROFILE_WINDOW=<primeiro>:<quantos>` escolhe os submits (padrão `1080:4`; valor inválido cai
   no padrão, e a primeira linha do arquivo diz a janela usada); `VIBERDEN_GPU_PROFILE_LOG=<arquivo>` (padrão
@@ -600,8 +600,8 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
 - **Como ler:** `sub=<submit> at=<ms desde o primeiro span> gpu=<ms> <rótulo>`. `CB_TOTAL` é o command buffer
   inteiro; o que falta para a soma dos spans de dentro é trabalho sem nome (barreiras e cópias). Para achar a
   janela, veja `[Stop] vk_submits_by_cause: total=` de uma rodada igual e escolha submits dentro da cena.
-- **Interferência:** dois timestamps por span, só dentro da janela; o arquivo é escrito na primeira espera por
-  toda a fila depois dela. Compare tempos de placa no mesmo clock: a RX 9070 XT fica a meio clock (`~1600 MHz`)
+- **Interferência:** dois timestamps por span, só dentro da janela; o arquivo é escrito assim que a placa passa
+  do último submit dela. Compare tempos de placa no mesmo clock: a RX 9070 XT fica a meio clock (`~1600 MHz`)
   enquanto a carga está abaixo de `~65%`.
 
 ### 8.6 Traço de quadro por thread (`VIBERDEN_FRAME_TRACE`)
@@ -757,6 +757,11 @@ python android/build.py --driver <vulkan.so> --ffmpeg <pasta> --install
 ```powershell
 adb shell am instrument -w -e game /sdcard/Android/data/viberden.android/files/games/<jogo> -e seconds 45 -e tap_from 25 viberden.android/.SessionCheck
 ```
+
+- `-e at 16:BUTTON_B,27:DPAD_UP` aperta cada botão do controle no segundo dado, para chegar sempre à mesma cena (o `BUTTON_B` do
+  Android fica no lugar do A do console). A resposta traz em `rate` os quadros de cada segundo.
+- `-e save_at 40` guarda o estado do jogo naquele segundo, e `-e load true`, numa partida seguinte, continua dele (§7). A resposta
+  traz em `state_ms` e `state_bytes` o tempo e o tamanho.
 
 A tela de bloqueio apaga em uns 10 s, e com ela apagada o OnePlus 7 dá a este teste só 2 dos 4 processadores rápidos, a 1,4 GHz. Para
 medir, mantenha a tela acesa com `adb shell input keyevent KEYCODE_WAKEUP` a cada 3 s e confira

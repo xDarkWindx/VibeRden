@@ -2902,7 +2902,12 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
 - **Memória do host para o guest** (`copy_aarch64.rs`) copia por registradores inteiros e em ordem: byte a byte, outro núcleo
   via valores pela metade.
 - **GPU:** o driver vem de um arquivo (`VIBERDEN_VULKAN_DRIVER`), aberto pelo símbolo `HMI`, sem o carregador do Android. Ele
-  não tem superfície nem *swapchain* (`HeadlessSurfaceKind::None`), então a imagem só sai por `--frame-tcp`.
+  não tem superfície nem *swapchain* (`HeadlessSurfaceKind::None`), então a imagem só sai por `--frame-tcp`. A thread da GPU só
+  põe a cópia do quadro na fila e o jogo recebe a tela de volta; quem envia o quadro espera por ela (`present_copies.rs`). Com
+  dois a caminho (`present_places.rs`), o jogo espera no próximo.
+- **Conjunto rápido:** o mesmo do PC, menos `gpu_clock=held`. Segurar o clock com dispatches custa mais do que rende numa placa de
+  telefone: no save de *Echoes of Wisdom* (OnePlus 7), 25,3 e 24,9 FPS com ele, 29,7 e 29,0 sem. O que derrubaria: um telefone em
+  que o driver deixe o clock baixo com a placa ocupada.
   O Adreno 6xx não tem subgrupos no fragmento: ali o pixel lê o quad pelas derivadas do host e, no resto, é a única faixa
   ativa do grupo, estado normal no console (`lower_quad.rs`).
 - **App** (`android/`, Java sem Gradle): roda a CLI como processo próprio, porque a arena do guest e os sinais do NCE não
@@ -2922,7 +2927,7 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
 - **O Android devolve memória preparada:** página só lida é a primeira que o kernel descarta (no OnePlus 7, 3,4 GB residentes viram
   3,2 em 25 s), e com um quarto da RAM reservado sobram de 1 a 2,5 GB sem preparo.
 - **Falta:** jogos de 32 bits (recusados com `nce`), atualizações, DLC e configurações no app, *swapchain* direto (hoje cada
-  quadro é copiado pela CPU: 37 ms na thread da GPU por quadro em *Link's Awakening* no OnePlus 7) e desempenho.
+  quadro ainda passa pela CPU, fora da thread da GPU) e desempenho.
 
 O porte **não é meta das Fases 0–2** (`PRINCIPLES.md`: um backend, uma plataforma até rodar). O resto desta
 seção reserva costuras que hoje custam um tipo ou um parâmetro e depois custariam uma

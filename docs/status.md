@@ -35,7 +35,8 @@ A campanha de desempenho do Switch 2 e os experimentos dela estão todos na `dev
 - **Save states** (architecture §9.2; tools.md §7): salvam e voltam iguais em FE, Ocarina e 14 jogos de Switch 1. RX 9070 XT,
   `first_frame_latency_ms` (sem contar a abertura do arquivo do jogo), `N=2`: FE `4,6–5,2 s` (era `9,2`), Ocarina `5,6–5,9 s` (era `9,1`), Switch 1 `1,3–1,8 s`
   (`N=1`, quatro jogos). O jogo fica parado `1,4 s` (FE), `1,9 s` (Ocarina) e `0,4–0,5 s` (Switch 1) para salvar. Falta: 32 bits,
-  carga no mesmo processo e a rodada na NVIDIA.
+  carga no mesmo processo e a rodada na NVIDIA. No Android (`nce`, OnePlus 7, `N=1`) 7 jogos voltam iguais: carga `0,2–1,1 s`, e
+  guardar leva `2,8–9,4 s` até o fim do arquivo (`71 MB` a `1 GB`); o app ainda não tem botão para isso.
 
 **Falta para jogos específicos:**
 

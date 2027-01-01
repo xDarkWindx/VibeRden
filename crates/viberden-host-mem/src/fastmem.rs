@@ -27,7 +27,7 @@ use crate::coherence::GuestPagePerms;
 use crate::os_vm::query_os_protect;
 #[cfg(windows)]
 use crate::os_vm::query_os_protect_run;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "android")))]
 use crate::os_vm::resident_pages;
 use crate::os_vm::{
     OsVmError, PlaceholderOps, SharedMemorySection, VmProtect, alloc_committed_zero_range,
@@ -1090,7 +1090,7 @@ impl FastmemArena {
         }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "linux", target_os = "android")))]
     pub(crate) fn resident_pages(&self, va_offset: u64, len: u64) -> Option<usize> {
         resident_pages(self.subrange_ptr(va_offset).ok()?, to_usize(len).ok()?)
     }

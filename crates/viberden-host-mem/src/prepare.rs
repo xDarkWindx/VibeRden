@@ -165,7 +165,7 @@ mod tests {
         (memory, arena)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn mapped_memory_gets_its_pages_and_the_rest_is_counted() {
         let (_memory, arena) = arena();
@@ -215,7 +215,7 @@ mod tests {
         preparer.push(0, 8 * MIB);
         let done = preparer.finish();
         assert_eq!((done.ready, done.left), (0, 8 * MIB));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         assert_eq!(arena.resident_pages(0, 8 * MIB), Some(0));
     }
 }

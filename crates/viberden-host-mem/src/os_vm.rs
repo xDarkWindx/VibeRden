@@ -364,6 +364,6 @@ pub(crate) use platform::SharedMemorySection;
 pub(crate) use platform::query_os_protect;
 #[cfg(windows)]
 pub(crate) use platform::query_os_protect_run;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "android")))]
 pub(crate) use platform::resident_pages;
 pub(crate) use platform::touch_pages;

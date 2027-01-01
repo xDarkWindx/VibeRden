@@ -3,6 +3,8 @@
 //!
 //! Zero signal handlers (`sigaction`) are declared or installed (`docs/architecture.md` §15).
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::ffi::c_ulong;
 use std::ffi::{c_char, c_int, c_long, c_void};
 use std::io;
 use std::ptr::{self, NonNull};
@@ -79,6 +81,15 @@ unsafe extern "C" {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn process_vm_readv(
+        pid: c_int,
+        local: *const IoVec,
+        local_count: c_ulong,
+        remote: *const IoVec,
+        remote_count: c_ulong,
+        flags: c_ulong,
+    ) -> isize;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn mremap(
         old_address: *mut c_void,
         old_size: usize,
@@ -100,13 +111,84 @@ unsafe extern "C" {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MADV_POPULATE_READ: c_int = 22;
 
-/// Has the pages of `[ptr, ptr + len)` in place. `false` when some of them cannot be read or the
-/// system does not offer it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const EINVAL: c_int = 22;
+
+/// `struct iovec`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoVec {
+    base: *mut c_void,
+    len: usize,
+}
+
+/// Has the pages of `[ptr, ptr + len)` in place. `false` when some of them cannot be read.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn touch_pages(ptr: NonNull<u8>, len: usize, _scratch: &mut [u8]) -> bool {
     // SAFETY: The advice changes no contents, and the kernel reports a range that is not mapped or
     // not readable as an error.
-    unsafe { madvise(ptr.as_ptr().cast::<c_void>(), len, MADV_POPULATE_READ) == 0 }
+    if unsafe { madvise(ptr.as_ptr().cast::<c_void>(), len, MADV_POPULATE_READ) == 0 } {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(EINVAL) && read_every_page(ptr, len)
+}
+
+/// [`touch_pages`] for kernels without the advice, such as the 4.14 of a phone of 2019. The kernel
+/// reads for us because it reports a page that is closed by now as an error, not as a fault.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_every_page(ptr: NonNull<u8>, len: usize) -> bool {
+    /// The smallest page there is.
+    const PAGE: usize = 4096;
+    /// Pages in one call. The kernel takes up to 1024.
+    const PAGES: usize = 512;
+    let Ok(own) = c_int::try_from(std::process::id()) else {
+        return false;
+    };
+    let mut bytes = [0_u8; PAGES];
+    let mut pages = [IoVec {
+        base: ptr::null_mut(),
+        len: 1,
+    }; PAGES];
+    let mut offsets = (0..len).step_by(PAGE);
+    loop {
+        let mut count = 0_usize;
+        for (page, offset) in pages.iter_mut().zip(offsets.by_ref()) {
+            page.base = ptr.as_ptr().wrapping_add(offset).cast::<c_void>();
+            count = count.saturating_add(1);
+        }
+        if count == 0 {
+            return true;
+        }
+        let into = IoVec {
+            base: bytes.as_mut_ptr().cast::<c_void>(),
+            len: count,
+        };
+        // SAFETY: The first `count` entries of `pages` are set, `count` is at most `PAGES`, and the
+        // kernel writes only the `count` bytes of `into`, which are in `bytes`. It checks the
+        // addresses that it reads from.
+        let read = unsafe {
+            process_vm_readv(own, &raw const into, 1, pages.as_ptr(), count as c_ulong, 0)
+        };
+        if usize::try_from(read) != Ok(count) {
+            return false;
+        }
+    }
+}
+
+/// Pages of `[ptr, ptr + len)` that this process can touch without a page fault.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub(crate) fn resident_pages(ptr: NonNull<u8>, len: usize) -> Option<usize> {
+    use std::io::{Read, Seek, SeekFrom};
+    const PAGE: usize = 4096;
+    let mut table = std::fs::File::open("/proc/self/pagemap").ok()?;
+    let first = u64::try_from(ptr.addr().get() / PAGE).ok()?;
+    table.seek(SeekFrom::Start(first * 8)).ok()?;
+    let mut entries = vec![0_u8; len / PAGE * 8];
+    table.read_exact(&mut entries).ok()?;
+    // Bit 63 of an entry: there is a page.
+    let entries = entries.chunks_exact(8);
+    Some(entries.filter(|entry| entry[7] & 0x80 != 0).count())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

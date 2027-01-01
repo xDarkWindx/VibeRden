@@ -2651,6 +2651,25 @@ impl PageLedger {
         self.mark_gpu_producer_at(owner, paddr, len, WritePos::new(work_seq, 0), fence_seq)
     }
 
+    /// Returns `Ok(Some((page, is_left_closed)))` when `page_paddr` is a valid 4 KiB-aligned page
+    /// with no watches, no sibling stamps, and no live GPU producer extents — eligible for
+    /// unprotected whole-page report tracking (`Vibeden` `query_cache` model, zero `NOACCESS`
+    /// `VirtualProtect` churn).
+    pub fn is_page_unwatched_for_report(
+        &self,
+        page_paddr: GuestPAddr,
+    ) -> Result<Option<(PageIndex, bool)>, PageLedgerError> {
+        if (page_paddr.get() & (GUEST_PAGE_SIZE - 1)) != 0 {
+            return Ok(None);
+        }
+        let (page, _) = self.validate_byte_range(page_paddr, ByteLen::new(GUEST_PAGE_SIZE))?;
+        let rec = self.read_record_or_default(page);
+        let eligible = !rec.has_any_watch()
+            && !self.is_stamped_beside(page)
+            && self.page_producers.of(page).is_empty();
+        Ok(eligible.then_some((page, rec.left_closed)))
+    }
+
     /// Marks `page_paddr` as a whole-page GPU producer when no watcher, sibling `stamped_beside_producer`,
     /// or other producer shares the 4 KiB page; otherwise falls back to exact `[exact_paddr, exact_paddr + exact_len)`.
     /// Returns `(true, batch)` when the whole page was registered.

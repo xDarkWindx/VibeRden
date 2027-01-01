@@ -511,11 +511,39 @@ impl ImageStage {
             self.verify_clear_exact_surface(op.src.address.get(), op.src.width, op.src.height);
             self.verify_clear_exact_surface(op.dst.address.get(), op.dst.width, op.dst.height);
         }
+        if !is_verify_blit && !self.learned_rt_extents.is_empty() {
+            let src_max_x = u32::try_from(src_offsets[0].x.max(src_offsets[1].x)).unwrap_or(u32::MAX);
+            let src_max_y = u32::try_from(src_offsets[0].y.max(src_offsets[1].y)).unwrap_or(u32::MAX);
+            if let Some(&(fp, _)) = src_key.phys_ranges.first()
+                && let Some(&(lw, lh)) =
+                    self.learned_rt_extents.get(&(fp, src_key.width, src_key.height))
+            {
+                if src_max_x <= lw && src_max_y <= lh {
+                    src_key.width = lw;
+                    src_key.height = lh;
+                } else {
+                    self.mark_learned_rt_unsafe(fp, src_key.width, src_key.height);
+                }
+            }
+            let dst_max_x = u32::try_from(dst_offsets[0].x.max(dst_offsets[1].x)).unwrap_or(u32::MAX);
+            let dst_max_y = u32::try_from(dst_offsets[0].y.max(dst_offsets[1].y)).unwrap_or(u32::MAX);
+            if let Some(&(fp, _)) = dst_key.phys_ranges.first()
+                && let Some(&(lw, lh)) =
+                    self.learned_rt_extents.get(&(fp, dst_key.width, dst_key.height))
+            {
+                if dst_max_x <= lw && dst_max_y <= lh {
+                    dst_key.width = lw;
+                    dst_key.height = lh;
+                } else {
+                    self.mark_learned_rt_unsafe(fp, dst_key.width, dst_key.height);
+                }
+            }
+        }
         self.perf.rblit_image_path.fetch_add(1, Ordering::Relaxed);
         let dst_full_overwrite = dst_offsets[0].x == 0
             && dst_offsets[0].y == 0
-            && dst_offsets[1].x == i32::try_from(op.dst.width).unwrap_or(-1)
-            && dst_offsets[1].y == i32::try_from(op.dst.height).unwrap_or(-1);
+            && dst_offsets[1].x == i32::try_from(dst_key.width).unwrap_or(-1)
+            && dst_offsets[1].y == i32::try_from(dst_key.height).unwrap_or(-1);
         let forward_1to1 = src_offsets[1].x > src_offsets[0].x
             && src_offsets[1].y > src_offsets[0].y
             && dst_offsets[1].x > dst_offsets[0].x
@@ -627,11 +655,19 @@ impl ImageStage {
             }
             return Ok(false);
         }
-        let packing = |surface: &Fermi2dSurface, bpp_bytes| ResidentSurfacePackingMeta::Fermi2d {
-            surface: *surface,
-            bpp_bytes,
+        let packing = |surface: &Fermi2dSurface, key: &ResidentSurfaceKey, bpp_bytes| {
+            let mut s = *surface;
+            s.width = key.width;
+            s.height = key.height;
+            ResidentSurfacePackingMeta::Fermi2d {
+                surface: s,
+                bpp_bytes,
+            }
         };
-        let (src_packing, dst_packing) = (packing(&op.src, src_bpp), packing(&op.dst, dst_bpp));
+        let (src_packing, dst_packing) = (
+            packing(&op.src, &src_key, src_bpp),
+            packing(&op.dst, &dst_key, dst_bpp),
+        );
         let target_keys = [
             NextSurface {
                 key: &src_key,

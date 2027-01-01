@@ -354,6 +354,7 @@ pub(super) struct RtZetaMemo {
     host_epoch: Option<u64>,
     topology_epoch: u64,
     land_epoch: u64,
+    learned_rt_epoch: u64,
     seen_changes: Option<u64>,
     target_bounds: (u64, u64),
     cached_reqs: Arc<CachedRtZetaReqs>,
@@ -1026,6 +1027,7 @@ impl ImageStage {
                 Arc::ptr_eq(&m.ctx, ctx_arc)
                     && m.gmmu_gen == gmmu_gen
                     && m.host_epoch == cur_host_for_memo
+                    && m.learned_rt_epoch == self.learned_rt_epoch
                     && m.zeta == zeta_opt
                     && m.depth_format == depth_fmt_opt
                     && m.zeta_writes == zeta_writes
@@ -1062,6 +1064,7 @@ impl ImageStage {
                         && m.land_epoch == cur_land_for_memo;
                     m.gmmu_gen == gmmu_gen
                         && m.host_epoch == cur_host_for_memo
+                        && m.learned_rt_epoch == self.learned_rt_epoch
                         && m.rt_len == ctx.rts.len()
                         && m.fmt_len == ctx.formats.len()
                         && m.zeta == zeta_opt
@@ -1115,17 +1118,19 @@ impl ImageStage {
         if cached_rt_zeta_hit.is_none() {
             for (opt_rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
                 if let Some(rt) = opt_rt {
-                    let surface = build_rt_resident_key(
-                        rt,
+                    let mut rt_eff = *rt;
+                    let mut surface = build_rt_resident_key(
+                        &rt_eff,
                         fmt,
                         drawn_layers,
                         &mut self.phys_range_cache,
                         bus,
                     )?;
+                    let _ = self.apply_learned_rt_extent(&mut surface, Some(&mut rt_eff), None);
                     active_write_ranges.extend_from_slice(&surface.key.phys_ranges);
                     rt_keys.push(Some(DrawnTarget {
                         surface,
-                        rt: *rt,
+                        rt: rt_eff,
                         format: fmt,
                     }));
                 } else {
@@ -1133,16 +1138,17 @@ impl ImageStage {
                 }
             }
             zeta_key_info = if need_ds {
-                let zeta = cmd
+                let mut zeta = cmd
                     .zeta
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
-                let surface = build_zeta_resident_key(
+                let mut surface = build_zeta_resident_key(
                     &zeta,
                     depth_format,
                     drawn_layers,
                     &mut self.phys_range_cache,
                     bus,
                 )?;
+                let _ = self.apply_learned_rt_extent(&mut surface, None, Some(&mut zeta));
                 // Only writable ZETA requires FeedbackCopy when sampled; read-only ZETA is bound in
                 // `DEPTH_STENCIL_READ_ONLY_OPTIMAL` and can be depth-tested and sampled directly.
                 if zeta_writes {
@@ -1324,6 +1330,8 @@ impl ImageStage {
             out_heap_candidates: Vec::new(),
             out_heap_mip_candidates: Vec::new(),
             out_covered: Vec::new(),
+            out_learned_extents: Vec::new(),
+            out_unsafe_extents: Vec::new(),
             perf: Some(&self.perf),
         };
         let t_tex = self.perf.start_timer();
@@ -3988,6 +3996,42 @@ impl ImageStage {
         let mut resident_textures = res_tex_ctx.out_bindings;
         let resident_tex_normalized = res_tex_ctx.out_normalized;
         let resident_tex_ranges = res_tex_ctx.out_guest_ranges;
+        let learned_extents = res_tex_ctx.out_learned_extents;
+        let unsafe_extents = res_tex_ctx.out_unsafe_extents;
+        if !unsafe_extents.is_empty() {
+            for (fp, ow, oh) in unsafe_extents {
+                self.mark_learned_rt_unsafe(fp, ow, oh);
+            }
+        }
+        if !learned_extents.is_empty() {
+            for (fp, ow, oh, lw, lh) in learned_extents {
+                self.record_learned_rt_extent(fp, ow, oh, lw, lh);
+            }
+        }
+        if let Some(ref hf) = heap_fetch {
+            for rb in &hf.resident {
+                if let ResidentTexSource::FeedbackCopy {
+                    surface_key,
+                    copy_extent: Some((ew, eh)),
+                    ..
+                } = &rb.source
+                    && super::resident_textures::is_same_block_linear_footprint(
+                        surface_key,
+                        *ew,
+                        *eh,
+                    )
+                    && let Some(&(fp, _)) = surface_key.phys_ranges.first()
+                {
+                    self.record_learned_rt_extent(
+                        fp,
+                        surface_key.width,
+                        surface_key.height,
+                        *ew,
+                        *eh,
+                    );
+                }
+            }
+        }
 
         let active_zeta_target = cached_rt_zeta_hit
             .as_ref()
@@ -4554,6 +4598,7 @@ impl ImageStage {
                         host_epoch: cur_host_for_memo,
                         topology_epoch: cur_topology_for_memo,
                         land_epoch: cur_land_for_memo,
+                        learned_rt_epoch: self.learned_rt_epoch,
                         seen_changes: (cur_mirror_for_memo != 0)
                             .then(|| self.mirror.changes().now()),
                         target_bounds,

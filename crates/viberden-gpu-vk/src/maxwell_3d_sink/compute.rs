@@ -839,6 +839,8 @@ impl ImageStage {
                     out_heap_candidates: Vec::new(),
                     out_heap_mip_candidates: Vec::new(),
                     out_covered: Vec::new(),
+                    out_learned_extents: Vec::new(),
+                    out_unsafe_extents: Vec::new(),
                     perf: Some(&self.perf),
                 },
                 made: (storage_images.iter())
@@ -858,8 +860,16 @@ impl ImageStage {
                 None,
                 Some(&mut textures),
             );
+            let learned_extents = textures.lookup.out_learned_extents;
+            let unsafe_extents = textures.lookup.out_unsafe_extents;
             self.scratch_buffers = scratch_for_cp;
             self.phys_range_cache = phys_cache_tex;
+            for (fp, ow, oh) in unsafe_extents {
+                self.mark_learned_rt_unsafe(fp, ow, oh);
+            }
+            for (fp, ow, oh, lw, lh) in learned_extents {
+                self.record_learned_rt_extent(fp, ow, oh, lw, lh);
+            }
             let (sampled_textures, sampled_tex_ranges) = tex_res?;
             *compute_sink.null_tex_counter_mut() = compute_sink
                 .null_tex_counter_mut()

@@ -104,6 +104,12 @@ pub(super) struct ResidentTexLookupCtx<'a> {
     pub(super) out_heap_mip_candidates: Vec<CachedHeapMipChainCandidate>,
     /// Places of the heap that stay empty while a surface is drawn over their memory.
     pub(super) out_covered: Vec<(u32, CoveredTexture)>,
+    /// Observed `(first_phys, orig_w, orig_h, logical_w, logical_h)` GOB-identical corner samples
+    /// for learned logical RT extent shrinking.
+    pub(super) out_learned_extents: Vec<(u64, u32, u32, u32, u32)>,
+    /// `(first_phys, sample_w, sample_h)` sampled larger than an existing shrunk resident surface
+    /// sharing the same BlockLinear grid (per-shape blacklist).
+    pub(super) out_unsafe_extents: Vec<(u64, u32, u32)>,
     pub(super) perf: Option<&'a crate::maxwell_3d::Vk3dPerfAtomics>,
 }
 
@@ -1132,7 +1138,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                         } else if fs.target == tex.target
                             && !(ep.may_overlap_dirty_va(tic.address.get(), footprint.unwrap_or(0))
                                 && dirty_ssbos_ref
-                                    .overlaps_va(tic.address.get(), footprint.unwrap_or(0)))
+                                    .overlaps_exact_va(tic.address.get(), footprint.unwrap_or(0)))
                         {
                             let (fp_ok, dirty_ok) = if let (Some(rctx), Some((cur_dirty_gen, dirty_count))) =
                                 (resident_ctx.as_deref(), resident_dirty_snap)

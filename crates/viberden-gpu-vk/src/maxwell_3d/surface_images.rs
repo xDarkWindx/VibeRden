@@ -8,7 +8,7 @@ use crate::kepler_compute_sink::storage_image_linear_vk_format;
 use crate::resident_surfaces::ResidentSurfaceKey;
 use crate::resources::{
     compatible_formats_for, create_2d_mip_array_image_mutable_with_flags,
-    create_3d_image_mutable_with_formats,
+    create_3d_image_mutable_with_formats, mutable_view_formats_for,
 };
 
 /// Bytes of the image of `key`.
@@ -93,7 +93,14 @@ impl Maxwell3dVkSession {
             }
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let formats = compatible_formats_for(vk_format);
+        let formats = if !key.is_3d && !key.sample_count.is_multisampled() {
+            mutable_view_formats_for(vk_format)
+        } else {
+            compatible_formats_for(vk_format)
+        };
+        if formats.len() > 1 {
+            flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+        }
         if key.is_3d {
             return create_3d_image_mutable_with_formats(
                 ctx,

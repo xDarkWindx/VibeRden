@@ -114,6 +114,10 @@ pub struct KernelScheduler {
     core_loans: u64,
     /// Longest observed core loan duration in guest CNTPCT ticks.
     core_loan_max_ticks: u64,
+    /// Monotonic counter bumped whenever scheduler queues, running assignments, loans, or
+    /// priority/affinity state change (enables lock-free no-op `SleepThread(<=0)` bypass).
+    #[state(skip, reason = "monotonic scheduler mutation counter")]
+    sched_gen: u64,
 }
 
 impl KernelScheduler {
@@ -146,6 +150,27 @@ impl KernelScheduler {
             last_tick: 0,
             core_loans: 0,
             core_loan_max_ticks: 0,
+            sched_gen: 1,
+        }
+    }
+
+    /// Monotonic scheduler mutation generation (bumped on every scheduling/loan change).
+    #[must_use]
+    pub const fn sched_gen(&self) -> u64 {
+        self.sched_gen
+    }
+
+    /// Returns `true` when any core currently holds an active IPC core loan.
+    #[must_use]
+    pub const fn has_active_loans(&self) -> bool {
+        self.active_loans > 0
+    }
+
+    #[inline]
+    fn bump_sched_gen(&mut self) {
+        self.sched_gen = self.sched_gen.wrapping_add(1);
+        if self.sched_gen == 0 {
+            self.sched_gen = 1;
         }
     }
 
@@ -184,6 +209,7 @@ impl KernelScheduler {
             }
         }
         self.active_loans = 0;
+        self.bump_sched_gen();
     }
 
     #[inline]
@@ -1189,6 +1215,7 @@ impl KernelScheduler {
         if self.ready_queue.is_empty() {
             return;
         }
+        self.bump_sched_gen();
         let mut runnable = std::mem::take(&mut self.runnable);
         let mut candidates = std::mem::take(&mut self.candidates);
         runnable.clear();
@@ -1278,6 +1305,7 @@ impl KernelScheduler {
         core: u8,
         handle: KernelObjectHandle,
     ) {
+        self.bump_sched_gen();
         if let Some(slot) = self.running.get_mut(usize::from(core)) {
             *slot = Some(handle);
         }
@@ -1440,6 +1468,9 @@ impl KernelScheduler {
     /// any core that has nothing to do. If nobody waits there, the most urgent thread that waits
     /// elsewhere comes, and nobody does when that one has to stay.
     fn yield_to_any_thread(&mut self, objects: &mut KernelObjectStore, handle: KernelObjectHandle) {
+        if self.ready_queue.is_empty() {
+            return;
+        }
         let Some((core, _)) = turn_of(objects, handle) else {
             return;
         };
@@ -1602,6 +1633,7 @@ impl KernelScheduler {
         objects: &mut KernelObjectStore,
         handle: KernelObjectHandle,
     ) {
+        self.bump_sched_gen();
         let mut ran = false;
         for slot in &mut self.running {
             if *slot == Some(handle) {

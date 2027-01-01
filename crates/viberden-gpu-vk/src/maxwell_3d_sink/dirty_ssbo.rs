@@ -2896,7 +2896,9 @@ impl DirtySsboIndex {
         let guard = self.records();
         if let Some(op_p) = current_image_op_seq() {
             guard.pages().any_id_on(phys_ranges, |id| {
-                guard.get(id).is_some_and(|rec| rec.first_op_seq < op_p)
+                guard
+                    .get(id)
+                    .is_some_and(|rec| rec.page_phys_overlaps_before(phys_ranges, op_p))
             })
         } else {
             guard.pages().any_on(phys_ranges)
@@ -3345,22 +3347,54 @@ impl DirtySsboIndex {
         }
         let command = current_image_op_seq();
         let mut guard = self.records_after_landings(&pages, false);
+        let mut removed_any = false;
         for id in guard.in_order(guard.pages().on(&pages)) {
-            let is_done = |record: &&DirtySsboRecord| {
-                command.is_none_or(|command| record.last_op_seq() < command)
+            if is_report_page_id(id) {
+                continue;
+            }
+            let Some(record) = guard.get(id) else {
+                continue;
             };
-            if !is_report_page_id(id)
-                && let Some(record) = guard.get(id).filter(is_done)
-                && let part = record.spans_on_pages(&pages)
-                && let Some(record) = guard.take_part(id, &part)
-            {
+            if let Some(op_p) = command {
+                if record.first_op_seq >= op_p {
+                    continue;
+                }
+                if record.last_op_seq() >= op_p {
+                    // DataStage already scheduled a newer write >= op_p on this SSBO; discard only
+                    // the overwritten pre-op_p spans in `pages` and keep producer ownership alive
+                    // for the newer write >= op_p without a synchronous GPU readback.
+                    let part = record.spans_on_pages(&pages);
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let pre_exact = record.exact_spans_before(op_p);
+                    if pre_exact.is_empty() {
+                        continue;
+                    }
+                    let pre_in_part = spans::within(&pre_exact, &part);
+                    if pre_in_part.is_empty() {
+                        continue;
+                    }
+                    let partial = record.on(&part);
+                    if let Some(live) = guard.get_mut(id) {
+                        live.clamp_ops_before_on(&part, op_p);
+                    }
+                    taken.add(partial, Vec::new(), true);
+                    continue;
+                }
+            }
+            let part = record.spans_on_pages(&pages);
+            if let Some(record) = guard.take_part(id, &part) {
                 taken.add(record, Vec::new(), false);
+                removed_any = true;
             }
         }
         if !taken.records.is_empty() {
             taken.in_flight = Some(self.begin_land(&taken.records));
             self.land_gen.fetch_add(1, Ordering::Release);
-            self.publish_inner(&guard, true);
+            if removed_any {
+                self.publish_inner(&guard, true);
+            }
         }
         taken
     }

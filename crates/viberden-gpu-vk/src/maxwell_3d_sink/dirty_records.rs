@@ -772,6 +772,46 @@ impl DirtySsboRecord {
         })
     }
 
+    /// Returns `true` when any 4 KiB page containing a GPU write with `op < op_seq` overlaps
+    /// `phys_ranges` (preserves page-level coherence while ignoring pages whose only writes are
+    /// `>= op_seq` or already clamped/overwritten at `op_seq`).
+    pub(super) fn page_phys_overlaps_before(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        op_seq: u64,
+    ) -> bool {
+        if self.first_op_seq >= op_seq {
+            return false;
+        }
+        if self.last_op_seq() < op_seq || self.whole_page_registered {
+            return true;
+        }
+        let pre = self.exact_spans_before(op_seq);
+        if pre.is_empty() {
+            return false;
+        }
+        let clipped = clip_segments_to_spans(&self.phys_segments, &pre);
+        const PAGE_MASK: u64 = !0xFFF;
+        phys_ranges.iter().any(|&(start, len)| {
+            if len == 0 {
+                return false;
+            }
+            let p_start = start & PAGE_MASK;
+            let p_end = start
+                .saturating_add(len)
+                .saturating_add(0xFFF)
+                & PAGE_MASK;
+            clipped.iter().any(|&(s, l)| {
+                if l == 0 {
+                    return false;
+                }
+                let cs = s & PAGE_MASK;
+                let ce = s.saturating_add(l).saturating_add(0xFFF) & PAGE_MASK;
+                p_start < ce && cs < p_end
+            })
+        })
+    }
+
     /// Advances `dirty_span_ops` entries inside `part` with `op < op_seq` up to `op_seq` and
     /// recomputes `first_op_seq`, so a second read during the same `ImageStage` command `op_seq`
     /// does not re-land already-landed pre-`op_seq` spans.

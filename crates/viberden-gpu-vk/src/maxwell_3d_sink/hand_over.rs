@@ -268,9 +268,21 @@ impl ImageStage {
             heap_new_ids.extend(added.iter().map(|snap| snap.image_id));
             heap_new_ids.as_slice()
         };
+        let mut stack_drawn_ids = [0_u64; 8];
+        let mut heap_drawn_ids: Vec<u64> = Vec::new();
+        let drawn_ids: &[u64] = if drawn.len() <= stack_drawn_ids.len() {
+            for (slot, &(image_id, ..)) in stack_drawn_ids.iter_mut().zip(drawn.iter()) {
+                *slot = image_id;
+            }
+            stack_drawn_ids.get(..drawn.len()).unwrap_or(&[])
+        } else {
+            heap_drawn_ids.extend(drawn.iter().map(|&(image_id, ..)| image_id));
+            heap_drawn_ids.as_slice()
+        };
         let taken = take_memory(
             &added,
             &rows,
+            drawn_ids,
             takes_from_memory,
             &plan.from_memory,
             work_seq,
@@ -321,23 +333,6 @@ impl ImageStage {
         }
         if has_leftover_pre_mark {
             self.dirty_surfaces.mark_leftover_pre_mark_sent(pre_mark_seq);
-        }
-        // Only now do the old ones owe nothing: an access of the guest that lands in between finds
-        // either them or the new ones at the worker.
-        let mut stack_drawn_ids = [0_u64; 8];
-        let mut heap_drawn_ids: Vec<u64> = Vec::new();
-        let drawn_ids: &[u64] = if drawn.len() <= stack_drawn_ids.len() {
-            for (slot, &(image_id, ..)) in stack_drawn_ids.iter_mut().zip(drawn.iter()) {
-                *slot = image_id;
-            }
-            stack_drawn_ids.get(..drawn.len()).unwrap_or(&[])
-        } else {
-            heap_drawn_ids.extend(drawn.iter().map(|&(image_id, ..)| image_id));
-            heap_drawn_ids.as_slice()
-        };
-        if let Err(err) = bus.discard_gpu_image_producers_batch(drawn_ids) {
-            self.cached_mirror_epoch = 0;
-            return Err(err);
         }
         for &image_id in drawn_ids {
             self.clear_only_surface_ids.remove(&image_id);
@@ -592,6 +587,7 @@ impl ImageStage {
 fn take_memory(
     added: &[ResidentSurfaceSnapshot],
     rows: &[Arc<[(u64, u64)]>],
+    discard_ids: &[u64],
     takes_from_memory: bool,
     ranges: &[(u64, u64)],
     work_seq: WorkSeq,
@@ -631,7 +627,13 @@ fn take_memory(
         }
         heap_items.as_slice()
     };
-    bus.mark_gpu_image_producers_batch(batch_items, work_seq)?;
+    // Atomically mark new surfaces and retire superseded source surfaces under one coherence gate
+    // lock (`One(old) -> One(new)` single-pass fast path, zero `Two`-owner intermediate churn).
+    if discard_ids.is_empty() {
+        bus.mark_gpu_image_producers_batch(batch_items, work_seq)?;
+    } else {
+        bus.mark_and_trim_gpu_image_producers_batch(batch_items, &[], discard_ids, work_seq)?;
+    }
     let len = ranges
         .iter()
         .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));

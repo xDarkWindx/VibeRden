@@ -574,30 +574,43 @@ impl ImageStage {
         {
             worker_removed_ids.push(clean_id);
         }
-        let sent = self.send_async_worker_msg(WorkerMsg::TrimAndCreateSurfaceAsync(Box::new(
-            super::worker::TrimAndCreateSurfaceAsyncMsg {
-                target: *target,
-                req: Box::new(TrimAndCreateSurfaceReq {
-                    target_key: next.key.clone(),
-                    format,
-                    packing: packing.clone(),
+        let trim_req = Box::new(TrimAndCreateSurfaceReq {
+            target_key: next.key.clone(),
+            format,
+            packing: packing.clone(),
+            image_id,
+            removed_source_ids: worker_removed_ids,
+            trimmed_sources,
+        });
+        let optimistic_sync = OptimisticSurfaceSync {
+            pre_mark_seq,
+            expected_surface_count,
+            expected_dirty_count,
+        };
+        if self.defer_clear_trims_active {
+            self.deferred_clear_trims
+                .push(super::image_stage::DeferredClearTrim {
+                    target: *target,
+                    req: trim_req,
+                    sync: optimistic_sync,
+                    has_trimmed_pre_mark,
                     image_id,
-                    removed_source_ids: worker_removed_ids,
-                    trimmed_sources,
-                }),
-                optimistic_sync: OptimisticSurfaceSync {
-                    pre_mark_seq,
-                    expected_surface_count,
-                    expected_dirty_count,
+                });
+        } else {
+            let sent = self.send_async_worker_msg(WorkerMsg::TrimAndCreateSurfaceAsync(Box::new(
+                super::worker::TrimAndCreateSurfaceAsyncMsg {
+                    target: *target,
+                    req: trim_req,
+                    optimistic_sync,
                 },
-            },
-        )));
-        if let Err(err) = sent {
-            self.give_up_hand_over(&[image_id], pre_mark_seq, bus);
-            return Err(err);
-        }
-        if has_trimmed_pre_mark {
-            self.dirty_surfaces.mark_leftover_pre_mark_sent(pre_mark_seq);
+            )));
+            if let Err(err) = sent {
+                self.give_up_hand_over(&[image_id], pre_mark_seq, bus);
+                return Err(err);
+            }
+            if has_trimmed_pre_mark {
+                self.dirty_surfaces.mark_leftover_pre_mark_sent(pre_mark_seq);
+            }
         }
         for &(src_id, ..) in drawn {
             self.clear_only_surface_ids.remove(&src_id);
@@ -612,10 +625,40 @@ impl ImageStage {
         Ok(HandedOver::Done)
     }
 
+    /// Sends any deferred in-place surface trims as standalone `TrimAndCreateSurfaceAsync`
+    /// messages before a fallback landing, eviction, or synchronous worker RPC.
+    pub(super) fn flush_deferred_clear_trims(
+        &mut self,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if self.deferred_clear_trims.is_empty() {
+            return Ok(());
+        }
+        let trims = std::mem::take(&mut self.deferred_clear_trims);
+        for t in trims {
+            let sent = self.send_async_worker_msg(WorkerMsg::TrimAndCreateSurfaceAsync(Box::new(
+                super::worker::TrimAndCreateSurfaceAsyncMsg {
+                    target: t.target,
+                    req: t.req,
+                    optimistic_sync: t.sync,
+                },
+            )));
+            if let Err(err) = sent {
+                self.give_up_hand_over(&[t.image_id], t.sync.pre_mark_seq, bus);
+                return Err(err);
+            }
+            if t.has_trimmed_pre_mark {
+                self.dirty_surfaces
+                    .mark_leftover_pre_mark_sent(t.sync.pre_mark_seq);
+            }
+        }
+        Ok(())
+    }
+
     /// Discards the new image producer marks and cancels the pending pre-mark when a hand-over
     /// fails. On an in-place trim failure after the atomic ledger batch (dead worker), old
     /// producers were already trimmed in the ledger; the caller surfaces the worker error.
-    fn give_up_hand_over(
+    pub(super) fn give_up_hand_over(
         &mut self,
         new_ids: &[u64],
         pre_mark_seq: u64,

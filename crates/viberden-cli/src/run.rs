@@ -11521,33 +11521,48 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             return Ok(false);
         }
         let target_surface_op = self.last_surface_op.get();
-        let consumed = self.images_op_progress.consumed_seq();
+        let mut consumed = self.images_op_progress.consumed_seq();
         if target_surface_op > consumed {
             // Fast path: when no queued `ImageStage` write overlaps the full owned extent of any
             // matched leftover (nor any unknown-range write is pending), apply the forget to
             // `DirtySurfaceIndex` and `HostMemory` immediately and route `ImageOp::ForgetLeftovers`
             // in-order through `ImageStage` (preserving earlier queued GPU reads with zero stall).
-            if let Some((forgotten, op_opt)) =
-                h.try_prepare_in_order_forget_leftovers(phys_ranges, |extent| {
-                    !self.image_writes.has_unknown_after(consumed)
-                        && !self
-                            .image_writes
-                            .overlaps_known_ranges_after(extent, consumed)
-                })
-            {
-                if let Some(op) = op_opt {
-                    self.batch_tx
-                        .try_borrow_mut()
-                        .map_err(|_| {
-                            GpuExecError::InvalidSurface("image_batch_reentrant_borrow")
-                        })?
-                        .push(BatchedImageOp::Op(op))?;
+            // When blocked by a specific earlier op `blocking_op < target_surface_op`, drain only
+            // up to `blocking_op` and retry in-order so trailing unrelated draws are not drained.
+            for attempt in 0..2 {
+                match h.try_prepare_in_order_forget_leftovers_or_wait(phys_ranges, |extent| {
+                    self.image_writes.overlap_op_seq_after(extent, consumed)
+                }) {
+                    Ok((forgotten, op_opt)) => {
+                        if let Some(op) = op_opt {
+                            self.batch_tx
+                                .try_borrow_mut()
+                                .map_err(|_| {
+                                    GpuExecError::InvalidSurface("image_batch_reentrant_borrow")
+                                })?
+                                .push(BatchedImageOp::Op(op))?;
+                        }
+                        return apply_forgotten_leftovers_to_guards(self.inner.guards, forgotten);
+                    }
+                    Err(Some(blocking_op))
+                        if attempt == 0
+                            && blocking_op > consumed
+                            && blocking_op < target_surface_op =>
+                    {
+                        self.wait_images_dropping_gate(blocking_op)?;
+                        consumed = self.images_op_progress.consumed_seq();
+                        if !h.overlaps_dirty_leftovers(phys_ranges) {
+                            return Ok(false);
+                        }
+                    }
+                    Err(_) => break,
                 }
-                return apply_forgotten_leftovers_to_guards(self.inner.guards, forgotten);
             }
-            self.wait_images_dropping_gate(target_surface_op)?;
-            if !h.overlaps_dirty_leftovers(phys_ranges) {
-                return Ok(false);
+            if target_surface_op > consumed {
+                self.wait_images_dropping_gate(target_surface_op)?;
+                if !h.overlaps_dirty_leftovers(phys_ranges) {
+                    return Ok(false);
+                }
             }
         }
         forget_leftovers_on(self.inner.guards, h, phys_ranges)

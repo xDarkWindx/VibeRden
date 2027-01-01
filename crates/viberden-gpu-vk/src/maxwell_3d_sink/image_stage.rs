@@ -149,6 +149,17 @@ impl AsyncErrorSlot {
     }
 }
 
+/// In-place surface trim deferred from `try_trim_in_place` so `resident_clear_surfaces` can
+/// fuse it into the immediately following `WorkerMsg::ResidentClearAsync` (one worker roundtrip,
+/// one `finish_resident_op`, and one `DirtySurfaceIndex` retire instead of two).
+pub(super) struct DeferredClearTrim {
+    pub(super) target: ActiveSessionKey,
+    pub(super) req: Box<crate::maxwell_3d::TrimAndCreateSurfaceReq>,
+    pub(super) sync: super::worker::OptimisticSurfaceSync,
+    pub(super) has_trimmed_pre_mark: bool,
+    pub(super) image_id: u64,
+}
+
 /// Image-phase state of [`super::VkMaxwell3dSink`], isolated from `DataStage` caches and stream
 /// sequence counters.
 #[expect(
@@ -328,6 +339,8 @@ pub(super) struct ImageStage {
     pub(super) cached_land_handle: VkMaxwell3dLandHandle,
     pub(super) list_slots: Arc<ListSlotTable>,
     pub(super) selected_zpass_counter: Option<ChannelHandle>,
+    pub(super) defer_clear_trims_active: bool,
+    pub(super) deferred_clear_trims: Vec<DeferredClearTrim>,
 }
 
 impl ImageStage {

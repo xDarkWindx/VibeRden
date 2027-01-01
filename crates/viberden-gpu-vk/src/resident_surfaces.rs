@@ -841,6 +841,10 @@ struct DirtySurfaceState {
     retired_seq: u64,
     /// `(table_ptr, snapshot_revision)` of the last published `ResidentSurfaceTable`.
     worker_snapshot_rev: Option<(usize, u64)>,
+    /// Monotonic cursor for `mirror_forgets`, assigned strictly inside `publish_mirror_forget` /
+    /// `publish_sync_mirror_forget` while holding the state write lock so concurrent async and
+    /// sync publishers never regress `mirror_forget_seq`.
+    next_mirror_forget_seq: u64,
     /// Ordered async leftover forgets queued to `VulkanWorker` for `ImageStage` to apply locally
     /// to `SurfaceMirror` without forcing a synchronous `QueryResidentSurfaces` roundtrip.
     mirror_forgets: std::collections::VecDeque<(u64, crate::maxwell_3d::ForgottenLeftovers)>,
@@ -1266,12 +1270,47 @@ impl DirtySurfaceIndex {
                 }
             }
             if !entries.is_empty() {
+                let leftovers_covered = entries
+                    .iter()
+                    .all(|(_, _, r)| ranges_cover(&st.merged_leftovers, r));
+                let drawn_covered = leftovers_covered
+                    || entries.iter().all(|(_, _, r)| ranges_cover(&st.merged, r));
                 st.pending_leftover_pre_marks.push(PendingLeftoverPreMark {
                     seq,
                     sent: false,
                     entries,
                 });
-                self.rebuild_and_publish_locked(&mut st);
+                if leftovers_covered {
+                    let pending_leftover_count: u64 = st
+                        .pending_leftover_pre_marks
+                        .iter()
+                        .map(|pm| u64::try_from(pm.entries.len()).unwrap_or(u64::MAX))
+                        .fold(0_u64, u64::saturating_add);
+                    self.leftover_count.store(
+                        st.worker_leftover_count
+                            .saturating_add(pending_leftover_count),
+                        Ordering::Release,
+                    );
+                } else {
+                    self.rebuild_and_publish_leftovers_locked(&mut st);
+                }
+                if drawn_covered {
+                    let pending_leftover_count: u64 = st
+                        .pending_leftover_pre_marks
+                        .iter()
+                        .map(|pm| u64::try_from(pm.entries.len()).unwrap_or(u64::MAX))
+                        .fold(0_u64, u64::saturating_add);
+                    let total_count = st
+                        .worker_non_leftover_count
+                        .saturating_add(st.worker_leftover_count)
+                        .saturating_add(pending_leftover_count)
+                        .saturating_add(
+                            u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX),
+                        );
+                    self.count.store(total_count, Ordering::Release);
+                } else {
+                    self.rebuild_and_publish_drawn_locked(&mut st);
+                }
             }
         }
     }
@@ -1468,8 +1507,31 @@ impl DirtySurfaceIndex {
     where
         F: FnOnce(&[(u64, u64)]) -> bool,
     {
+        self.try_forget_leftovers_in_order_or_wait(phys_ranges, |extent| {
+            if extent_safe(extent) { None } else { Some(0) }
+        })
+        .ok()
+    }
+
+    /// Like [`Self::try_forget_leftovers_in_order`], taking `blocking_op(extent) -> Option<u64>`
+    /// which returns `None` when `extent` is free of queued writes or `Some(op_seq)` naming the
+    /// highest blocking queued op. Returns `Err(Some(op_seq))` when blocked by a specific op (so
+    /// the caller can wait only up to `op_seq` instead of draining all trailing ops) or `Err(None)`
+    /// when an unsent leftover pre-mark overlaps `phys_ranges`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal tuple matching try_forget_leftovers_in_order"
+    )]
+    pub(crate) fn try_forget_leftovers_in_order_or_wait<F>(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        blocking_op: F,
+    ) -> Result<(u64, Vec<u64>, crate::maxwell_3d::ForgottenLeftovers), Option<u64>>
+    where
+        F: FnOnce(&[(u64, u64)]) -> Option<u64>,
+    {
         if self.leftover_count.load(Ordering::Acquire) == 0 || phys_ranges.is_empty() {
-            return Some((0, Vec::new(), crate::maxwell_3d::ForgottenLeftovers::default()));
+            return Ok((0, Vec::new(), crate::maxwell_3d::ForgottenLeftovers::default()));
         }
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         // Only bail to synchronous `ForgetLeftovers` if an overlapping `HandOverAsync` /
@@ -1483,7 +1545,7 @@ impl DirtySurfaceIndex {
                     .iter()
                     .any(|(_, _, rows)| ranges_overlap_slice(rows, phys_ranges))
         }) {
-            return None;
+            return Err(None);
         }
         let mut extent: Vec<(u64, u64)> = Vec::new();
         for pm in &st.pending_leftover_pre_marks {
@@ -1499,11 +1561,11 @@ impl DirtySurfaceIndex {
             }
         }
         if extent.is_empty() {
-            return Some((0, Vec::new(), crate::maxwell_3d::ForgottenLeftovers::default()));
+            return Ok((0, Vec::new(), crate::maxwell_3d::ForgottenLeftovers::default()));
         }
         normalize_phys_ranges(&mut extent);
-        if !extent_safe(&extent) {
-            return None;
+        if let Some(op) = blocking_op(&extent) {
+            return Err(Some(op));
         }
         let mut out = crate::maxwell_3d::ForgottenLeftovers::default();
         let mut seen_ids: Vec<u64> = Vec::new();
@@ -1548,7 +1610,7 @@ impl DirtySurfaceIndex {
                 }
                 self.rebuild_and_publish_locked(&mut st);
             }
-            return Some((0, Vec::new(), out));
+            return Ok((0, Vec::new(), out));
         }
         let mut target_ids = Vec::with_capacity(out.len());
         target_ids.extend_from_slice(&out.discarded);
@@ -1563,7 +1625,7 @@ impl DirtySurfaceIndex {
             rebuild_worker_leftover_ranges_from_entries(&mut st);
         }
         self.rebuild_and_publish_locked(&mut st);
-        Some((forget_seq, target_ids, out))
+        Ok((forget_seq, target_ids, out))
     }
 
     /// Returns the newest `forget_seq` published for `ImageStage::sync_mirror_forgets`.
@@ -1582,16 +1644,30 @@ impl DirtySurfaceIndex {
         if forget_seq == 0 || forgotten.is_empty() {
             return;
         }
+        self.publish_sync_mirror_forget(forgotten);
+    }
+
+    /// Publishes a completed synchronous `ForgetLeftovers` delta for `ImageStage` to apply
+    /// directly to its local `SurfaceMirror` without bumping `mirror_epoch` and forcing a
+    /// blocking `QueryResidentSurfaces` roundtrip.
+    pub(crate) fn publish_sync_mirror_forget(
+        &self,
+        forgotten: crate::maxwell_3d::ForgottenLeftovers,
+    ) {
+        if forgotten.is_empty() {
+            return;
+        }
         const MAX_PENDING_MIRROR_FORGETS: usize = 256;
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        st.next_mirror_forget_seq = st.next_mirror_forget_seq.wrapping_add(1).max(1);
+        let mseq = st.next_mirror_forget_seq;
         if st.mirror_forgets.len() >= MAX_PENDING_MIRROR_FORGETS {
             st.mirror_forgets.clear();
             st.mirror_forgets_overflowed = true;
         } else if !st.mirror_forgets_overflowed {
-            st.mirror_forgets.push_back((forget_seq, forgotten));
+            st.mirror_forgets.push_back((mseq, forgotten));
         }
-        self.mirror_forget_seq
-            .store(forget_seq, Ordering::Release);
+        self.mirror_forget_seq.store(mseq, Ordering::Release);
     }
 
     /// Drains all published async leftover forgets newer than `last_seq` for `ImageStage`.

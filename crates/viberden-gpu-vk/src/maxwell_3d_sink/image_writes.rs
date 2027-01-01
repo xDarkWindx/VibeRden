@@ -2141,6 +2141,22 @@ impl SharedImageWrites {
         inner.overlaps_after(phys_ranges, images_seq)
     }
 
+    /// Returns the highest in-flight `op_seq > images_seq` (known range write overlapping
+    /// `phys_ranges` or unknown-range write) that must be consumed by `ImageStage` before
+    /// `phys_ranges` is free of queued image writes.
+    #[inline]
+    #[must_use]
+    pub fn overlap_op_seq_after(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> Option<u64> {
+        let unk = self.unknown_op.load(Ordering::Acquire);
+        let unk_hit = (unk > images_seq).then_some(unk);
+        if !self.may_overlap_lockfree(phys_ranges) {
+            return unk_hit;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_hot_back_locked(&mut inner);
+        inner.overlap_op_seq(phys_ranges, images_seq)
+    }
+
     /// Cheap 3-load cache key `(known_publish_gen, report_bbox_seq, has_report)` allowing callers
     /// to reuse a previously captured [`ImageWritesQuickSnapshot`] across draws with zero
     /// `fence(Acquire)` and zero `report_exact_pages`/`bloom` loads when unchanged.

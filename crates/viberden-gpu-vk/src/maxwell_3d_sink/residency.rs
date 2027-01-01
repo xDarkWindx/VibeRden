@@ -185,6 +185,7 @@ impl ImageStage {
                             && self.listed.land == self.last_pre_land_land_epoch;
                     }
                     HandedOver::Refused(why) => {
+                        self.flush_deferred_clear_trims(bus)?;
                         let land_handle = &self.cached_land_handle;
                         land_handle.count_target_landing(key, self.mirror.surfaces(snapshots), why);
                         if land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0 {
@@ -196,7 +197,6 @@ impl ImageStage {
                 clean_now.push(tk_idx);
             }
         }
-        let land_handle = &self.cached_land_handle;
         let mut rem_count = snapshots.len();
         let mut rem_bytes: u64 = if self.mirror.surfaces(snapshots).are_current() {
             self.mirror.total_bytes()
@@ -208,6 +208,8 @@ impl ImageStage {
         };
         let low_count = (high_count / 4).saturating_mul(3);
         if rem_count >= high_count || rem_bytes >= budget.expected {
+            self.flush_deferred_clear_trims(bus)?;
+            let land_handle = &self.cached_land_handle;
             let mut candidates: Vec<&ResidentSurfaceSnapshot> = snapshots
                 .iter()
                 .filter(|s| s.is_partial() || !target_keys.iter().any(|next| next.key == &s.key))

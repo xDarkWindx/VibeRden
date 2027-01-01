@@ -745,8 +745,9 @@ python android/build.py --driver <vulkan.so> --ffmpeg <pasta> --install
 - O APK serve em qualquer telefone com Android 12 e GPU Adreno que o driver aceite. No telefone, o app pede a pasta de jogos
   (o Android pede antes o acesso a todos os arquivos) e o `prod.keys`. Os jogos também podem ir por `adb push` para
   `/sdcard/Android/data/viberden.android/files/games`.
-- "FPS" mostra, no canto escolhido, os quadros que chegam à tela por segundo e, se o jogo fizer mais, também os dele. Durante a
-  partida, muda no aviso do botão voltar.
+- **Menu da partida** (`SideMenu.java`): abre arrastando da borda esquerda ou com o botão voltar. Tem pausa, controle na tela,
+  estado, FPS e fechar. O estado (§7) termina de ser gravado mesmo que o jogador saia do app na hora (`SavingService.java`).
+- "FPS" mostra, no canto escolhido, os quadros que chegam à tela por segundo e, se o jogo fizer mais, também os dele.
 - O log da última partida fica em `files/log.txt`. "Salvar log" o copia para a pasta Download, com o modelo do telefone e as
   mensagens que o Android guardou.
 - Teste sem ninguém no telefone, mesmo com a tela bloqueada (mas acesa): abre o jogo, toca em A (ou no que vier em

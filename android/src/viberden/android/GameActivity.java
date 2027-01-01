@@ -15,12 +15,17 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.io.File;
 import java.nio.ByteBuffer;
+import java.text.DateFormat;
+import java.util.Date;
 
 /** The screen of a running game. */
 public final class GameActivity extends Activity implements Session.Listener {
     private static final String GAME = "game";
+    private static final String TITLE = "title";
     private static final String DOCKED = "docked";
 
     private final Pad pad = new Pad();
@@ -28,15 +33,32 @@ public final class GameActivity extends Activity implements Session.Listener {
     private TouchPad touchPad;
     private TextView status;
     private FpsView fps;
+    private SideMenu menu;
+    private TextView pauseLine;
+    private TextView padLine;
+    private TextView saveLine;
+    private TextView loadLine;
+    private TextView fpsLine;
+    private TextView leaveLine;
+    private Emulator emulator;
+    private File state;
     private Session session;
+    private boolean isShown;
+    private boolean isPlaying;
+    private boolean isPaused;
+    private boolean hidesPad;
+    private boolean isSaving;
+    /** Whether the game goes on from its state once it has closed. */
+    private boolean loadsNext;
     private boolean hasEnded;
 
     // Only the thread that receives the frames uses this.
     private boolean hasFrame;
 
-    static Intent open(Context context, String game, boolean docked) {
+    static Intent open(Context context, String game, String title, boolean docked) {
         return new Intent(context, GameActivity.class)
             .putExtra(GAME, game)
+            .putExtra(TITLE, title)
             .putExtra(DOCKED, docked);
     }
 
@@ -58,11 +80,107 @@ public final class GameActivity extends Activity implements Session.Listener {
         int wrap = FrameLayout.LayoutParams.WRAP_CONTENT;
         root.addView(status, new FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER));
         root.addView(fps);
-        setContentView(root);
+        menu = new SideMenu(this, root);
+        menu.setTitle(getIntent().getStringExtra(TITLE), getString(R.string.system));
+        pauseLine = menu.add(this::switchPause);
+        padLine = menu.add(this::switchPad);
+        saveLine = menu.add(this::saveState);
+        loadLine = menu.add(this::loadState);
+        fpsLine = menu.add(() -> FpsView.choose(this, () -> {
+            fps.place();
+            updateMenu();
+        }));
+        leaveLine = menu.add(this::askToLeave);
+        setContentView(menu);
+        getWindow().setDecorFitsSystemWindows(false);
 
-        session = new Session(new Emulator(this), this);
+        emulator = new Emulator(this);
+        state = emulator.stateOf(getIntent().getStringExtra(GAME));
+        play(null);
+    }
+
+    /** @param from the state that the game goes on from, or null to start it */
+    private void play(File from) {
+        hasFrame = false;
+        session = new Session(emulator, this);
+        session.setPaused(!isShown || isPaused);
         session.start(getIntent().getStringExtra(GAME),
-            getIntent().getBooleanExtra(DOCKED, false), null);
+            getIntent().getBooleanExtra(DOCKED, false), from);
+        updateMenu();
+    }
+
+    private void updateMenu() {
+        boolean isReady = isPlaying && !isSaving;
+        boolean hasState = state.isFile();
+        menu.tell(pauseLine, isPaused ? R.drawable.menu_play : R.drawable.menu_pause,
+            getString(isPaused ? R.string.go_on : R.string.pause), "", isReady);
+        menu.tell(padLine, R.drawable.menu_pad,
+            getString(hidesPad ? R.string.pad_show : R.string.pad_hide), "", true);
+        menu.tell(saveLine, R.drawable.menu_save, getString(R.string.state_save),
+            isSaving ? getString(R.string.state_saving)
+                : isPaused ? getString(R.string.state_paused) : "", isReady && !isPaused);
+        menu.tell(fpsLine, R.drawable.menu_fps, getString(R.string.fps_title),
+            FpsView.placeName(this), true);
+        menu.tell(leaveLine, R.drawable.menu_leave, getString(R.string.leave_game), "", true);
+        menu.tell(loadLine, R.drawable.menu_load, getString(R.string.state_load), hasState
+            ? getString(R.string.state_of, DateFormat
+                .getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                .format(new Date(state.lastModified())))
+            : getString(R.string.state_none), isReady && hasState);
+    }
+
+    private void switchPause() {
+        isPaused = !isPaused;
+        session.setPaused(isPaused);
+        status.setText(R.string.paused);
+        status.setVisibility(isPaused ? View.VISIBLE : View.GONE);
+        updateMenu();
+    }
+
+    private void switchPad() {
+        hidesPad = !hidesPad;
+        touchPad.setVisibility(hidesPad ? View.INVISIBLE : View.VISIBLE);
+        updateMenu();
+    }
+
+    private void saveState() {
+        isSaving = true;
+        updateMenu();
+        say(R.string.state_saving);
+        Intent service = new Intent(this, SavingService.class);
+        startService(service);
+        session.saveState(state, problem -> runOnUiThread(() -> {
+            stopService(service);
+            isSaving = false;
+            updateMenu();
+            if (problem == null) {
+                say(R.string.state_saved);
+            } else if (!hasEnded && !isDestroyed()) {
+                new AlertDialog.Builder(this)
+                    .setTitle(R.string.state_not_saved)
+                    .setMessage(problem)
+                    .setPositiveButton(R.string.ok, null)
+                    .show();
+            }
+        }));
+    }
+
+    private void loadState() {
+        loadsNext = true;
+        close(R.string.state_loading);
+    }
+
+    private void close(int why) {
+        isPlaying = false;
+        isPaused = false;
+        updateMenu();
+        status.setText(why);
+        status.setVisibility(View.VISIBLE);
+        session.quit();
+    }
+
+    private void say(int text) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
 
     @Override
@@ -83,12 +201,14 @@ public final class GameActivity extends Activity implements Session.Listener {
     @Override
     protected void onStart() {
         super.onStart();
-        session.setPaused(false);
+        isShown = true;
+        session.setPaused(isPaused);
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        isShown = false;
         session.setPaused(true);
     }
 
@@ -104,16 +224,21 @@ public final class GameActivity extends Activity implements Session.Listener {
             finish();
             return;
         }
+        if (menu.isOpen()) {
+            menu.close();
+        } else {
+            menu.open();
+        }
+    }
+
+    private void askToLeave() {
         new AlertDialog.Builder(this)
             .setTitle(R.string.leave_title)
             .setMessage(R.string.leave_text)
-            .setNeutralButton(R.string.fps_title, (dialog, which) ->
-                FpsView.choose(this, fps::place))
             .setNegativeButton(R.string.stay, null)
             .setPositiveButton(R.string.leave, (dialog, which) -> {
-                status.setText(R.string.closing);
-                status.setVisibility(View.VISIBLE);
-                session.quit();
+                loadsNext = false;
+                close(R.string.closing);
             })
             .show();
     }
@@ -138,7 +263,9 @@ public final class GameActivity extends Activity implements Session.Listener {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
-        touchPad.setVisibility(View.VISIBLE);
+        if (!hidesPad) {
+            touchPad.setVisibility(View.VISIBLE);
+        }
         return super.dispatchTouchEvent(event);
     }
 
@@ -157,13 +284,24 @@ public final class GameActivity extends Activity implements Session.Listener {
         fps.onFrame(guestFrame);
         if (!hasFrame) {
             hasFrame = true;
-            runOnUiThread(() -> status.setVisibility(View.GONE));
+            runOnUiThread(() -> {
+                status.setVisibility(View.GONE);
+                isPlaying = true;
+                updateMenu();
+            });
         }
     }
 
     @Override
     public void onEnd(boolean wasAsked, int exitCode, String lastLines) {
         runOnUiThread(() -> {
+            isPlaying = false;
+            updateMenu();
+            if (loadsNext && !isDestroyed()) {
+                loadsNext = false;
+                play(state);
+                return;
+            }
             hasEnded = true;
             if (wasAsked || isDestroyed()) {
                 finish();

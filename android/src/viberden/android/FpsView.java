@@ -86,8 +86,11 @@ final class FpsView extends TextView {
 
     /** What the player reads about where it is. */
     static String describe(Context context) {
-        return context.getString(R.string.fps_where,
-            context.getString(Place.wanted(context).name));
+        return context.getString(R.string.fps_where, placeName(context));
+    }
+
+    static String placeName(Context context) {
+        return context.getString(Place.wanted(context).name);
     }
 
     /** Asks the player where they want it, and calls `chosen` after they said. */

@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The emulator opens games by their path, in the folder that the player picks. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- Writing the state of a game goes on after the player has left the app. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
@@ -40,5 +42,10 @@
             android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:theme="@style/Game" />
+
+        <service
+            android:name=".SavingService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
     </application>
 </manifest>

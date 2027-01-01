@@ -16,6 +16,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * One running game: the program of the emulator, its frames and the buttons that go to it.
@@ -51,6 +52,7 @@ final class Session {
     private SocketChannel channel;
     private boolean quitAsked;
     private boolean wantsPause;
+    private boolean isSaving;
     private long inputVersion;
     private long buttons;
     private int leftX;
@@ -86,6 +88,30 @@ final class Session {
             wantsPause = paused;
             lock.notifyAll();
         }
+    }
+
+    /**
+     * Keeps the running game as it is now in `state`, in place of the one before. A pause and the
+     * end wait for it; a game that is paused already cannot be kept. `ended` is called from another
+     * thread with what went wrong, or null.
+     */
+    void saveState(File state, Consumer<String> ended) {
+        synchronized (lock) {
+            isSaving = true;
+        }
+        new Thread(() -> {
+            String problem = null;
+            try {
+                emulator.saveState(state);
+            } catch (IOException e) {
+                problem = e.getMessage();
+            }
+            synchronized (lock) {
+                isSaving = false;
+                lock.notifyAll();
+            }
+            ended.accept(problem);
+        }, "state").start();
     }
 
     /** Asks the game to close; it is ended by force if it does not. */
@@ -240,7 +266,8 @@ final class Session {
                 boolean quits;
                 boolean pauses;
                 synchronized (lock) {
-                    while (!quitAsked && wantsPause == isPaused && process == started) {
+                    while (process == started
+                            && (isSaving || !quitAsked && wantsPause == isPaused)) {
                         lock.wait();
                     }
                     if (process != started) {

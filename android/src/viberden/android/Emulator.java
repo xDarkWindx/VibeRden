@@ -254,9 +254,16 @@ final class Emulator {
             socket.getOutputStream().write(line.getBytes(StandardCharsets.UTF_8));
             String answer = new BufferedReader(new InputStreamReader(
                 socket.getInputStream(), StandardCharsets.UTF_8)).readLine();
-            if (answer == null || !answer.replace(" ", "").contains("\"ok\":true")) {
-                throw new IOException(method + ": " + answer);
+            if (answer == null) {
+                throw new IOException(method + ": no answer");
             }
+            JSONObject said = new JSONObject(answer);
+            if (!said.optBoolean("ok")) {
+                JSONObject error = said.optJSONObject("error");
+                throw new IOException(error == null ? answer : error.optString("message", answer));
+            }
+        } catch (JSONException e) {
+            throw new IOException(method + ": " + e.getMessage());
         }
     }
 }

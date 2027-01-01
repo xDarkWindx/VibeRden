@@ -199,7 +199,8 @@ public final class MainActivity extends Activity {
         } else if (!emulator.driver().isFile()) {
             tell(getString(R.string.needs_driver));
         } else {
-            startActivity(GameActivity.open(this, game.path(), settings.getBoolean(DOCKED, false)));
+            startActivity(GameActivity.open(this, game.path(), game.title(),
+                settings.getBoolean(DOCKED, false)));
         }
     }
 

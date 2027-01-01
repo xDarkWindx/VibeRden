@@ -2659,6 +2659,9 @@ struct CliBusScratch {
     ca_clean_epoch: (u32, u64),
     ca_clean_gen: u32,
     ca_verified: Box<[(u64, u64, u64, u32, u32); 1024]>,
+    /// Persistent 64-slot direct-mapped 4 KiB VA->PA page cache for `CliFrontReadBridge`:
+    /// `(as_id, gmmu_inval, host_inval, gpu_page, phys_page)`.
+    front_page_tlb: Box<[(u64, u64, u64, u64, u64); 64]>,
     /// Physical ranges `[start, end)` already recorded in `UndoJournal` at `undo_cov_op_seq` so
     /// repeated inline writes to the same bytes before the next `ImageOp` skip redundant undo locks.
     undo_cov_op_seq: u64,
@@ -2736,6 +2739,7 @@ impl Default for CliBusScratch {
             ca_clean_epoch: (0, u64::MAX),
             ca_clean_gen: 1,
             ca_verified: Box::new([(0, 0, 0, 0, 0); 1024]),
+            front_page_tlb: Box::new([(0, 0, 0, u64::MAX, u64::MAX); 64]),
             undo_cov_op_seq: u64::MAX,
             undo_cov_ranges: [(0, 0); 16],
             undo_cov_len: 0,
@@ -9252,8 +9256,6 @@ struct CliFrontReadBridge<'a, 'h, 'g> {
     progress: &'a BackStageProgress,
     data_consumed: &'a std::sync::atomic::AtomicU64,
     front_land_requests: u64,
-    /// L0 8-slot direct-mapped 4 KiB page cache `(gmmu_inval, host_inval, gpu_page_va, phys_page_base)`.
-    clean_page_tlb: [(u64, u64, u64, u64); 8],
 }
 
 impl CliFrontReadBridge<'_, '_, '_> {
@@ -9644,17 +9646,19 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
         let page_off = va & 0xFFF;
         let single_page = page_off.saturating_add(len_u64) <= 0x1000;
         let (phys_start, host_inval) = if single_page {
+            let as_id = self.as_view.address_space();
             let gpu_page = va & !0xFFF;
             let gmmu_inval = self.as_view.invalidation_generation();
             let cur_host_inval = primary.host().translator().invalidation_epoch();
-            let tlb_idx = ((gpu_page >> 12) & 7) as usize;
-            let slot = self.clean_page_tlb[tlb_idx];
-            if slot.2 == gpu_page
-                && slot.0 == gmmu_inval
-                && slot.1 == cur_host_inval
-                && slot.3 != u64::MAX
+            let tlb_idx = (((gpu_page >> 12) ^ (gpu_page >> 18)) & 63) as usize;
+            let slot = self.scratch.front_page_tlb[tlb_idx];
+            if slot.3 == gpu_page
+                && slot.0 == as_id
+                && slot.1 == gmmu_inval
+                && slot.2 == cur_host_inval
+                && slot.4 != u64::MAX
             {
-                (slot.3.wrapping_add(page_off), cur_host_inval)
+                (slot.4.wrapping_add(page_off), cur_host_inval)
             } else {
                 let Some((p, true, _, h_inval)) = lookup_or_fill_span_tlb(
                     self.guards,
@@ -9665,8 +9669,13 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 ) else {
                     return false;
                 };
-                self.clean_page_tlb[tlb_idx] =
-                    (gmmu_inval, h_inval, gpu_page, p.wrapping_sub(page_off));
+                self.scratch.front_page_tlb[tlb_idx] = (
+                    as_id,
+                    gmmu_inval,
+                    h_inval,
+                    gpu_page,
+                    p.wrapping_sub(page_off),
+                );
                 (p, h_inval)
             }
         } else {
@@ -9761,10 +9770,31 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
         if len == 0 {
             return true;
         }
+        let va = gpu_va.get();
+        let page_off = va & 0xFFF;
+        if page_off.saturating_add(len) <= 0x1000
+            && let Some(primary) = self.guards.first()
+        {
+            let as_id = self.as_view.address_space();
+            let gpu_page = va & !0xFFF;
+            let gmmu_inval = self.as_view.invalidation_generation();
+            let cur_host_inval = primary.host().translator().invalidation_epoch();
+            let tlb_idx = (((gpu_page >> 12) ^ (gpu_page >> 18)) & 63) as usize;
+            let slot = self.scratch.front_page_tlb[tlb_idx];
+            if slot.3 == gpu_page
+                && slot.0 == as_id
+                && slot.1 == gmmu_inval
+                && slot.2 == cur_host_inval
+                && slot.4 != u64::MAX
+            {
+                out.push((slot.4.wrapping_add(page_off), len));
+                return true;
+            }
+        }
         if let Some((p, true, _, _)) = lookup_or_fill_span_tlb(
             self.guards,
             self.as_view,
-            gpu_va.get(),
+            va,
             len,
             &mut self.scratch.span,
         ) {
@@ -9794,15 +9824,56 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
             return Some(false);
         }
         let h = self.land_handle?;
-        let (phys_start, true, _, _) = lookup_or_fill_span_tlb(
-            self.guards,
-            self.as_view,
-            gpu_va.get(),
-            byte_len,
-            &mut self.scratch.span,
-        )?
-        else {
-            return None;
+        let va = gpu_va.get();
+        let page_off = va & 0xFFF;
+        let phys_start = if page_off.saturating_add(byte_len) <= 0x1000
+            && let Some(primary) = self.guards.first()
+        {
+            let as_id = self.as_view.address_space();
+            let gpu_page = va & !0xFFF;
+            let gmmu_inval = self.as_view.invalidation_generation();
+            let cur_host_inval = primary.host().translator().invalidation_epoch();
+            let tlb_idx = (((gpu_page >> 12) ^ (gpu_page >> 18)) & 63) as usize;
+            let slot = self.scratch.front_page_tlb[tlb_idx];
+            if slot.3 == gpu_page
+                && slot.0 == as_id
+                && slot.1 == gmmu_inval
+                && slot.2 == cur_host_inval
+                && slot.4 != u64::MAX
+            {
+                slot.4.wrapping_add(page_off)
+            } else {
+                let (p, true, _, h_inval) = lookup_or_fill_span_tlb(
+                    self.guards,
+                    self.as_view,
+                    va,
+                    byte_len,
+                    &mut self.scratch.span,
+                )?
+                else {
+                    return None;
+                };
+                self.scratch.front_page_tlb[tlb_idx] = (
+                    as_id,
+                    gmmu_inval,
+                    h_inval,
+                    gpu_page,
+                    p.wrapping_sub(page_off),
+                );
+                p
+            }
+        } else {
+            let (p, true, _, _) = lookup_or_fill_span_tlb(
+                self.guards,
+                self.as_view,
+                va,
+                byte_len,
+                &mut self.scratch.span,
+            )?
+            else {
+                return None;
+            };
+            p
         };
         let single = [(phys_start, byte_len)];
         let dirty = (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
@@ -12089,11 +12160,16 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             viberden_gpu_vk::record_gpu_cond_cpu_fast();
             return Ok(NonblockingReportRead::Ready);
         }
-        if self.syncpoint_shim_id(gpu_va, reports.len()).is_some() {
+        let len = reports.len() as u64;
+        if reports.len() == 4 && self.syncpoint_shim_id(gpu_va, 4).is_some() {
             viberden_gpu_vk::record_gpu_cond_cpu_fallback();
             return Ok(NonblockingReportRead::MustBlock);
         }
-        let len = reports.len() as u64;
+        let done = self.images_op_progress.consumed_seq();
+        if self.image_writes.has_unknown_after(done) {
+            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+            return Ok(NonblockingReportRead::MustBlock);
+        }
         let Some(start) = self.inner.resolve_single_span_phys(gpu_va, ByteLen::new(len)) else {
             viberden_gpu_vk::record_gpu_cond_cpu_fallback();
             return Ok(NonblockingReportRead::MustBlock);
@@ -12102,7 +12178,6 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             viberden_gpu_vk::record_gpu_cond_cpu_fallback();
             return Ok(NonblockingReportRead::MustBlock);
         }
-        let done = self.images_op_progress.consumed_seq();
         let host_inval = self
             .inner
             .guards
@@ -16668,7 +16743,6 @@ impl AsyncGpuPipelineBackend {
                                     progress: &front_progress,
                                     data_consumed: &front_data_consumed,
                                     front_land_requests: 0,
-                                    clean_page_tlb: [(0, 0, u64::MAX, u64::MAX); 8],
                                 };
                                 let (front_completed, front_stats, front_diag) = {
                                     let mut sink = QueuedBackOpSink::new(
@@ -16904,7 +16978,6 @@ impl AsyncGpuPipelineBackend {
                                         progress: &front_progress,
                                         data_consumed: &front_data_consumed,
                                         front_land_requests: 0,
-                                        clean_page_tlb: [(0, 0, u64::MAX, u64::MAX); 8],
                                     };
                                     let (front_error, front_stats, front_diag) = {
                                         viberden_frame_trace::point(
@@ -17137,7 +17210,6 @@ impl AsyncGpuPipelineBackend {
                                         progress: &front_progress,
                                         data_consumed: &front_data_consumed,
                                         front_land_requests: 0,
-                                        clean_page_tlb: [(0, 0, u64::MAX, u64::MAX); 8],
                                     };
                                     let mut sink = QueuedBackOpSink::new(
                                         &mut bridge,

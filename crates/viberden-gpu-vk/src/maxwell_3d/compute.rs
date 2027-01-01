@@ -301,12 +301,13 @@ pub(super) struct ResidentComputeState {
         crate::kepler_compute_sink::ComputePipelineKey,
         crate::kepler_compute_sink::CachedComputePipeline,
     >,
-    /// Fast hash index `(key_hash -> (spirv_hash, uses_bindless_heap, bindings, layouts, pipeline))`
+    /// Fast hash index `(key_hash -> (spirv_hash, uses_bindless_heap, use_push_desc, bindings, layouts, pipeline))`
     /// avoiding per-dispatch `Vec` allocations when looking up cached compute pipelines.
     pipeline_fast: FxHashMap<
         u64,
         (
             [u8; 32],
+            bool,
             bool,
             Box<[(u32, i32)]>,
             vk::DescriptorSetLayout,
@@ -318,6 +319,7 @@ pub(super) struct ResidentComputeState {
     /// dispatches of the same compute shader and binding signature.
     last_pipe: Option<(
         [u8; 32],
+        bool,
         bool,
         [(u32, i32); 16],
         u8,
@@ -569,8 +571,8 @@ impl Maxwell3dVkSession {
         use crate::kepler_compute_sink::{
             ComputePipelineKey, HOST_VISIBLE_COHERENT, ImageBarrierSpec, SAMPLED_IMG_USAGE,
             SHADER_READ_WRITE_ACCESS, STORAGE_IMG_USAGE, TransientImageDesc,
-            cmd_image_layout_barrier, create_compute_pipeline, create_transient_image_pooled,
-            take_pooled_buffer,
+            cmd_image_layout_barrier, create_compute_pipeline_with_push,
+            create_transient_image_pooled, take_pooled_buffer,
         };
 
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
@@ -625,13 +627,38 @@ impl Maxwell3dVkSession {
                 bind_heap.push((b, ty));
             }
         };
+        let mut total_desc_bindings = req
+            .ubos
+            .len()
+            .saturating_add(req.storage_images.len())
+            .saturating_add(req.sampled_textures.len());
+        for &(b, ..) in &req.ssbos {
+            if !buffer_images.contains(&b) {
+                total_desc_bindings = total_desc_bindings.saturating_add(1);
+            }
+        }
+        for g in &req.shared_ssbos {
+            for m in &g.members {
+                if !buffer_images.contains(&m.1) {
+                    total_desc_bindings = total_desc_bindings.saturating_add(1);
+                }
+            }
+        }
+        let max_push = self
+            .context
+            .as_ref()
+            .map_or(0, |c| usize::try_from(c.max_push_descriptors()).unwrap_or(0))
+            .min(32);
+        let use_push_desc =
+            max_push > 0 && total_desc_bindings > 0 && total_desc_bindings <= max_push;
         let max_dyn_ubos = usize::try_from(
             self.device_limits
                 .max_descriptor_set_uniform_buffers_dynamic,
         )
         .unwrap_or(0)
         .min(super::descriptors::MAX_DYNAMIC_UBOS);
-        let use_dynamic_ubos = !req.ubos.is_empty() && req.ubos.len() <= max_dyn_ubos;
+        let use_dynamic_ubos =
+            !use_push_desc && !req.ubos.is_empty() && req.ubos.len() <= max_dyn_ubos;
         let ubo_desc_ty = if use_dynamic_ubos {
             vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
         } else {
@@ -688,9 +715,11 @@ impl Maxwell3dVkSession {
             req.spirv_hash[7],
         ]);
         let (set_layout, pipeline_layout, pipeline) = if bindings.len() <= 16
-            && let Some((sh, ubh, ref lbinds, llen, sl, pl, pipe)) = self.compute_state.last_pipe
+            && let Some((sh, ubh, upd, ref lbinds, llen, sl, pl, pipe)) =
+                self.compute_state.last_pipe
             && sh == req.spirv_hash
             && ubh == req.uses_bindless_heap
+            && upd == use_push_desc
             && usize::from(llen) == bindings.len()
             && lbinds[..bindings.len()]
                 .iter()
@@ -704,6 +733,7 @@ impl Maxwell3dVkSession {
                 let mut h = crate::resident_surfaces::FxHasher::default();
                 req.spirv_hash.hash(&mut h);
                 req.uses_bindless_heap.hash(&mut h);
+                use_push_desc.hash(&mut h);
                 for &(b, ty) in bindings.iter() {
                     b.hash(&mut h);
                     ty.as_raw().hash(&mut h);
@@ -713,6 +743,7 @@ impl Maxwell3dVkSession {
             let resolved = if let Some((
                 sh,
                 ubh,
+                upd,
                 cached_binds,
                 sl,
                 pl,
@@ -720,6 +751,7 @@ impl Maxwell3dVkSession {
             )) = self.compute_state.pipeline_fast.get(&fast_key_hash)
                 && *sh == req.spirv_hash
                 && *ubh == req.uses_bindless_heap
+                && *upd == use_push_desc
                 && cached_binds.len() == bindings.len()
                 && cached_binds
                     .iter()
@@ -734,6 +766,7 @@ impl Maxwell3dVkSession {
                     spirv_hash: req.spirv_hash,
                     bindings: raw_binds.clone(),
                     uses_bindless_heap: req.uses_bindless_heap,
+                    use_push_descriptors: use_push_desc,
                 };
                 let (sl, pl, pipe) =
                     if let Some(entry) = self.compute_state.pipelines.get(&pipe_key) {
@@ -741,11 +774,12 @@ impl Maxwell3dVkSession {
                     } else {
                         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                         let building = self.shader_builds.start();
-                        let created = create_compute_pipeline(
+                        let created = create_compute_pipeline_with_push(
                             ctx,
                             &req.spirv,
                             bindings,
                             req.uses_bindless_heap,
+                            use_push_desc,
                             self.vk_pipeline_cache,
                         )?;
                         building.finish(created.from_cache);
@@ -762,6 +796,7 @@ impl Maxwell3dVkSession {
                     (
                         req.spirv_hash,
                         req.uses_bindless_heap,
+                        use_push_desc,
                         raw_binds.into_boxed_slice(),
                         sl,
                         pl,
@@ -778,6 +813,7 @@ impl Maxwell3dVkSession {
                 self.compute_state.last_pipe = Some((
                     req.spirv_hash,
                     req.uses_bindless_heap,
+                    use_push_desc,
                     lbinds,
                     bindings.len() as u8,
                     resolved.0,
@@ -1702,11 +1738,12 @@ impl Maxwell3dVkSession {
                 .len()
                 .saturating_add(storage_texel_views.len())
                 .saturating_add(uniform_texel_views.len());
-            if ubo_descs.is_empty()
-                && ssbo_descs.is_empty()
-                && total_simgs == 0
-                && total_sampled == 0
-                && total_texel == 0
+            if use_push_desc
+                || (ubo_descs.is_empty()
+                    && ssbo_descs.is_empty()
+                    && total_simgs == 0
+                    && total_sampled == 0
+                    && total_texel == 0)
             {
                 return Ok((vk::DescriptorPool::null(), vk::DescriptorSet::null()));
             }
@@ -2662,6 +2699,184 @@ impl Maxwell3dVkSession {
                 self.bound_compute_pipeline = pipeline;
             }
             let mut cp_heap_bound_with_set0 = false;
+            if use_push_desc
+                && let Some(push_dev) = ctx.push_descriptor()
+            {
+                let mut push_buf_infos = [vk::DescriptorBufferInfo::default(); 32];
+                let mut buf_n = 0_usize;
+                for &(_, buffer, offset, range) in ubo_descs.iter() {
+                    if let Some(slot) = push_buf_infos.get_mut(buf_n) {
+                        *slot = vk::DescriptorBufferInfo::default()
+                            .buffer(buffer)
+                            .offset(offset)
+                            .range(range);
+                        buf_n = buf_n.saturating_add(1);
+                    }
+                }
+                for &(_, buffer, offset, range) in ssbo_descs.iter() {
+                    if let Some(slot) = push_buf_infos.get_mut(buf_n) {
+                        *slot = vk::DescriptorBufferInfo::default()
+                            .buffer(buffer)
+                            .offset(offset)
+                            .range(range);
+                        buf_n = buf_n.saturating_add(1);
+                    }
+                }
+                let mut push_img_infos = [vk::DescriptorImageInfo::default(); 32];
+                let mut img_n = 0_usize;
+                for &(_, _, _, view, _) in resident_storage_views.iter() {
+                    if let Some(slot) = push_img_infos.get_mut(img_n) {
+                        *slot = vk::DescriptorImageInfo::default()
+                            .image_view(view)
+                            .image_layout(Lay::GENERAL);
+                        img_n = img_n.saturating_add(1);
+                    }
+                }
+                for img in &*inline_storage_imgs {
+                    if let Some(slot) = push_img_infos.get_mut(img_n) {
+                        *slot = vk::DescriptorImageInfo::default()
+                            .image_view(img.view)
+                            .image_layout(Lay::GENERAL);
+                        img_n = img_n.saturating_add(1);
+                    }
+                }
+                for &(_, _, _, view, sampler, layout, _) in resident_sampled_views.iter() {
+                    if let Some(slot) = push_img_infos.get_mut(img_n) {
+                        *slot = vk::DescriptorImageInfo::default()
+                            .sampler(sampler)
+                            .image_view(view)
+                            .image_layout(layout);
+                        img_n = img_n.saturating_add(1);
+                    }
+                }
+                for &(_, view, sampler) in resident_static_sampled_views.iter() {
+                    if let Some(slot) = push_img_infos.get_mut(img_n) {
+                        *slot = vk::DescriptorImageInfo::default()
+                            .sampler(sampler)
+                            .image_view(view)
+                            .image_layout(Lay::SHADER_READ_ONLY_OPTIMAL);
+                        img_n = img_n.saturating_add(1);
+                    }
+                }
+                for img in &*inline_sampled_imgs {
+                    if let Some(slot) = push_img_infos.get_mut(img_n) {
+                        *slot = vk::DescriptorImageInfo::default()
+                            .sampler(img.sampler.unwrap_or(vk::Sampler::null()))
+                            .image_view(img.view)
+                            .image_layout(Lay::SHADER_READ_ONLY_OPTIMAL);
+                        img_n = img_n.saturating_add(1);
+                    }
+                }
+                let mut writes = [vk::WriteDescriptorSet::default(); 32];
+                let mut w_n = 0_usize;
+                let mut next_buf = push_buf_infos.get(..buf_n).unwrap_or(&[]).iter();
+                for &(binding, ..) in ubo_descs.iter() {
+                    if let (Some(info), Some(slot)) = (next_buf.next(), writes.get_mut(w_n)) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(binding)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                            .buffer_info(std::slice::from_ref(info));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                for &(binding, ..) in ssbo_descs.iter() {
+                    let (b, elem) = viberden_shader::split_array_binding(binding);
+                    if let (Some(info), Some(slot)) = (next_buf.next(), writes.get_mut(w_n)) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(b)
+                            .dst_array_element(elem)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(std::slice::from_ref(info));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                let mut next_img = push_img_infos.get(..img_n).unwrap_or(&[]).iter();
+                for &(binding, ..) in resident_storage_views.iter() {
+                    if let (Some(info), Some(slot)) = (next_img.next(), writes.get_mut(w_n)) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(std::slice::from_ref(info));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                for img in &*inline_storage_imgs {
+                    if let (Some(info), Some(slot)) = (next_img.next(), writes.get_mut(w_n)) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(img.binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(std::slice::from_ref(info));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                for (binding, view) in inline_texel_bufs
+                    .iter()
+                    .map(|tb| (tb.binding, &tb.view))
+                    .chain(storage_texel_views.iter().map(|(b, v)| (*b, v)))
+                {
+                    if let Some(slot) = writes.get_mut(w_n) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                            .texel_buffer_view(std::slice::from_ref(view));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                for &(binding, ..) in resident_sampled_views.iter() {
+                    if let (Some(info), Some(slot)) = (next_img.next(), writes.get_mut(w_n)) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(binding)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(std::slice::from_ref(info));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                for &(binding, ..) in resident_static_sampled_views.iter() {
+                    if let (Some(info), Some(slot)) = (next_img.next(), writes.get_mut(w_n)) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(binding)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(std::slice::from_ref(info));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                for img in &*inline_sampled_imgs {
+                    if let (Some(info), Some(slot)) = (next_img.next(), writes.get_mut(w_n)) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(img.binding)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(std::slice::from_ref(info));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                for (binding, view) in uniform_texel_views.iter() {
+                    if let Some(slot) = writes.get_mut(w_n) {
+                        *slot = vk::WriteDescriptorSet::default()
+                            .dst_binding(*binding)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                            .texel_buffer_view(std::slice::from_ref(view));
+                        w_n = w_n.saturating_add(1);
+                    }
+                }
+                if w_n > 0 {
+                    if self.bound_compute_heap_set.0 != pipeline_layout {
+                        self.bound_compute_heap_set =
+                            (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+                    }
+                    // SAFETY: `pipeline_layout` set 0 uses `PUSH_DESCRIPTOR_KHR`, `w_n <=
+                    // max_push_descriptors`, and all stack descriptor info slices live across the call.
+                    unsafe {
+                        push_dev.cmd_push_descriptor_set(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            pipeline_layout,
+                            0,
+                            writes.get(..w_n).unwrap_or(&[]),
+                        );
+                    }
+                    self.bound_compute_set0 = None;
+                }
+            }
             if desc_set != vk::DescriptorSet::null() {
                 if self.bound_compute_heap_set.0 != pipeline_layout {
                     self.bound_compute_heap_set =

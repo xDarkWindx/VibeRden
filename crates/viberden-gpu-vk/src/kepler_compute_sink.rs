@@ -2575,6 +2575,7 @@ pub(crate) struct ComputePipelineKey {
     pub(crate) spirv_hash: [u8; 32],
     pub(crate) bindings: Vec<(u32, i32)>,
     pub(crate) uses_bindless_heap: bool,
+    pub(crate) use_push_descriptors: bool,
 }
 
 pub(crate) struct CachedComputePipeline {
@@ -3234,6 +3235,17 @@ pub(crate) fn create_compute_pipeline(
     uses_bindless_heap: bool,
     pipeline_cache: vk::PipelineCache,
 ) -> Result<CachedComputePipeline, E> {
+    create_compute_pipeline_with_push(ctx, spirv, bindings, uses_bindless_heap, false, pipeline_cache)
+}
+
+pub(crate) fn create_compute_pipeline_with_push(
+    ctx: &VkHeadlessContext,
+    spirv: &[u32],
+    bindings: &[(u32, vk::DescriptorType)],
+    uses_bindless_heap: bool,
+    use_push_descriptors: bool,
+    pipeline_cache: vk::PipelineCache,
+) -> Result<CachedComputePipeline, E> {
     validate_spirv_words(spirv)?;
     let (_, dev) = dev_handles(ctx)?;
     // The elements of an array of descriptors share a binding.
@@ -3253,7 +3265,10 @@ pub(crate) fn create_compute_pipeline(
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         })
         .collect();
-    let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings);
+    let mut dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings);
+    if use_push_descriptors {
+        dsl_info = dsl_info.flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR);
+    }
     // SAFETY: `dev` is live and `layout_bindings` lives across the call.
     let set_layout = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
         .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?;
@@ -3960,6 +3975,7 @@ impl ComputeWorker {
             spirv_hash: hash_spirv_words(spirv, TRANSLATOR_REVISION),
             bindings: bindings.iter().map(|&(b, ty)| (b, ty.as_raw())).collect(),
             uses_bindless_heap: false,
+            use_push_descriptors: false,
         };
         if let Some(entry) = self.pipelines.get(&key) {
             return Ok((entry.set_layout, entry.pipeline_layout, entry.pipeline));

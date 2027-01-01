@@ -96,6 +96,8 @@ pub(crate) struct VkContextHandles {
     pub(crate) conditional_rendering: Option<ash::ext::conditional_rendering::Device>,
     pub(crate) buffer_marker: Option<ash::amd::buffer_marker::Device>,
     pub(crate) device_fault: Option<ash::ext::device_fault::Device>,
+    pub(crate) push_descriptor: Option<ash::khr::push_descriptor::Device>,
+    pub(crate) max_push_descriptors: u32,
     pub(crate) has_draw_indirect_count: bool,
     pub(crate) queue: vk::Queue,
     pub(crate) side_queue: Option<vk::Queue>,
@@ -414,6 +416,8 @@ fn create_instance_and_surface(
         conditional_rendering: None,
         buffer_marker: None,
         device_fault: None,
+        push_descriptor: None,
+        max_push_descriptors: 0,
         has_draw_indirect_count: false,
         queue: vk::Queue::null(),
         side_queue: None,
@@ -736,6 +740,7 @@ const EXT_MEMORY_BUDGET: &str = "VK_EXT_memory_budget";
 const EXT_CONDITIONAL_RENDERING: &str = "VK_EXT_conditional_rendering";
 const EXT_BUFFER_MARKER: &str = "VK_AMD_buffer_marker";
 const EXT_DEVICE_FAULT: &str = "VK_EXT_device_fault";
+const EXT_PUSH_DESCRIPTOR: &str = "VK_KHR_push_descriptor";
 
 const fn select_optional_ssbo_atomic_features(
     has_robust2_ext: bool,
@@ -802,6 +807,7 @@ struct ProbedOptionalFeatures {
     device_fault: bool,
     draw_indirect_count: bool,
     global_priority: bool,
+    push_descriptor_max: u32,
     max_compute_workgroup_subgroups: u32,
 }
 
@@ -860,6 +866,9 @@ fn probe_optional_ssbo_atomic_features(
     let has_conditional_rendering_ext = raw_exts
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_CONDITIONAL_RENDERING);
+    let has_push_descriptor_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_PUSH_DESCRIPTOR);
 
     let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -922,10 +931,14 @@ fn probe_optional_ssbo_atomic_features(
         && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_DEMOTE_TO_HELPER_INVOCATION);
     let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
     let mut props_subgroup_ctrl = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+    let mut props_push_desc = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
     let mut device_props = vk::PhysicalDeviceProperties2::default()
         .push_next(&mut props12)
         .push_next(&mut props_subgroup_ctrl);
-    // SAFETY: `pdev` reports Vulkan >= 1.3; `props12` and `props_subgroup_ctrl` stay alive across the call.
+    if has_push_descriptor_ext {
+        device_props = device_props.push_next(&mut props_push_desc);
+    }
+    // SAFETY: `pdev` reports Vulkan >= 1.3; `props12`, `props_subgroup_ctrl`, and `props_push_desc` stay alive across the call.
     unsafe { instance.get_physical_device_properties2(pdev, &mut device_props) };
     let bindless_heap_ok = allow_features
         .contains(LogicalDeviceFeatureFlags::BINDLESS_TEXTURE_HEAP)
@@ -1003,6 +1016,11 @@ fn probe_optional_ssbo_atomic_features(
         global_priority: raw_exts.iter().any(|e| {
             cstr_str(e.extension_name_as_c_str()) == "VK_KHR_global_priority"
         }),
+        push_descriptor_max: if has_push_descriptor_ext {
+            props_push_desc.max_push_descriptors
+        } else {
+            0
+        },
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
@@ -1061,6 +1079,9 @@ fn init_logical_device(
     }
     if opt.device_fault {
         append_unique_ext(&mut final_exts, EXT_DEVICE_FAULT);
+    }
+    if opt.push_descriptor_max > 0 {
+        append_unique_ext(&mut final_exts, EXT_PUSH_DESCRIPTOR);
     }
     let use_high_global_priority = if opt.global_priority {
         // SAFETY: `h.instance` and `pdev` are valid Vulkan 1.3 handles; query queue family
@@ -1295,6 +1316,9 @@ fn init_logical_device(
     h.device_fault = opt
         .device_fault
         .then(|| ash::ext::device_fault::Device::new(&h.instance, &device));
+    h.push_descriptor = (opt.push_descriptor_max > 0)
+        .then(|| ash::khr::push_descriptor::Device::new(&h.instance, &device));
+    h.max_push_descriptors = opt.push_descriptor_max;
     h.physical_device = pdev;
     h.queue_family_index = qfi;
     // SAFETY: `h.instance` and `pdev` are valid handles.
@@ -1983,6 +2007,20 @@ impl VkHeadlessContext {
     pub const fn robust_buffer_access2_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2)
+    }
+
+    /// Returns the `VK_KHR_push_descriptor` device loader when enabled on this device.
+    #[inline]
+    pub(crate) fn push_descriptor(&self) -> Option<&ash::khr::push_descriptor::Device> {
+        self.handles
+            .as_ref()
+            .and_then(|h| h.push_descriptor.as_ref())
+    }
+
+    /// Returns `maxPushDescriptors` when `VK_KHR_push_descriptor` is enabled (`0` otherwise).
+    #[inline]
+    pub(crate) fn max_push_descriptors(&self) -> u32 {
+        self.handles.as_ref().map_or(0, |h| h.max_push_descriptors)
     }
 
     /// Returns whether `VK_EXT_shader_atomic_float::shaderBufferFloat32AtomicAdd` was enabled.

@@ -559,6 +559,7 @@ pub enum Inst {
         /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
         heap_handle: Option<ValueId>,
         target: TexTarget,
+        /// An array without a layer here, as in the other instructions, is read at its first one.
         coords: [Option<ValueId>; 4],
         lod: TexLodMode,
         dref: Option<ValueId>,
@@ -1086,6 +1087,18 @@ impl TexTarget {
             self,
             Self::ColorArray1D | Self::ColorArray2D | Self::ColorArray2DMs | Self::ColorArrayCube
         )
+    }
+
+    /// The array of such images, of which this one is the first layer.
+    #[must_use]
+    pub const fn in_array(self) -> Option<Self> {
+        match self {
+            Self::Color1D => Some(Self::ColorArray1D),
+            Self::Color2D => Some(Self::ColorArray2D),
+            Self::Color2DMs => Some(Self::ColorArray2DMs),
+            Self::ColorCube => Some(Self::ColorArrayCube),
+            _ => None,
+        }
     }
 
     /// True when the shader names the sample it reads.

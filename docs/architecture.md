@@ -1767,6 +1767,8 @@ estourar o L2 em `e7713307` → `346935d1`):
   plantas sumiam por um quadro. O salto para si mesmo que o compilador põe no fim encerra o programa.
 - **Contas exatas.** Toda operação de ponto flutuante sai com `NoContraction`: o arredondamento de `FMUL`
   seguido de `FADD` é visível no guest.
+- **Textura lida como imagem e como lista no mesmo programa:** quem não diz a camada lê a primeira, com a
+  mesma vista de lista para os dois (`read_first_layer_of_arrays`).
 - **Constante lida em posição calculada** declara os 64 KiB do hardware, e o descritor cobre só o que o
   guest ligou. Depois disso lê-se zero, como no Tegra; host sem `robustBufferAccess2` recebe zeros até o
   tamanho declarado, e o que não liga 64 KiB é recusado na abertura. O teto antigo de 16 KiB apagava a cor

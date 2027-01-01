@@ -10,7 +10,7 @@ use crate::ir::array_reach::array_lens;
 use crate::ir::{
     AttrId, BlockId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, LocalId,
     PointerArray, PointerTable, SsboBinding, SsboWriteExtent, StorageImageBinding,
-    StorageImageView, SysVal, TexTarget, Texture2dBinding, ValueId, split_table_entry,
+    StorageImageView, SysVal, TexLodMode, TexTarget, Texture2dBinding, ValueId, split_table_entry,
 };
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
@@ -147,6 +147,7 @@ pub fn collect_resources(
 ) -> Result<(), ShaderError> {
     let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
     let mut dynamic_cbuf_mask: u32 = 0;
+    read_first_layer_of_arrays(program, budget)?;
     let mut tex_keys: TexKeyMap = BTreeMap::new();
     let mut heap_bindings = 0u8;
     // (cbuf_binding, cbuf_byte_offset) -> (writable, min_byte_range)
@@ -573,6 +574,181 @@ fn heap_tex_binding(inst: &Inst) -> Result<Option<u32>, ShaderError> {
             offset: 0,
             detail: "multisampled texture through the bindless texture heap",
         })
+}
+
+/// The handle that a texture read names in a constant buffer, and what it takes the texture for.
+fn bound_texture(inst: &Inst) -> Option<((Option<u32>, u32), TexTarget)> {
+    match *inst {
+        Inst::SampleTex2d {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            ..
+        }
+        | Inst::FetchTex2d {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            ..
+        }
+        | Inst::SampleTex2dGrad {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            ..
+        } => Some(((cbuf_binding, cbuf_byte_offset), TexTarget::Color2D)),
+        Inst::SampleTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            target,
+            ..
+        }
+        | Inst::FetchTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            target,
+            ..
+        }
+        | Inst::GatherTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            target,
+            ..
+        }
+        | Inst::GatherTexPtp {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            target,
+            ..
+        }
+        | Inst::QueryTexLod {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            target,
+            ..
+        }
+        | Inst::SampleTexGrad {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle: None,
+            target,
+            ..
+        } => Some(((cbuf_binding, cbuf_byte_offset), target)),
+        _ => None,
+    }
+}
+
+/// `inst`, a read of one image, as a read of the first layer of an array of them.
+fn read_of_first_layer(inst: &Inst) -> Inst {
+    let mut read = match *inst {
+        Inst::SampleTex2d {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle,
+            coord_u,
+            coord_v,
+        } => Inst::SampleTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle,
+            target: TexTarget::Color2D,
+            coords: [Some(coord_u), Some(coord_v), None, None],
+            lod: TexLodMode::Implicit,
+            dref: None,
+            offset: [None; 3],
+        },
+        Inst::FetchTex2d {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle,
+            coord_x,
+            coord_y,
+            lod,
+        } => Inst::FetchTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle,
+            target: TexTarget::Color2D,
+            coords: [Some(coord_x), Some(coord_y), None, None],
+            lod,
+            sample_index: None,
+            offset: [None; 3],
+        },
+        Inst::SampleTex2dGrad {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle,
+            coord_u,
+            coord_v,
+            ddx_x,
+            ddx_y,
+            ddy_x,
+            ddy_y,
+        } => Inst::SampleTexGrad {
+            cbuf_binding,
+            cbuf_byte_offset,
+            heap_handle,
+            target: TexTarget::Color2D,
+            coords: [Some(coord_u), Some(coord_v), None, None],
+            ddx: [Some(ddx_x), Some(ddx_y), None],
+            ddy: [Some(ddy_x), Some(ddy_y), None],
+            offset: [None; 3],
+        },
+        _ => inst.clone(),
+    };
+    if let Inst::SampleTex { target, .. }
+    | Inst::FetchTex { target, .. }
+    | Inst::GatherTex { target, .. }
+    | Inst::GatherTexPtp { target, .. }
+    | Inst::QueryTexLod { target, .. }
+    | Inst::SampleTexGrad { target, .. } = &mut read
+        && let Some(array) = target.in_array()
+    {
+        *target = array;
+    }
+    read
+}
+
+/// A program may read one handle both as an image and as an array of them. The hardware goes by the
+/// texture that is there and takes its first layer where the program names none, and so does one
+/// view of the array for both.
+fn read_first_layer_of_arrays(
+    program: &mut IrProgram,
+    budget: &mut IrPassBudget,
+) -> Result<(), ShaderError> {
+    let mut targets: BTreeMap<(Option<u32>, u32), BTreeSet<TexTarget>> = BTreeMap::new();
+    for node in program.blocks.iter().flat_map(|block| &block.insts) {
+        budget.visit("collect_resources")?;
+        if let Some((key, target)) = bound_texture(&node.inst) {
+            targets.entry(key).or_default().insert(target);
+        }
+    }
+    targets.retain(|_, of| {
+        of.iter()
+            .any(|one| one.in_array().is_some_and(|array| of.contains(&array)))
+    });
+    if targets.is_empty() {
+        return Ok(());
+    }
+    for block in &mut program.blocks {
+        for node in &mut block.insts {
+            budget.visit("collect_resources")?;
+            let Some((key, target)) = bound_texture(&node.inst) else {
+                continue;
+            };
+            if let Some(array) = target.in_array()
+                && targets.get(&key).is_some_and(|of| of.contains(&array))
+            {
+                node.inst = read_of_first_layer(&node.inst);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn record_tex_inst(inst: &Inst, tex_keys: &mut TexKeyMap) -> Result<(), ShaderError> {
@@ -2794,6 +2970,66 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_handle_read_as_image_and_as_array_is_the_array_at_its_first_layer() {
+        // Ocarina (0400486024DEC000) has two pixel programs that read c[2][0x40] both ways.
+        let mut p = IrProgram::new(ShaderStage::Fragment);
+        let blk = p.new_block();
+        let zero = p.emit(blk, Some(IrType::F32), Inst::ConstF32(0));
+        let sample = |offset, target, layer| Inst::SampleTex {
+            cbuf_binding: Some(2),
+            cbuf_byte_offset: offset,
+            heap_handle: None,
+            target,
+            coords: [Some(zero), Some(zero), layer, None],
+            lod: crate::ir::TexLodMode::Implicit,
+            dref: None,
+            offset: [None; 3],
+        };
+        for inst in [
+            sample(0x40, TexTarget::Color2D, None),
+            sample(0x40, TexTarget::ColorArray2D, Some(zero)),
+            Inst::SampleTex2d {
+                cbuf_binding: Some(2),
+                cbuf_byte_offset: 0x40,
+                heap_handle: None,
+                coord_u: zero,
+                coord_v: zero,
+            },
+            sample(0x44, TexTarget::Color2D, None),
+        ] {
+            p.emit(blk, Some(IrType::Vec4F32), inst);
+        }
+        p.emit(blk, None, Inst::Return);
+        collect_resources(&mut p, &mut IrPassBudget::new(1024)).unwrap();
+        let bound: Vec<_> = (p.resources.textures_2d.iter())
+            .map(|t| (t.cbuf_byte_offset, t.target))
+            .collect();
+        assert_eq!(
+            bound,
+            [(0x40, TexTarget::ColorArray2D), (0x44, TexTarget::Color2D)]
+        );
+        let read: Vec<_> = (p.blocks[0].insts.iter())
+            .filter_map(|node| match node.inst {
+                Inst::SampleTex { target, coords, .. } => Some((target, coords[2])),
+                _ => None,
+            })
+            .collect();
+        let first_layer = (TexTarget::ColorArray2D, None);
+        assert_eq!(
+            read,
+            [
+                first_layer,
+                (TexTarget::ColorArray2D, Some(zero)),
+                first_layer,
+                (TexTarget::Color2D, None)
+            ]
+        );
+        let caps = crate::DeviceCaps::default();
+        let spirv = crate::emit_spirv_with_config(&p, &caps, &crate::TranslateConfig::default());
+        crate::validate_spirv_structure(&spirv.unwrap()).unwrap();
     }
 
     #[test]

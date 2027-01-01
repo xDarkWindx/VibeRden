@@ -998,6 +998,11 @@ fn emit_query_size_vec(
     emit_query_size_vec_from_img(b, target, false, img_id, lod_id)
 }
 
+/// Whether coordinate `i` of `target` is the layer of an array, which comes last.
+fn is_layer(target: TexTarget, i: usize) -> bool {
+    target.is_arrayed() && i.saturating_add(1) == usize::from(target.coord_components())
+}
+
 fn emit_float_coord_vec(
     b: &mut SpirvBuilder,
     target: TexTarget,
@@ -1009,12 +1014,17 @@ fn emit_float_coord_vec(
 ) -> Result<u32, ShaderError> {
     let total = usize::from(target.coord_components());
     let mut ids = [0u32; 4];
-    for (slot, opt_v) in ids.iter_mut().zip(coords.iter()).take(total) {
-        let vid = opt_v.ok_or(ShaderError::InvalidSpirv {
-            word_offset: 0,
-            reason: "missing texture coordinate component",
-        })?;
-        *slot = lookup_val(vid, val_map)?;
+    for (i, (slot, opt_v)) in ids.iter_mut().zip(coords.iter()).take(total).enumerate() {
+        *slot = match opt_v {
+            Some(vid) => lookup_val(*vid, val_map)?,
+            None if is_layer(target, i) => b.const_f32(0),
+            None => {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "missing texture coordinate component",
+                });
+            }
+        };
     }
     let is_cube = matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube);
     let is_unnorm = b.is_tex_unnormalized(rank) && !is_cube;
@@ -1339,11 +1349,16 @@ fn emit_fetch_tex_general(
     let spatial = usize::from(target.spatial_dims());
     let mut ids = [0u32; 4];
     for (i, (slot, opt_v)) in ids.iter_mut().zip(coords.iter()).take(total).enumerate() {
-        let vid = opt_v.ok_or(ShaderError::InvalidSpirv {
-            word_offset: 0,
-            reason: "missing fetch coordinate component",
-        })?;
-        let mut cid = lookup_val(vid, val_map)?;
+        let mut cid = match opt_v {
+            Some(vid) => lookup_val(*vid, val_map)?,
+            None if is_layer(target, i) => b.const_u32(0),
+            None => {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "missing fetch coordinate component",
+                });
+            }
+        };
         // Add AOFFI directly in integer coordinates (supports both constant and dynamic offsets!).
         if i < spatial
             && let Some(&Some(off_v)) = offset.get(i)

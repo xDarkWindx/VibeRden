@@ -41,10 +41,7 @@ fn meeting_places(
         .filter(|(.., kind)| {
             !matches!(
                 kind,
-                AmpereOpKind::Plain
-                    | AmpereOpKind::Nop
-                    | AmpereOpKind::Break
-                    | AmpereOpKind::Kill
+                AmpereOpKind::Plain | AmpereOpKind::Nop | AmpereOpKind::Break | AmpereOpKind::Kill
             )
         })
         .collect();

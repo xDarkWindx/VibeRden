@@ -12339,16 +12339,15 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let va = gpu_va.get();
         let page_off = va & 0xFFF;
         let single_aligned_page = (va & 7) == 0 && page_off.saturating_add(len) <= 0x1000;
-        let cur_iw_gen = self.image_writes.write_gen();
         let cur_surf_gen = self
             .inner
             .land_handle
             .map_or(0, viberden_gpu_vk::VkMaxwell3dLandHandle::dirty_surface_generation);
-        let cur_ssbo_gen = self.inner.land_handle.map_or(Some(0), |h| {
-            h.dirty_ssbo_mutation_gen_if_no_in_flight()
+        let cur_ssbo_info = self.inner.land_handle.map_or(Some((0, u64::MAX, 0)), |h| {
+            h.dirty_ssbo_non_report_pages_gen_and_report_bbox_if_no_in_flight()
         });
         if single_aligned_page
-            && let Some(sg) = cur_ssbo_gen
+            && let Some((ssbo_pg, rep_min, rep_max)) = cur_ssbo_info
             && let Some(primary) = self.inner.guards.first()
         {
             let as_id = self.inner.as_space.address_space();
@@ -12364,20 +12363,39 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     && slot.2 == cur_host_inval
                     && slot.4 != u64::MAX
                     && slot.5 == cur_surf_gen
-                    && slot.6 == sg
-                    && slot.7 == cur_iw_gen
+                    && slot.6 == ssbo_pg
                 {
                     let start = slot.4.wrapping_add(page_off);
-                    if primary
-                        .read_physical_bytes(GuestPAddr::new(start), reports)
-                        .is_ok()
-                        && primary.host().translator().invalidation_epoch() == cur_host_inval
-                    {
-                        s.record_cond_cpu_fast();
-                        return Ok(NonblockingReportRead::Ready);
+                    let end = start.saturating_add(len);
+                    let rep_disjoint = !(rep_min < rep_max && start < rep_max && rep_min < end);
+                    let iw_disjoint = if rep_disjoint {
+                        let key = self.image_writes.quick_snapshot_key(done);
+                        let snap = if (key.1 & 1) == 0 && s.iw_quick_snap_key == key {
+                            s.iw_quick_snap
+                        } else {
+                            let fresh = self.image_writes.quick_snapshot(done);
+                            if (key.1 & 1) == 0 {
+                                s.iw_quick_snap_key = key;
+                                s.iw_quick_snap = fresh;
+                            }
+                            fresh
+                        };
+                        !snap.may_overlap_range(start, len)
+                    } else {
+                        false
+                    };
+                    if rep_disjoint && iw_disjoint {
+                        if primary
+                            .read_physical_bytes(GuestPAddr::new(start), reports)
+                            .is_ok()
+                            && primary.host().translator().invalidation_epoch() == cur_host_inval
+                        {
+                            s.record_cond_cpu_fast();
+                            return Ok(NonblockingReportRead::Ready);
+                        }
+                        viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+                        return Ok(NonblockingReportRead::MustBlock);
                     }
-                    viberden_gpu_vk::record_gpu_cond_cpu_fallback();
-                    return Ok(NonblockingReportRead::MustBlock);
                 }
             }
         }
@@ -12442,7 +12460,7 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             }
             if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
                 if single_aligned_page
-                    && let Some(sg) = cur_ssbo_gen
+                    && let Some((ssbo_pg, _, _)) = cur_ssbo_info
                     && let Some(h_inval) = host_inval
                 {
                     let phys_page = start & !0xFFF;
@@ -12450,9 +12468,8 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     let page_clean = self.inner.land_handle.is_none_or(|h| {
                         !(h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&page_span))
                             && h.classify_dirty_ssbo_report_overlap(&page_span)
-                                == viberden_gpu_vk::ReportPhysOverlap::None
-                    }) && !self.image_writes.overlaps_report_after(&page_span, done)
-                        && !self.image_writes.overlaps_non_report_after(&page_span, done);
+                                != viberden_gpu_vk::ReportPhysOverlap::NonReportOrInFlight
+                    });
                     if page_clean {
                         let gpu_page = va & !0xFFF;
                         let tlb_idx = (((gpu_page >> 12) ^ (gpu_page >> 20)) & 255) as usize;
@@ -12463,8 +12480,8 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                             gpu_page,
                             phys_page,
                             cur_surf_gen,
-                            sg,
-                            cur_iw_gen,
+                            ssbo_pg,
+                            0,
                         );
                     }
                 }

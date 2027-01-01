@@ -717,6 +717,58 @@ impl SsboHotPage {
         diff_hot_page_and_update_shadow_packed(&mut self.shadow, live, out_data)
     }
 
+    /// Non-blocking variant of [`Self::compare_parts_packed`] for the draw RO window fast path.
+    /// Returns `false` (without forcing any GPU landing) if any part cannot be read directly from
+    /// physical RAM (e.g. owed by another GPU producer or unmapped).
+    fn compare_parts_packed_nonblocking(
+        &mut self,
+        parts: &[(u64, u64)],
+        packed_spans: &mut Vec<(u64, u32, u32)>,
+        packed_data: &mut Vec<u8>,
+        bus: &dyn GpuMemoryBus,
+    ) -> bool {
+        let mut stack_buf = [0u8; 4096];
+        for &(start, end) in parts {
+            let Ok(len) = usize::try_from(end.saturating_sub(start)) else {
+                continue;
+            };
+            if len == 0 || len > stack_buf.len() {
+                continue;
+            }
+            let at = usize::try_from(start).unwrap_or(usize::MAX);
+            let rel_in_hot = at.saturating_sub(self.va_off);
+            let Some(shadow) = self.shadow.get_mut(rel_in_hot..rel_in_hot.saturating_add(len))
+            else {
+                continue;
+            };
+            let Some(live) = stack_buf.get_mut(..len) else {
+                continue;
+            };
+            let part_phys = self.phys_addr.saturating_add(rel_in_hot as u64);
+            let Some(changed) = bus.read_physical_if_changed(part_phys, shadow, live) else {
+                return false;
+            };
+            if self.is_behind {
+                if changed {
+                    shadow.copy_from_slice(live);
+                }
+                if let (Ok(data_off), Ok(data_len)) = (
+                    u32::try_from(packed_data.len()),
+                    u32::try_from(shadow.len()),
+                ) {
+                    packed_data.extend_from_slice(shadow);
+                    packed_spans.push((start, data_off, data_len));
+                }
+            } else if changed
+                && let Some((offset, data_off, data_len)) =
+                    diff_hot_page_and_update_shadow_packed(shadow, live, packed_data)
+            {
+                packed_spans.push((start.saturating_add(offset as u64), data_off, data_len));
+            }
+        }
+        true
+    }
+
     /// Compares `parts` of the page, bytes of the window, with memory. Appends changed spans into
     /// `packed_spans` and `packed_data`. Gives whether all of them could be read.
     fn compare_parts_packed(
@@ -4282,29 +4334,34 @@ impl SsboContentCache {
                 let mut span_states = [0u8; HOT_DIFF_STACK_CAP];
                 let mut pre_written_land_gen = cur_dirty_ssbo_land_gen;
                 if entry.gpu_dirty && n > 0 {
-                    let Some(lg) = self.dirty_ssbos.classify_spans_written(
+                    pre_written_land_gen = self.dirty_ssbos.classify_spans_written(
                         w.content_id,
                         &hp_spans[..n],
                         &mut span_states[..n],
-                    ) else {
-                        DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
-                        DRAW_SSBO_HOT_CAUSES[4].fetch_add(1, Ordering::Relaxed);
-                        return None;
-                    };
-                    pre_written_land_gen = lg;
+                        &mut self.scratch_written,
+                    );
                 }
                 if n > 0 {
                     let mut diff_idxs = [0usize; HOT_DIFF_STACK_CAP];
                     let mut nd = 0usize;
                     let mut cov_idxs = [0usize; HOT_DIFF_STACK_CAP];
                     let mut nc = 0usize;
+                    let mut part_idxs = [0usize; HOT_DIFF_STACK_CAP];
+                    let mut np = 0usize;
                     for k in 0..n {
-                        if span_states[k] == 1 {
-                            cov_idxs[nc] = idxs[k];
-                            nc += 1;
-                        } else {
-                            diff_idxs[nd] = idxs[k];
-                            nd += 1;
+                        match span_states[k] {
+                            1 => {
+                                cov_idxs[nc] = idxs[k];
+                                nc += 1;
+                            }
+                            2 => {
+                                part_idxs[np] = idxs[k];
+                                np += 1;
+                            }
+                            _ => {
+                                diff_idxs[nd] = idxs[k];
+                                nd += 1;
+                            }
                         }
                     }
                     // Capture epochs BEFORE diffing so any concurrent write during the diff is
@@ -4465,12 +4522,64 @@ impl SsboContentCache {
                             });
                         }
                     }
+                    if np > 0 {
+                        let mut part_spans = Vec::new();
+                        let mut part_data = Vec::new();
+                        let mut part_ok = true;
+                        for &idx in &part_idxs[..np] {
+                            let hp = &mut entry.hot_pages[idx];
+                            let (start, end) = hp.span();
+                            let beside = spans::without(&[(start, end)], &self.scratch_written);
+                            if beside.is_empty() {
+                                cov_idxs[nc] = idx;
+                                nc += 1;
+                                continue;
+                            }
+                            let is_subpage_owed = hp.len < 0x1000
+                                && has_dirty_ssbos
+                                && self.dirty_ssbos.overlaps_record_pages(&[(
+                                    hp.page.get().wrapping_shl(12),
+                                    0x1000,
+                                )]);
+                            if hp.compare_parts_packed_nonblocking(
+                                &beside,
+                                &mut part_spans,
+                                &mut part_data,
+                                bus,
+                            ) {
+                                hp.clean_submits = 0;
+                                if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
+                                    stamp.1 = ContentEpoch::ZERO;
+                                }
+                                if is_subpage_owed {
+                                    entry.unmark_hot_page_checked(idx);
+                                } else if can_refresh_epochs || hot_clean {
+                                    entry.mark_hot_page_checked(idx, cur_submit_seq);
+                                }
+                            } else {
+                                part_ok = false;
+                            }
+                        }
+                        if !part_spans.is_empty() {
+                            entry.patch_host_bytes_packed(&part_spans, &part_data);
+                            self.pending_updates.push(ResidentSsboUpdate::PatchPacked {
+                                content_id: w.content_id,
+                                spans: part_spans,
+                                data: part_data,
+                            });
+                        }
+                        if !part_ok {
+                            DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
+                            DRAW_SSBO_HOT_CAUSES[4].fetch_add(1, Ordering::Relaxed);
+                            return None;
+                        }
+                    }
                     if !all_ok {
                         DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
                         DRAW_SSBO_HOT_CAUSES[5].fetch_add(1, Ordering::Relaxed);
                         return None;
                     }
-                    if nc > 0 {
+                    if nc > 0 || np > 0 {
                         for &idx in &cov_idxs[..nc] {
                             if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
                                 stamp.1 = ContentEpoch::ZERO;

@@ -3698,6 +3698,40 @@ impl<T, L> HostMemory<T, L> {
 
         let mut stack_ranges = [(GuestPAddr::ZERO, ByteLen::ZERO); 16];
         let mut heap_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+        // When trimmed/discarded owners are disjoint from newly marked owners (the dominant RT
+        // hand-over / superseded-clear case), apply trims and discards FIRST under the same gate
+        // lock so old `One(old)` pages become `Empty` (`left_closed`, keeping `NoAccess` with 0
+        // syscalls) and `mark_gpu_producer_ranges_batch_only` hits the sole-owner chunk fast path
+        // instead of upgrading `One -> Two -> One` across three full-surface walks.
+        let trims_disjoint_from_marks = (!validated_trims.is_empty() || !discards.is_empty())
+            && validated_trims
+                .iter()
+                .all(|&(trim_owner, _)| !prepared_marks.iter().any(|(mo, ..)| *mo == trim_owner))
+            && discards.iter().all(|&img_id| {
+                let d_owner = ProducerOwner::Image(img_id);
+                !prepared_marks.iter().any(|(mo, ..)| *mo == d_owner)
+            });
+        if trims_disjoint_from_marks {
+            for &(owner, ranges) in &validated_trims {
+                let outcome = state.ledger.trim_producer_owner_ranges(owner, ranges);
+                collect_transition_pages(
+                    &outcome.protection_batch,
+                    guest_per_host,
+                    &mut changed_pages,
+                );
+            }
+            for &image_handle in discards {
+                let outcome = state.ledger.discard_producer_owner_for_recovery(
+                    ProducerOwner::Image(image_handle),
+                    ProducerDiscardReason::PolicyEvictionRecovery,
+                );
+                collect_transition_pages(
+                    &outcome.protection_batch,
+                    guest_per_host,
+                    &mut changed_pages,
+                );
+            }
+        }
         for (owner, merged, bump_if_unchanged, needs_bump) in &mut prepared_marks {
             let stamps_before = state.ledger.armed_invalidation_epoch();
             let item_pages_before = changed_pages.len();
@@ -3736,7 +3770,7 @@ impl<T, L> HostMemory<T, L> {
                 break;
             }
         }
-        if batch_err.is_none() {
+        if batch_err.is_none() && !trims_disjoint_from_marks {
             for &(owner, ranges) in &validated_trims {
                 let outcome = state.ledger.trim_producer_owner_ranges(owner, ranges);
                 collect_transition_pages(
@@ -4517,7 +4551,8 @@ impl<T, L> HostMemory<T, L> {
                 let mut kept_pre: Vec<(PageIndex, ContentEpoch)> =
                     Vec::with_capacity(cand_pre.len());
                 for (pg, pre_ep) in cand_pre {
-                    if let Ok(snap) = state.ledger.page_snapshot(pg)
+                    if !state.ledger.page_skip_land_rearm(pg)
+                        && let Ok(snap) = state.ledger.page_snapshot(pg)
                         && matches!(
                             snap.protection_state,
                             PageProtectionState::Untracked
@@ -4533,7 +4568,9 @@ impl<T, L> HostMemory<T, L> {
                     && let Ok(ArmRoPagesOutcome::Armed {
                         changed_pages,
                         stamps,
-                    }) = state.ledger.arm_ro_and_snapshot_pages(&rearm_pages, &[])
+                    }) = state
+                        .ledger
+                        .arm_ro_and_snapshot_pages_for_land(&rearm_pages, &[])
                 {
                     affected_pages.extend(changed_pages);
                     rearmed_stamps.reserve(stamps.len());

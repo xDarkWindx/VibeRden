@@ -5834,6 +5834,13 @@ impl ImageStage {
             req.ssbo_updates.clear();
             req.early_copies.clear();
         }
+        let banks = req.normal_tex_banks.iter().flatten();
+        let heap = req.heap.iter().flat_map(|heap| &heap.textures);
+        let named = (req.normal_textures.iter())
+            .chain(banks.flat_map(|bank| bank.iter()))
+            .chain(heap);
+        self.texture_cache
+            .keep_for_draw(named.map(|texture| texture.content_id));
         req.evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
     }
 

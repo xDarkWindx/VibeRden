@@ -1154,6 +1154,8 @@ pub(super) fn fetch_bindless_heap(
         for &cid in extra_pinned_cids {
             c.pin_content_id(cid);
         }
+        // The preloads take evictions along before the draw.
+        c.keep_for_draw(extra_pinned_cids.iter().copied());
     }
     let mut preload_batch: Vec<DecodedTexture2d> = Vec::new();
     let mut preload_bytes: usize = 0;

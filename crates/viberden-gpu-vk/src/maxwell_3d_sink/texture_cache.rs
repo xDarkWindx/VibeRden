@@ -1773,7 +1773,7 @@ pub(super) struct TextureDecodeCache {
     heap_pin_counts: FxHashMap<u64, u32>,
     pending_evictions: Vec<u64>,
     /// Content ids whose entry is gone while the draw being built may still name them: pinned ones,
-    /// and those that this draw takes to the worker. It is told to drop them only with the message
+    /// those that it was seen to name, and those that it takes to the worker. It is told to drop them only with the message
     /// after that draw.
     evict_after_next_draw: Vec<u64>,
     content_stamps: ContentStamps,
@@ -1926,6 +1926,22 @@ impl TextureDecodeCache {
 
     pub(super) fn take_pending_evictions(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.pending_evictions)
+    }
+
+    /// Lets the textures of `named` stay for the draw or dispatch that is being put together, though
+    /// another texture of it took their place. They were chosen while they were on the card, so they
+    /// go there without their bytes, and the worker drops textures before it draws.
+    pub(super) fn keep_for_draw(&mut self, named: impl IntoIterator<Item = u64>) {
+        if self.pending_evictions.is_empty() {
+            return;
+        }
+        for content_id in named {
+            let gone = self.pending_evictions.iter();
+            if let Some(at) = gone.copied().position(|gone| gone == content_id) {
+                self.pending_evictions.swap_remove(at);
+                self.evict_after_next_draw.push(content_id);
+            }
+        }
     }
 
     /// Evictions that travel with a draw or dispatch. Once it is queued, every heap slot has been
@@ -2736,6 +2752,44 @@ impl TextureDecodeCache {
                 Ok(cached)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+
+    /// Decodes a texture of 64 bytes at `at` and returns its content id.
+    fn decode(cache: &mut TextureDecodeCache, at: u64) -> u64 {
+        let mut texture = TicDecodedData::solid_rgba_for_test(4, 4);
+        let key = TextureDecodeCacheKey::from_raw(at << 12, [1; 8]);
+        cache.insert_for_test(key, &mut texture);
+        texture.content_id
+    }
+
+    #[test]
+    fn a_texture_that_the_draw_names_outlives_the_one_that_took_its_room() {
+        // Ocarina of Time: a slot of the heap got a texture that was on the card, and the next
+        // texture of the same draw needed room. The worker dropped the first one and then had to
+        // draw with it.
+        let mut cache = TextureDecodeCache::with_residency_mode(GpuResidencyMode::Resident);
+        let [other, named] = [1, 2].map(|at| decode(&mut cache, at));
+        for id in [other, named] {
+            cache.mark_uploaded(id);
+        }
+        let all = u64::try_from(cache.total_bytes).unwrap();
+        cache.budget = CacheBudget {
+            expected: all,
+            minimum: all / 2,
+        };
+        cache.ceiling = 0;
+        let taker = decode(&mut cache, 3);
+        assert!(!cache.is_uploaded(named), "it lost its place");
+
+        cache.keep_for_draw([named, taker, named]);
+        assert_eq!(cache.take_evictions_for_draw(), [other]);
+        assert_eq!(cache.take_evictions_for_draw(), [named]);
+        assert_eq!(cache.take_evictions_for_draw(), []);
     }
 }
 

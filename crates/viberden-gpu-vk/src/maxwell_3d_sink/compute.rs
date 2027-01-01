@@ -1363,6 +1363,9 @@ impl ImageStage {
             req.ssbo_updates.clear();
             req.early_copies.clear();
         }
+        let named = req.sampled_textures.iter();
+        self.texture_cache
+            .keep_for_draw(named.map(|texture| texture.content_id));
         req.evict_texture_content_ids = self.texture_cache.take_evictions_for_draw();
     }
 }

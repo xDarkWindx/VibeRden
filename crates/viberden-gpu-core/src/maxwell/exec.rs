@@ -3902,9 +3902,10 @@ impl MaxwellFrontExecutor {
                     let dst = self.raw_bytes_scratch.get_mut(..byte_len).unwrap_or(&mut []);
                     if sink.try_read_qmd_nonblocking(entry.addr, dst) {
                         let (word_chunks, _) = dst.as_chunks::<4>();
-                        out_words.clear();
-                        out_words.reserve(word_count);
-                        out_words.extend(word_chunks.iter().copied().map(u32::from_le_bytes));
+                        out_words.resize(word_count, 0);
+                        for (dst_w, &chunk) in out_words.iter_mut().zip(word_chunks) {
+                            *dst_w = u32::from_le_bytes(chunk);
+                        }
                         stats.pushbuffer_words =
                             stats.pushbuffer_words.saturating_add(word_count_u64);
                         return Ok(());
@@ -3926,9 +3927,10 @@ impl MaxwellFrontExecutor {
         )?;
 
         let (word_chunks, _) = dst.as_chunks::<4>();
-        out_words.clear();
-        out_words.reserve(word_count);
-        out_words.extend(word_chunks.iter().copied().map(u32::from_le_bytes));
+        out_words.resize(word_count, 0);
+        for (dst_w, &chunk) in out_words.iter_mut().zip(word_chunks) {
+            *dst_w = u32::from_le_bytes(chunk);
+        }
         stats.pushbuffer_words = stats.pushbuffer_words.saturating_add(word_count_u64);
         Ok(())
     }

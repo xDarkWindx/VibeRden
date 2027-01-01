@@ -951,7 +951,7 @@ impl ImageStage {
         ] {
             if let Some(surface) = surface
                 && is_overwritten
-                && self.dirty_ssbos.count() > 0
+                && self.dirty_ssbos.may_overlap_phys(&surface.key.phys_ranges)
             {
                 let dropped = self
                     .cached_land_handle

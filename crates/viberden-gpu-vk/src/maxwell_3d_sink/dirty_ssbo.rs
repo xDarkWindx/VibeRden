@@ -522,7 +522,7 @@ pub enum ZPassNarrowReason {
     Producer,
 }
 
-pub(super) struct DirtySsboIndex {
+pub(crate) struct DirtySsboIndex {
     pub(super) count: AtomicU64,
     /// Bumped on every insertion, span growth, report addition, removal/landing, restore, or clear.
     pub(super) mutation_gen: AtomicU64,
@@ -551,6 +551,10 @@ pub(super) struct DirtySsboIndex {
     whole_page_report_count: AtomicU64,
     whole_page_min: AtomicU64,
     whole_page_max: AtomicU64,
+    /// Conservative physical bbox covering ALL active `ZPass` report pages (both whole-page and
+    /// exact-byte records) so `verify_constants_ahead_batch` can decouple from ZPass report churn.
+    report_phys_min: AtomicU64,
+    report_phys_max: AtomicU64,
     phys_bbox_min: AtomicU64,
     phys_bbox_max: AtomicU64,
     pub(super) va_bbox_min: AtomicU64,
@@ -633,6 +637,8 @@ impl Default for DirtySsboIndex {
             whole_page_report_count: AtomicU64::new(0),
             whole_page_min: AtomicU64::new(u64::MAX),
             whole_page_max: AtomicU64::new(0),
+            report_phys_min: AtomicU64::new(u64::MAX),
+            report_phys_max: AtomicU64::new(0),
             phys_bbox_min: AtomicU64::new(u64::MAX),
             phys_bbox_max: AtomicU64::new(0),
             va_bbox_min: AtomicU64::new(u64::MAX),
@@ -1441,6 +1447,25 @@ impl DirtySsboIndex {
 
     /// Returns `Some(dirty_pages_gen)` when no SSBO landing is currently in flight, allowing
     /// 4 KiB page-granularity not-owed caches to stay valid across sub-page report/SSBO growth.
+    /// Returns `Some((non_report_dirty_pages_gen, report_phys_min, report_phys_max))` when no
+    /// SSBO landing is currently in flight, allowing constant-buffer not-owed caches to survive
+    /// `ZPass` report churn with an O(1) bbox check against `[report_phys_min, report_phys_max)`.
+    #[inline]
+    pub(super) fn non_report_dirty_pages_gen_and_report_bbox_if_no_in_flight(
+        &self,
+    ) -> Option<(u64, u64, u64)> {
+        if self.in_flight.count() != 0 {
+            return None;
+        }
+        let pages_gen = self.non_report_dirty_pages_gen.load(Ordering::Acquire);
+        let rep_min = self.report_phys_min.load(Ordering::Acquire);
+        let rep_max = self.report_phys_max.load(Ordering::Acquire);
+        if self.in_flight.count() != 0 {
+            return None;
+        }
+        Some((pages_gen, rep_min, rep_max))
+    }
+
     #[inline]
     pub(super) fn dirty_pages_gen_if_no_in_flight(&self) -> Option<u64> {
         if self.in_flight.count() != 0 {
@@ -1484,15 +1509,41 @@ impl DirtySsboIndex {
         let mut count = 0_u64;
         let mut lo = u64::MAX;
         let mut hi = 0_u64;
+        let mut rep_lo = u64::MAX;
+        let mut rep_hi = 0_u64;
         for r in records.iter() {
-            if r.whole_page_registered {
-                count = count.saturating_add(1);
+            if is_report_page_id(r.content_id) {
                 for &(_, pa, len) in r.phys_segments().iter() {
                     if len > 0 {
-                        lo = lo.min(pa);
-                        hi = hi.max(pa.saturating_add(len));
+                        rep_lo = rep_lo.min(pa);
+                        rep_hi = rep_hi.max(pa.saturating_add(len));
+                        if r.whole_page_registered {
+                            lo = lo.min(pa);
+                            hi = hi.max(pa.saturating_add(len));
+                        }
                     }
                 }
+                if r.whole_page_registered {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        if rep_lo >= rep_hi {
+            if self.report_phys_min.load(Ordering::Relaxed) != u64::MAX {
+                self.report_phys_min.store(u64::MAX, Ordering::Release);
+            }
+            if self.report_phys_max.load(Ordering::Relaxed) != 0 {
+                self.report_phys_max.store(0, Ordering::Release);
+            }
+        } else if growing {
+            self.report_phys_min.fetch_min(rep_lo, Ordering::AcqRel);
+            self.report_phys_max.fetch_max(rep_hi, Ordering::AcqRel);
+        } else {
+            if self.report_phys_min.load(Ordering::Relaxed) != rep_lo {
+                self.report_phys_min.store(rep_lo, Ordering::Release);
+            }
+            if self.report_phys_max.load(Ordering::Relaxed) != rep_hi {
+                self.report_phys_max.store(rep_hi, Ordering::Release);
             }
         }
         if count == 0 {
@@ -2208,12 +2259,17 @@ impl DirtySsboIndex {
                 self.widen_va_bbox(va, span_len);
             }
         }
+        let is_report = is_report_page_id(content_id);
         for &(_, pa, len) in add_segments {
             if len > 0 {
+                let end = pa.saturating_add(len);
                 self.pa_bloom.insert_range(pa, len);
                 self.phys_bbox_min.fetch_min(pa, Ordering::AcqRel);
-                self.phys_bbox_max
-                    .fetch_max(pa.saturating_add(len), Ordering::AcqRel);
+                self.phys_bbox_max.fetch_max(end, Ordering::AcqRel);
+                if is_report {
+                    self.report_phys_min.fetch_min(pa, Ordering::AcqRel);
+                    self.report_phys_max.fetch_max(end, Ordering::AcqRel);
+                }
             }
         }
         let mut entry_va_len = 0_u64;
@@ -2669,7 +2725,7 @@ impl DirtySsboIndex {
     }
 
     /// Whether a record may be on the pages of these ranges, without a lock.
-    fn may_overlap_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+    pub(super) fn may_overlap_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
         if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return false;
         }

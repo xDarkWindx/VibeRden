@@ -645,6 +645,17 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.dirty_pages_gen_if_no_in_flight()
     }
 
+    /// Returns `Some((non_report_dirty_pages_gen, report_phys_min, report_phys_max))` when no
+    /// SSBO landing is currently in flight (lock-free).
+    #[inline]
+    #[must_use]
+    pub fn dirty_ssbo_non_report_pages_gen_and_report_bbox_if_no_in_flight(
+        &self,
+    ) -> Option<(u64, u64, u64)> {
+        self.dirty_ssbos
+            .non_report_dirty_pages_gen_and_report_bbox_if_no_in_flight()
+    }
+
     /// Lock-free conservative overlap check against active dirty SSBO/report records and in-flight
     /// landings for a single physical range `[start, start + len)`.
     #[inline]

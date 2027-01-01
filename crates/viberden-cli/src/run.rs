@@ -9252,8 +9252,8 @@ struct CliFrontReadBridge<'a, 'h, 'g> {
     progress: &'a BackStageProgress,
     data_consumed: &'a std::sync::atomic::AtomicU64,
     front_land_requests: u64,
-    /// L0 1-slot 4 KiB page cache `(gmmu_inval, host_inval, gpu_page_va, phys_page_base)`.
-    last_clean_page: (u64, u64, u64, u64),
+    /// L0 8-slot direct-mapped 4 KiB page cache `(gmmu_inval, host_inval, gpu_page_va, phys_page_base)`.
+    clean_page_tlb: [(u64, u64, u64, u64); 8],
 }
 
 impl CliFrontReadBridge<'_, '_, '_> {
@@ -9647,15 +9647,14 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
             let gpu_page = va & !0xFFF;
             let gmmu_inval = self.as_view.invalidation_generation();
             let cur_host_inval = primary.host().translator().invalidation_epoch();
-            if self.last_clean_page.2 == gpu_page
-                && self.last_clean_page.0 == gmmu_inval
-                && self.last_clean_page.1 == cur_host_inval
-                && self.last_clean_page.3 != u64::MAX
+            let tlb_idx = ((gpu_page >> 12) & 7) as usize;
+            let slot = self.clean_page_tlb[tlb_idx];
+            if slot.2 == gpu_page
+                && slot.0 == gmmu_inval
+                && slot.1 == cur_host_inval
+                && slot.3 != u64::MAX
             {
-                (
-                    self.last_clean_page.3.wrapping_add(page_off),
-                    cur_host_inval,
-                )
+                (slot.3.wrapping_add(page_off), cur_host_inval)
             } else {
                 let Some((p, true, _, h_inval)) = lookup_or_fill_span_tlb(
                     self.guards,
@@ -9666,7 +9665,8 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 ) else {
                     return false;
                 };
-                self.last_clean_page = (gmmu_inval, h_inval, gpu_page, p.wrapping_sub(page_off));
+                self.clean_page_tlb[tlb_idx] =
+                    (gmmu_inval, h_inval, gpu_page, p.wrapping_sub(page_off));
                 (p, h_inval)
             }
         } else {
@@ -12700,8 +12700,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut fast_not_owed_mask = 0_u32;
         if !iw_has_unknown
             && let Some(p) = primary
-            && let Some(ssbo_pg) = land_handle
-                .map_or(Some(0), |h| h.dirty_ssbo_dirty_pages_gen_if_no_in_flight())
+            && let Some((ssbo_pg, rep_min, rep_max)) = land_handle.map_or(Some((0, u64::MAX, 0)), |h| {
+                h.dirty_ssbo_non_report_pages_gen_and_report_bbox_if_no_in_flight()
+            })
             && let Some(ref mut s) = scratch
         {
             let surf_gen = land_handle.map_or(0, |h| h.dirty_surface_generation());
@@ -12748,9 +12749,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 }
                 let slot = (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
                 let e = s.ca_verified[slot];
+                let end_pa = f.phys.saturating_add(u64::from(f.read));
                 if e.0 == id
                     && e.1 == f.phys
                     && e.2 == f.writes
+                    && !(f.phys < rep_max && rep_min < end_pa)
                     && iw_snap
                         .is_none_or(|snap| !snap.may_overlap_range(f.phys, u64::from(f.read)))
                 {
@@ -16655,7 +16658,7 @@ impl AsyncGpuPipelineBackend {
                                     progress: &front_progress,
                                     data_consumed: &front_data_consumed,
                                     front_land_requests: 0,
-                                    last_clean_page: (0, 0, u64::MAX, u64::MAX),
+                                    clean_page_tlb: [(0, 0, u64::MAX, u64::MAX); 8],
                                 };
                                 let (front_completed, front_stats, front_diag) = {
                                     let mut sink = QueuedBackOpSink::new(
@@ -16891,7 +16894,7 @@ impl AsyncGpuPipelineBackend {
                                         progress: &front_progress,
                                         data_consumed: &front_data_consumed,
                                         front_land_requests: 0,
-                                        last_clean_page: (0, 0, u64::MAX, u64::MAX),
+                                        clean_page_tlb: [(0, 0, u64::MAX, u64::MAX); 8],
                                     };
                                     let (front_error, front_stats, front_diag) = {
                                         viberden_frame_trace::point(
@@ -17124,7 +17127,7 @@ impl AsyncGpuPipelineBackend {
                                         progress: &front_progress,
                                         data_consumed: &front_data_consumed,
                                         front_land_requests: 0,
-                                        last_clean_page: (0, 0, u64::MAX, u64::MAX),
+                                        clean_page_tlb: [(0, 0, u64::MAX, u64::MAX); 8],
                                     };
                                     let mut sink = QueuedBackOpSink::new(
                                         &mut bridge,

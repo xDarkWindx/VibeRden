@@ -11,6 +11,7 @@
 #pragma comment(linker, "/export:viberden_dynarmic_monitor_clear_processor")
 #pragma comment(linker, "/export:viberden_dynarmic_create")
 #pragma comment(linker, "/export:viberden_dynarmic_create_with_page_table")
+#pragma comment(linker, "/export:viberden_dynarmic_create_with_fastmem_tables")
 #pragma comment(linker, "/export:viberden_dynarmic_destroy")
 #pragma comment(linker, "/export:viberden_dynarmic_run")
 #pragma comment(linker, "/export:viberden_dynarmic_step")
@@ -81,16 +82,6 @@
 #include "dynarmic/common/jit_opt_off.h"
 #endif
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #ifndef VIBERDEN_BRIDGE_CXX_COMPILER
 #define VIBERDEN_BRIDGE_CXX_COMPILER "unknown"
 #endif
@@ -119,7 +110,11 @@ constexpr uint8_t kPriorityMemoryFault = 4;
 constexpr uint8_t kPrioritySyncTrap = 3;
 
 template <typename UserConfig>
-void ConfigureFastmemFaultPolicy(UserConfig& uc, const ViberdenCpuConfig* config) {
+void ConfigureFastmemFaultPolicy(UserConfig& uc,
+                                 const ViberdenCpuConfig* config,
+                                 void** page_table,
+                                 uint64_t* ro_bitmap,
+                                 size_t ro_bitmap_words) {
     if (config->fastmem_fault_site_mode == VIBERDEN_FASTMEM_FAULT_BY_CAUSE) {
         uc.recompile_on_fastmem_failure = true;
         uc.recompile_on_exclusive_fastmem_failure = true;
@@ -128,24 +123,44 @@ void ConfigureFastmemFaultPolicy(UserConfig& uc, const ViberdenCpuConfig* config
             (config->fastmem_arena_size <= UINT64_MAX - arena_base)
                 ? (arena_base + config->fastmem_arena_size)
                 : UINT64_MAX;
-#ifdef _WIN32
-        uc.should_recompile_on_fastmem_fault = [arena_base, arena_end](std::uint64_t fault_addr) -> bool {
-            if (fault_addr >= arena_base && fault_addr < arena_end) {
-                MEMORY_BASIC_INFORMATION mbi{};
-                if (VirtualQuery(reinterpret_cast<LPCVOID>(fault_addr), &mbi, sizeof(mbi)) != 0) {
-                    if (mbi.State == MEM_COMMIT &&
-                        (mbi.Protect & (PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0) {
-                        return false;
+        const size_t pt_entries =
+            (page_table != nullptr && config->address_space_bits >= 12u &&
+             config->address_space_bits <= 39u)
+                ? (size_t{1} << (config->address_space_bits - 12u))
+                : 0u;
+        if (page_table != nullptr || ro_bitmap != nullptr) {
+            // Lock-free O(1) user-space classification: avoids Windows VirtualQuery's O(N^2)
+            // kernel PTE walk under EPROCESS->AddressCreationLock on large contiguous RO pools
+            // and provides identical ByCause behavior across Windows, Linux, and Android.
+            uc.should_recompile_on_fastmem_fault =
+                [arena_base, arena_end, page_table, pt_entries, ro_bitmap, ro_bitmap_words](
+                    std::uint64_t fault_addr) -> bool {
+                    if (fault_addr < arena_base || fault_addr >= arena_end) {
+                        return true;
                     }
-                }
-            }
-            return true;
-        };
-#else
-        (void)arena_base;
-        (void)arena_end;
-        uc.should_recompile_on_fastmem_fault = [](std::uint64_t) -> bool { return true; };
-#endif
+                    const size_t guest_page =
+                        static_cast<size_t>((fault_addr - arena_base) >> 12);
+                    if (page_table != nullptr && guest_page < pt_entries) {
+                        auto* pt_raw = reinterpret_cast<uintptr_t*>(page_table);
+                        if (std::atomic_ref<uintptr_t>(pt_raw[guest_page])
+                                .load(std::memory_order_acquire) != 0) {
+                            return false;
+                        }
+                    }
+                    if (ro_bitmap != nullptr) {
+                        const size_t word_idx = guest_page >> 6;
+                        if (word_idx < ro_bitmap_words &&
+                            (std::atomic_ref<uint64_t>(ro_bitmap[word_idx])
+                                 .load(std::memory_order_acquire) &
+                             (uint64_t{1} << (guest_page & 63u))) != 0) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+        } else {
+            uc.should_recompile_on_fastmem_fault = [](std::uint64_t) -> bool { return true; };
+        }
     } else {
         uc.recompile_on_fastmem_failure =
             config->fastmem_fault_site_mode == VIBERDEN_FASTMEM_FAULT_RECOMPILE;
@@ -1144,6 +1159,8 @@ static uint32_t CreateA64Core(
     const ViberdenCpuConfig* config,
     const ViberdenDynarmicCallbacks* callbacks,
     void** page_table,
+    uint64_t* ro_bitmap,
+    size_t ro_bitmap_words,
     ViberdenDynarmicHandle** out_handle) {
     if (config == nullptr || callbacks == nullptr || out_handle == nullptr) {
         return VIBERDEN_STATUS_NULL_POINTER;
@@ -1244,7 +1261,7 @@ static uint32_t CreateA64Core(
             uc.fastmem_address_space_bits = allow_unsafe ? 64u : config->fastmem_address_space_bits;
             uc.fastmem_exclusive_access = (config->config_flags & VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS) != 0;
             handle->inline_exclusives = uc.fastmem_exclusive_access;
-            ConfigureFastmemFaultPolicy(uc, config);
+            ConfigureFastmemFaultPolicy(uc, config, page_table, ro_bitmap, ro_bitmap_words);
         }
 
         if ((config->config_flags & VIBERDEN_CFG_DISABLE_IR_OPTIMIZATIONS) != 0) {
@@ -1287,7 +1304,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
     const ViberdenCpuConfig* config,
     const ViberdenDynarmicCallbacks* callbacks,
     ViberdenDynarmicHandle** out_handle) {
-    return CreateA64Core(config, callbacks, nullptr, out_handle);
+    return CreateA64Core(config, callbacks, nullptr, nullptr, 0, out_handle);
 }
 
 VIBERDEN_API uint32_t viberden_dynarmic_create_with_page_table(
@@ -1298,7 +1315,20 @@ VIBERDEN_API uint32_t viberden_dynarmic_create_with_page_table(
     if (page_table == nullptr) {
         return VIBERDEN_STATUS_NULL_POINTER;
     }
-    return CreateA64Core(config, callbacks, page_table, out_handle);
+    return CreateA64Core(config, callbacks, page_table, nullptr, 0, out_handle);
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_create_with_fastmem_tables(
+    const ViberdenCpuConfig* config,
+    const ViberdenDynarmicCallbacks* callbacks,
+    void** page_table,
+    uint64_t* ro_bitmap,
+    size_t ro_bitmap_words,
+    ViberdenDynarmicHandle** out_handle) {
+    if ((ro_bitmap == nullptr) != (ro_bitmap_words == 0)) {
+        return VIBERDEN_STATUS_INVALID_ARGUMENT;
+    }
+    return CreateA64Core(config, callbacks, page_table, ro_bitmap, ro_bitmap_words, out_handle);
 }
 
 VIBERDEN_API void viberden_dynarmic_destroy(ViberdenDynarmicHandle* handle) {
@@ -2595,7 +2625,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
 
         if (config->fastmem_arena_ptr != nullptr) {
             uc.fastmem_pointer = reinterpret_cast<std::uintptr_t>(config->fastmem_arena_ptr);
-            ConfigureFastmemFaultPolicy(uc, config);
+            ConfigureFastmemFaultPolicy(uc, config, nullptr, nullptr, 0);
         }
 
         if ((config->config_flags & VIBERDEN_CFG_DISABLE_IR_OPTIMIZATIONS) != 0) {

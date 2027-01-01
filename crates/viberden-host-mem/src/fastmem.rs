@@ -88,12 +88,85 @@ struct OwnedPageTable {
     ptr: NonNull<usize>,
     entries: usize,
     byte_len: usize,
+    ro_ptr: NonNull<u64>,
+    ro_words: usize,
+    ro_byte_len: usize,
+}
+
+#[inline]
+fn write_ro_bitmap_entries(
+    ptr: *mut u64,
+    words: usize,
+    start_page: usize,
+    end_page_excl: usize,
+    is_ro: bool,
+) {
+    let total_bits = words.saturating_mul(64);
+    let clamped_end = end_page_excl.min(total_bits);
+    let clamped_start = start_page.min(clamped_end);
+    if clamped_start >= clamped_end {
+        return;
+    }
+    // SAFETY: `ptr` points to `words` committed, 8-byte-aligned `u64` words owned by
+    // `OwnedPageTable` (live until `FastmemArena::Drop`), and `AtomicU64` has identical size and
+    // alignment to `u64`.
+    let bitmap = unsafe { slice::from_raw_parts(ptr.cast::<AtomicU64>(), words) };
+    let mut w = clamped_start >> 6;
+    let last_w = clamped_end.saturating_sub(1) >> 6;
+    let first_bit = clamped_start & 63;
+    let last_bit_excl = (clamped_end.saturating_sub(1) & 63).saturating_add(1);
+    if w == last_w {
+        let hi_mask = if last_bit_excl == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << last_bit_excl).wrapping_sub(1)
+        };
+        let mask = hi_mask & (u64::MAX << first_bit);
+        if let Some(slot) = bitmap.get(w) {
+            if is_ro {
+                slot.fetch_or(mask, Ordering::Release);
+            } else {
+                slot.fetch_and(!mask, Ordering::Release);
+            }
+        }
+        return;
+    }
+    let first_mask = u64::MAX << first_bit;
+    if let Some(slot) = bitmap.get(w) {
+        if is_ro {
+            slot.fetch_or(first_mask, Ordering::Release);
+        } else {
+            slot.fetch_and(!first_mask, Ordering::Release);
+        }
+    }
+    w = w.saturating_add(1);
+    if let Some(interior) = bitmap.get(w..last_w) {
+        for slot in interior {
+            if is_ro {
+                slot.fetch_or(u64::MAX, Ordering::Release);
+            } else {
+                slot.fetch_and(0, Ordering::Release);
+            }
+        }
+    }
+    let last_mask = if last_bit_excl == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << last_bit_excl).wrapping_sub(1)
+    };
+    if let Some(slot) = bitmap.get(last_w) {
+        if is_ro {
+            slot.fetch_or(last_mask, Ordering::Release);
+        } else {
+            slot.fetch_and(!last_mask, Ordering::Release);
+        }
+    }
 }
 
 // SAFETY: `OwnedPageTable` is exclusively owned inside `FastmemArena::state` and released once on
-// `Drop`; concurrent readers only load individual `usize` slots atomically from the pinned buffer.
+// `Drop`; concurrent readers only load individual `usize`/`u64` slots atomically from the pinned buffers.
 unsafe impl Send for OwnedPageTable {}
-// SAFETY: Slot mutations use `AtomicUsize::store(..., Ordering::Release)` under `state.lock()`.
+// SAFETY: Slot mutations use atomic `Ordering::Release` operations on pinned virtual memory.
 unsafe impl Sync for OwnedPageTable {}
 
 impl OwnedPageTable {
@@ -125,6 +198,17 @@ impl OwnedPageTable {
         self.write_entries(start, end, value);
     }
 
+    fn write_ro_byte_range(&self, offset: u64, len: u64, is_ro: bool) {
+        if len == 0 {
+            return;
+        }
+        let start_u64 = offset >> GUEST_PAGE_SHIFT;
+        let end_u64 = offset.saturating_add(len).div_ceil(GUEST_PAGE_BYTES);
+        let start = usize::try_from(start_u64).unwrap_or(self.entries);
+        let end = usize::try_from(end_u64).unwrap_or(self.entries);
+        write_ro_bitmap_entries(self.ro_ptr.as_ptr(), self.ro_words, start, end, is_ro);
+    }
+
     fn sync_host_protects(
         &self,
         va_start: u64,
@@ -144,12 +228,13 @@ impl OwnedPageTable {
             let run_pages = u64::try_from(run_end.saturating_sub(idx)).unwrap_or(0);
             let run_off = va_start.saturating_add(idx_u64.saturating_mul(host_page_size));
             let run_len = run_pages.saturating_mul(host_page_size);
-            let entry = if prot == VmProtect::ReadWrite {
-                base_addr
+            if prot == VmProtect::ReadWrite {
+                self.write_byte_range(run_off, run_len, base_addr);
+                self.write_ro_byte_range(run_off, run_len, false);
             } else {
-                0
-            };
-            self.write_byte_range(run_off, run_len, entry);
+                self.write_ro_byte_range(run_off, run_len, prot == VmProtect::ReadOnly);
+                self.write_byte_range(run_off, run_len, 0);
+            }
             idx = run_end;
         }
     }
@@ -282,6 +367,8 @@ pub struct FastmemArena {
     section: Option<Arc<SharedMemorySection>>,
     page_table_ptr: AtomicPtr<usize>,
     page_table_entries: AtomicUsize,
+    ro_bitmap_ptr: AtomicPtr<u64>,
+    ro_bitmap_words: AtomicUsize,
     /// Even/odd seqlock bumped before and after `map_physical_range*` / `unmap_physical_range`
     /// while `state` is held, enabling unlocked `VirtualProtect` on Windows shared arenas.
     view_seq: AtomicU64,
@@ -347,6 +434,8 @@ impl FastmemArena {
             section: None,
             page_table_ptr: AtomicPtr::new(std::ptr::null_mut()),
             page_table_entries: AtomicUsize::new(0),
+            ro_bitmap_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            ro_bitmap_words: AtomicUsize::new(0),
             view_seq: AtomicU64::new(0),
             split_count: AtomicU64::new(0),
             #[cfg(test)]
@@ -402,6 +491,8 @@ impl FastmemArena {
             section: Some(section),
             page_table_ptr: AtomicPtr::new(std::ptr::null_mut()),
             page_table_entries: AtomicUsize::new(0),
+            ro_bitmap_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            ro_bitmap_words: AtomicUsize::new(0),
             view_seq: AtomicU64::new(0),
             split_count: AtomicU64::new(0),
             #[cfg(test)]
@@ -466,12 +557,31 @@ impl FastmemArena {
         let byte_len = entries
             .checked_mul(std::mem::size_of::<usize>())
             .ok_or(OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
+        let ro_words = entries.div_ceil(64);
+        let hp_usize = to_usize(self.host_page_size.get())?;
+        let ro_byte_len = ro_words
+            .checked_mul(std::mem::size_of::<u64>())
+            .and_then(|n| n.checked_next_multiple_of(hp_usize))
+            .ok_or(OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
         let raw = alloc_committed_zero_range(byte_len)?;
+        let ro_raw = match alloc_committed_zero_range(ro_byte_len) {
+            Ok(p) => p,
+            Err(err) => {
+                // SAFETY: `raw` was just allocated by `alloc_committed_zero_range(byte_len)` and
+                // has not been published yet.
+                let _ = unsafe { release_virtual_range(raw, byte_len) };
+                return Err(err);
+            }
+        };
         let ptr = raw.cast::<usize>();
+        let ro_ptr = ro_raw.cast::<u64>();
         let pt = OwnedPageTable {
             ptr,
             entries,
             byte_len,
+            ro_ptr,
+            ro_words,
+            ro_byte_len,
         };
         let hp = self.host_page_size.get();
         #[cfg(windows)]
@@ -482,25 +592,69 @@ impl FastmemArena {
             }
         } else {
             for (hp_start, hp_len, &prot) in state.committed_pages.iter() {
+                let off = hp_start.saturating_mul(hp);
+                let len = hp_len.saturating_mul(hp);
                 if prot == VmProtect::ReadWrite {
-                    let off = hp_start.saturating_mul(hp);
-                    let len = hp_len.saturating_mul(hp);
                     pt.write_byte_range(off, len, self.base_addr);
+                } else if prot == VmProtect::ReadOnly {
+                    pt.write_ro_byte_range(off, len, true);
                 }
             }
         }
         #[cfg(not(windows))]
         for (hp_start, hp_len, &prot) in state.committed_pages.iter() {
+            let off = hp_start.saturating_mul(hp);
+            let len = hp_len.saturating_mul(hp);
             if prot == VmProtect::ReadWrite {
-                let off = hp_start.saturating_mul(hp);
-                let len = hp_len.saturating_mul(hp);
                 pt.write_byte_range(off, len, self.base_addr);
+            } else if prot == VmProtect::ReadOnly {
+                pt.write_ro_byte_range(off, len, true);
             }
         }
         self.page_table_entries.store(entries, Ordering::Relaxed);
         self.page_table_ptr.store(ptr.as_ptr(), Ordering::Release);
+        self.ro_bitmap_words.store(ro_words, Ordering::Relaxed);
+        self.ro_bitmap_ptr.store(ro_ptr.as_ptr(), Ordering::Release);
         state.page_table = Some(pt);
         Ok(ptr.as_ptr().cast::<*mut c_void>())
+    }
+
+    #[inline]
+    fn write_ro_bitmap_range_lockfree(&self, offset: u64, len: u64, is_ro: bool) {
+        if len == 0 {
+            return;
+        }
+        let ptr = self.ro_bitmap_ptr.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return;
+        }
+        let words = self.ro_bitmap_words.load(Ordering::Relaxed);
+        let total_bits = words.saturating_mul(64);
+        let start = usize::try_from(offset >> GUEST_PAGE_SHIFT)
+            .unwrap_or(total_bits)
+            .min(total_bits);
+        let end = usize::try_from(offset.saturating_add(len).div_ceil(GUEST_PAGE_BYTES))
+            .unwrap_or(total_bits)
+            .min(total_bits);
+        write_ro_bitmap_entries(ptr, words, start, end, is_ro);
+    }
+
+    /// Returns the lock-free `ReadOnly` page bitmap pointer (1 bit per 4 KiB guest page, set iff
+    /// the page is currently `VmProtect::ReadOnly`) or null if [`Self::enable_page_table`] has not
+    /// been called.
+    #[must_use]
+    pub fn ro_bitmap_ptr(&self) -> *mut u64 {
+        self.ro_bitmap_ptr.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of `u64` words in [`Self::ro_bitmap_ptr`], or `0` if not enabled.
+    #[must_use]
+    pub fn ro_bitmap_words(&self) -> usize {
+        if self.ro_bitmap_ptr.load(Ordering::Acquire).is_null() {
+            0
+        } else {
+            self.ro_bitmap_words.load(Ordering::Relaxed)
+        }
     }
 
     #[inline]
@@ -757,6 +911,7 @@ impl FastmemArena {
         // path instead of faulting against transient placeholder holes during a split.
         if let Some(pt) = state.page_table.as_ref() {
             pt.write_byte_range(view_va, view.len, 0);
+            pt.write_ro_byte_range(view_va, view.len, false);
         }
 
         let view_ptr = self.subrange_ptr(view_va)?;
@@ -920,7 +1075,9 @@ impl FastmemArena {
             {
                 let _ = (section, view_end);
                 if let Some(pt) = state.page_table.as_ref() {
-                    pt.write_byte_range(cut_start, cut_end.saturating_sub(cut_start), 0);
+                    let cut_len = cut_end.saturating_sub(cut_start);
+                    pt.write_byte_range(cut_start, cut_len, 0);
+                    pt.write_ro_byte_range(cut_start, cut_len, false);
                 }
                 fastmem_unix::unmap_view_unix(
                     self,
@@ -1269,10 +1426,14 @@ impl FastmemArena {
             Some(protect),
         );
         state.last_prot_run = None;
-        if protect == VmProtect::ReadWrite
-            && let Some(pt) = state.page_table.as_ref()
-        {
-            pt.write_byte_range(offset, len, self.base_addr);
+        if let Some(pt) = state.page_table.as_ref() {
+            if protect == VmProtect::ReadWrite {
+                pt.write_byte_range(offset, len, self.base_addr);
+                pt.write_ro_byte_range(offset, len, false);
+            } else {
+                pt.write_ro_byte_range(offset, len, protect == VmProtect::ReadOnly);
+                pt.write_byte_range(offset, len, 0);
+            }
         }
         Ok(())
     }
@@ -1286,6 +1447,7 @@ impl FastmemArena {
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         if let Some(pt) = state.page_table.as_ref() {
             pt.write_byte_range(offset, len, 0);
+            pt.write_ro_byte_range(offset, len, false);
         }
         // SAFETY: `[ptr, ptr + len_usize)` is host-page-aligned, strictly within `self.base`, and
         // serialized under `state` with no live Rust references.
@@ -1309,11 +1471,14 @@ impl FastmemArena {
         sub_len: u64,
         protect: VmProtect,
     ) -> Result<(), OsVmError> {
-        // Downgrade stores `0` Release BEFORE tightening OS protection so concurrent page-table
-        // readers take the fallback path; upgrades publish `base_addr` AFTER relaxing OS protection.
+        // Downgrade updates `ro_bitmap` and stores `0` Release BEFORE tightening OS protection so
+        // concurrent page-table / ByCause readers observe the new cause immediately; upgrades
+        // publish `base_addr` BEFORE clearing `ro_bitmap` AFTER relaxing OS protection so racing
+        // faults on `RO -> RW` never see `(pt == 0 && ro == 0)`.
         if protect != VmProtect::ReadWrite
             && let Some(pt) = state.page_table.as_ref()
         {
+            pt.write_ro_byte_range(sub_offset, sub_len, protect == VmProtect::ReadOnly);
             pt.write_byte_range(sub_offset, sub_len, 0);
         }
         #[cfg(windows)]
@@ -1354,6 +1519,7 @@ impl FastmemArena {
             && let Some(pt) = state.page_table.as_ref()
         {
             pt.write_byte_range(sub_offset, sub_len, self.base_addr);
+            pt.write_ro_byte_range(sub_offset, sub_len, false);
         }
         Ok(())
     }
@@ -1377,12 +1543,18 @@ impl FastmemArena {
         let end = validate_aligned_range(offset, len, page_size, self.arena_size)?;
         // Downgrade zeroes software page-table entries BEFORE tightening OS protection.
         if protect != VmProtect::ReadWrite {
+            if protect == VmProtect::NoAccess {
+                self.write_ro_bitmap_range_lockfree(offset, len, false);
+            }
             self.write_page_table_range_lockfree(offset, len, 0);
         }
         #[cfg(windows)]
         {
             let seq = self.view_seq.load(Ordering::SeqCst);
             if (seq & 1) == 0 {
+                if protect == VmProtect::ReadOnly {
+                    self.write_ro_bitmap_range_lockfree(offset, len, true);
+                }
                 let ptr = self.subrange_ptr(offset)?;
                 let len_usize = to_usize(len)?;
                 // SAFETY: `offset..offset+len` is validated host-page-aligned within `self.base`.
@@ -1393,12 +1565,17 @@ impl FastmemArena {
                     if self.view_seq.load(Ordering::SeqCst) == seq {
                         if protect == VmProtect::ReadWrite {
                             self.write_page_table_range_lockfree(offset, len, self.base_addr);
+                            self.write_ro_bitmap_range_lockfree(offset, len, false);
                         }
                         return Ok(true);
                     }
                 }
             }
             let state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+            if protect == VmProtect::ReadOnly {
+                // Clear any speculative RO bits across unmapped gaps before marking live pieces.
+                self.write_ro_bitmap_range_lockfree(offset, len, false);
+            }
             let mut any = false;
             for (view_va, view) in views_overlapping(&state.mapped_views, offset, end) {
                 let piece_start = offset.max(view_va);
@@ -1407,12 +1584,16 @@ impl FastmemArena {
                 if piece_len == 0 {
                     continue;
                 }
+                if protect == VmProtect::ReadOnly {
+                    self.write_ro_bitmap_range_lockfree(piece_start, piece_len, true);
+                }
                 let piece_ptr = self.subrange_ptr(piece_start)?;
                 let piece_len_usize = to_usize(piece_len)?;
                 // SAFETY: `[piece_ptr, piece_ptr + piece_len_usize)` lies within one live mapped view.
                 unsafe { protect_virtual_range(piece_ptr, piece_len_usize, protect) }?;
                 if protect == VmProtect::ReadWrite {
                     self.write_page_table_range_lockfree(piece_start, piece_len, self.base_addr);
+                    self.write_ro_bitmap_range_lockfree(piece_start, piece_len, false);
                 }
                 any = true;
             }
@@ -1430,6 +1611,9 @@ impl FastmemArena {
                 })
                 .collect();
             for (piece_start, piece_len) in pieces {
+                if protect == VmProtect::ReadOnly {
+                    self.write_ro_bitmap_range_lockfree(piece_start, piece_len, true);
+                }
                 let piece_ptr = self.subrange_ptr(piece_start)?;
                 let piece_len_usize = to_usize(piece_len)?;
                 // SAFETY: `[piece_ptr, piece_ptr + piece_len_usize)` is a live mapped view owned by `self`.
@@ -1444,6 +1628,7 @@ impl FastmemArena {
                 }
                 if protect == VmProtect::ReadWrite {
                     self.write_page_table_range_lockfree(piece_start, piece_len, self.base_addr);
+                    self.write_ro_bitmap_range_lockfree(piece_start, piece_len, false);
                 }
                 any = true;
             }
@@ -1630,13 +1815,19 @@ impl Drop for FastmemArena {
                 Err(poisoned) => poisoned.into_inner(),
             };
             if let Some(pt) = state.page_table.take() {
-                // SAFETY: `pt.ptr` was returned by `alloc_committed_zero_range` and all cores
-                // owning this `Arc<FastmemArena>` have already been destroyed.
+                // SAFETY: `pt.ptr` and `pt.ro_ptr` were returned by `alloc_committed_zero_range`
+                // and all cores owning this `Arc<FastmemArena>` have already been destroyed.
                 if unsafe { release_virtual_range(pt.ptr.cast::<u8>(), pt.byte_len) }.is_err() {
+                    ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                }
+                if unsafe { release_virtual_range(pt.ro_ptr.cast::<u8>(), pt.ro_byte_len) }.is_err()
+                {
                     ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
                 }
             }
             self.page_table_ptr
+                .store(std::ptr::null_mut(), Ordering::Release);
+            self.ro_bitmap_ptr
                 .store(std::ptr::null_mut(), Ordering::Release);
             #[cfg(windows)]
             {

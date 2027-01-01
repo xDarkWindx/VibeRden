@@ -797,6 +797,15 @@ pub type CoreCreateWithPageTableFn = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut *mut ViberdenDynarmicHandle,
 ) -> u32;
+/// `viberden_dynarmic_create_with_fastmem_tables` symbol signature (optional additive export).
+pub type CoreCreateWithFastmemTablesFn = unsafe extern "C" fn(
+    *const ViberdenCpuConfig,
+    *const ViberdenDynarmicCallbacks,
+    *mut *mut c_void,
+    *mut u64,
+    usize,
+    *mut *mut ViberdenDynarmicHandle,
+) -> u32;
 /// `viberden_dynarmic_destroy` symbol signature.
 pub type CoreDestroyFn = unsafe extern "C" fn(*mut ViberdenDynarmicHandle);
 /// `viberden_dynarmic_run` symbol signature.
@@ -1007,6 +1016,8 @@ pub struct ViberdenDynarmicVtable {
     pub create: CoreCreateFn,
     /// Optional `viberden_dynarmic_create_with_page_table`.
     pub create_with_page_table: Option<CoreCreateWithPageTableFn>,
+    /// Optional `viberden_dynarmic_create_with_fastmem_tables`.
+    pub create_with_fastmem_tables: Option<CoreCreateWithFastmemTablesFn>,
     /// Optional `viberden_dynarmic_dump_block_map` (`dynarmic-fast` diagnostic export).
     pub dump_block_map: Option<DumpBlockMapFn>,
     /// `viberden_dynarmic_destroy`.

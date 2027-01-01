@@ -147,6 +147,12 @@ pub unsafe trait FastmemArenaOwner: Send + Sync + fmt::Debug + 'static {
     fn page_table_ptr(&self) -> *mut *mut c_void {
         ptr::null_mut()
     }
+
+    /// Returns the optional lock-free `ReadOnly` page bitmap `(ptr, word_count)` (1 bit per 4 KiB
+    /// guest page), or `(null, 0)` when not enabled.
+    fn ro_bitmap(&self) -> (*mut u64, usize) {
+        (ptr::null_mut(), 0)
+    }
 }
 
 #[derive(Debug)]
@@ -181,6 +187,10 @@ unsafe impl FastmemArenaOwner for SharedFastmemArenaOwner {
 
     fn page_table_ptr(&self) -> *mut *mut c_void {
         self.arena.page_table_ptr()
+    }
+
+    fn ro_bitmap(&self) -> (*mut u64, usize) {
+        (self.arena.ro_bitmap_ptr(), self.arena.ro_bitmap_words())
     }
 }
 
@@ -386,29 +396,52 @@ impl<E: CpuEnv> DynarmicA64<E> {
         let page_table = fastmem_arena
             .as_ref()
             .map_or(ptr::null_mut(), |a| a.page_table_ptr());
-        let status = if page_table.is_null() {
+        let (ro_bitmap, ro_bitmap_words) = fastmem_arena
+            .as_ref()
+            .map_or((ptr::null_mut(), 0), |a| a.ro_bitmap());
+        let status = if !page_table.is_null() || !ro_bitmap.is_null() {
+            if let Some(create_with_tables) = vtable.create_with_fastmem_tables {
+                // SAFETY: `config`, `callbacks`, `page_table`, `ro_bitmap`, and `raw_handle` are
+                // valid aligned pointers for the duration of
+                // `viberden_dynarmic_create_with_fastmem_tables`.
+                unsafe {
+                    create_with_tables(
+                        config,
+                        &raw const callbacks,
+                        page_table,
+                        ro_bitmap,
+                        ro_bitmap_words,
+                        &raw mut raw_handle,
+                    )
+                }
+            } else if !page_table.is_null() {
+                let create_with_pt =
+                    vtable
+                        .create_with_page_table
+                        .ok_or(DynarmicCoreError::Validation(
+                            AbiValidationError::InvalidConfig {
+                                reason: "image lacks viberden_dynarmic_create_with_page_table",
+                            },
+                        ))?;
+                // SAFETY: `config`, `callbacks`, `page_table`, and `raw_handle` are valid aligned
+                // pointers for the duration of `viberden_dynarmic_create_with_page_table`.
+                unsafe {
+                    create_with_pt(
+                        config,
+                        &raw const callbacks,
+                        page_table,
+                        &raw mut raw_handle,
+                    )
+                }
+            } else {
+                // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for
+                // the duration of `viberden_dynarmic_create`.
+                unsafe { (vtable.create)(config, &raw const callbacks, &raw mut raw_handle) }
+            }
+        } else {
             // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
             // duration of `viberden_dynarmic_create`.
             unsafe { (vtable.create)(config, &raw const callbacks, &raw mut raw_handle) }
-        } else {
-            let create_with_pt =
-                vtable
-                    .create_with_page_table
-                    .ok_or(DynarmicCoreError::Validation(
-                        AbiValidationError::InvalidConfig {
-                            reason: "image lacks viberden_dynarmic_create_with_page_table",
-                        },
-                    ))?;
-            // SAFETY: `config`, `callbacks`, `page_table`, and `raw_handle` are valid aligned
-            // pointers for the duration of `viberden_dynarmic_create_with_page_table`.
-            unsafe {
-                create_with_pt(
-                    config,
-                    &raw const callbacks,
-                    page_table,
-                    &raw mut raw_handle,
-                )
-            }
         };
         if status != VIBERDEN_STATUS_OK {
             return Err(DynarmicCoreError::CreateFailed { status });
@@ -1491,6 +1524,7 @@ mod tests {
             monitor_clear_processor: mock_monitor_clear_proc,
             create: mock_core_create,
             create_with_page_table: None,
+            create_with_fastmem_tables: None,
             dump_block_map: None,
             destroy: mock_core_destroy,
             run: mock_core_run,

@@ -12,7 +12,8 @@ use crate::abi::{
     CoreA32ClearHaltFn, CoreA32CreateFn, CoreA32DestroyFn, CoreA32GetContextFn,
     CoreA32HaltExecutionFn, CoreA32InvalidateCacheRangeFn, CoreA32RunFn, CoreA32SetContextFn,
     CoreA32SetTpidruroFn, CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn,
-    CoreClearHaltFn, CoreCreateFn, CoreCreateWithPageTableFn, CoreDestroyFn, CoreGetContextFn,
+    CoreClearHaltFn, CoreCreateFn, CoreCreateWithFastmemTablesFn, CoreCreateWithPageTableFn,
+    CoreDestroyFn, CoreGetContextFn,
     CoreHaltExecutionFn, CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn,
     CoreSetTpidrroEl0Fn, CoreStepFn, DumpBlockMapFn, MonitorClearFn, MonitorClearProcessorFn,
     MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn, ViberdenDynarmicA32Vtable,
@@ -50,6 +51,7 @@ const SYM_MONITOR_CLEAR: &CStr = c"viberden_dynarmic_monitor_clear";
 const SYM_MONITOR_CLEAR_PROCESSOR: &CStr = c"viberden_dynarmic_monitor_clear_processor";
 const SYM_CREATE: &CStr = c"viberden_dynarmic_create";
 const SYM_CREATE_WITH_PAGE_TABLE: &CStr = c"viberden_dynarmic_create_with_page_table";
+const SYM_CREATE_WITH_FASTMEM_TABLES: &CStr = c"viberden_dynarmic_create_with_fastmem_tables";
 const SYM_DESTROY: &CStr = c"viberden_dynarmic_destroy";
 const SYM_RUN: &CStr = c"viberden_dynarmic_run";
 const SYM_STEP: &CStr = c"viberden_dynarmic_step";
@@ -228,6 +230,9 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
     // SAFETY: Optional additive symbol matching `viberden_dynarmic_create_with_page_table`.
     let create_with_page_table: Option<CoreCreateWithPageTableFn> =
         unsafe { resolve_typed(resolver, SYM_CREATE_WITH_PAGE_TABLE) }.ok();
+    // SAFETY: Optional additive symbol matching `viberden_dynarmic_create_with_fastmem_tables`.
+    let create_with_fastmem_tables: Option<CoreCreateWithFastmemTablesFn> =
+        unsafe { resolve_typed(resolver, SYM_CREATE_WITH_FASTMEM_TABLES) }.ok();
     // SAFETY: Optional diagnostic symbol matching `viberden_dynarmic_dump_block_map`.
     let dump_block_map: Option<DumpBlockMapFn> =
         unsafe { resolve_typed(resolver, SYM_DUMP_BLOCK_MAP) }.ok();
@@ -269,6 +274,7 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
         monitor_clear_processor,
         create,
         create_with_page_table,
+        create_with_fastmem_tables,
         dump_block_map,
         destroy,
         run,

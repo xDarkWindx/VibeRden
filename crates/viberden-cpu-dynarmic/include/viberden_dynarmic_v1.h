@@ -330,6 +330,14 @@ uint32_t viberden_dynarmic_create_with_page_table(const ViberdenCpuConfig* confi
                                                   const ViberdenDynarmicCallbacks* callbacks,
                                                   void** page_table,
                                                   ViberdenDynarmicHandle** out_handle);
+/* Optional additive constructor attaching both software page table and lock-free RO page bitmap
+   for O(1) user-space ByCause fault classification (zero OS VirtualQuery syscalls). */
+uint32_t viberden_dynarmic_create_with_fastmem_tables(const ViberdenCpuConfig* config,
+                                                      const ViberdenDynarmicCallbacks* callbacks,
+                                                      void** page_table,
+                                                      uint64_t* ro_bitmap,
+                                                      size_t ro_bitmap_words,
+                                                      ViberdenDynarmicHandle** out_handle);
 void     viberden_dynarmic_destroy(ViberdenDynarmicHandle* handle);
 uint32_t viberden_dynarmic_run(ViberdenDynarmicHandle* handle,
                                void* call_user_data,

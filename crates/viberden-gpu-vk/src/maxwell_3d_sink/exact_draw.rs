@@ -1340,7 +1340,8 @@ impl super::data_stage::DataStage {
                 false
             };
             if mem_ok
-                && self.has_jump_tables(cmd, &cached.with_tables, bus)
+                && ((cached.with_tables[0].is_none() && cached.with_tables[1].is_none())
+                    || self.has_jump_tables(cmd, &cached.with_tables, bus))
                 && let Some(payload_arc) = cached.payload.as_ref().map(Arc::clone)
             {
                 let mut blend_override: Option<Vec<BlendState>> = None;
@@ -2047,16 +2048,31 @@ impl super::data_stage::DataStage {
                     false
                 }
             };
-            let (vs, fs, with_tables, vs_cpu_cbuf, fs_cpu_cbuf) = (
-                m.vs.clone(),
-                m.fs.clone(),
-                m.with_tables.clone(),
-                m.vs_cpu_read_cbuf,
-                m.fs_cpu_read_cbuf,
-            );
-            if mem_ok && self.has_jump_tables(cmd, &with_tables, bus) {
-                self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
-                Some((vs, fs, vs_cpu_cbuf, fs_cpu_cbuf))
+            if mem_ok {
+                let has_tables = m.with_tables[0].is_some() || m.with_tables[1].is_some();
+                if !has_tables {
+                    self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
+                    Some((
+                        m.vs.clone(),
+                        m.fs.clone(),
+                        m.vs_cpu_read_cbuf,
+                        m.fs_cpu_read_cbuf,
+                    ))
+                } else {
+                    let (vs, fs, with_tables, vs_cpu_cbuf, fs_cpu_cbuf) = (
+                        m.vs.clone(),
+                        m.fs.clone(),
+                        m.with_tables.clone(),
+                        m.vs_cpu_read_cbuf,
+                        m.fs_cpu_read_cbuf,
+                    );
+                    if self.has_jump_tables(cmd, &with_tables, bus) {
+                        self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
+                        Some((vs, fs, vs_cpu_cbuf, fs_cpu_cbuf))
+                    } else {
+                        None
+                    }
+                }
             } else {
                 None
             }

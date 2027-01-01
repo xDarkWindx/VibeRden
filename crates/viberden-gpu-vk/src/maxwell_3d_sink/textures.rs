@@ -798,6 +798,62 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
     sampler_pool: Maxwell3dDescriptorPool,
     turing_gob_swap: bool,
     bus: &mut dyn GpuMemoryBus,
+    cache: Option<&mut TextureDecodeCache>,
+    null_tex_counter: Option<&AtomicU64>,
+    scratch: Option<&mut DrawScratchBuffers>,
+    resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
+    last_vk_error: Option<&mut Option<String>>,
+    out_watched_ranges: Option<&mut Vec<(GpuVAddr, ByteLen)>>,
+    out_watched_epochs: Option<&mut StageWatchedEpochs<'_>>,
+    pre_read_handles: Option<&[(u32, u32)]>,
+    desc_pool_cache: Option<&mut DescriptorPoolCache>,
+    inline_epochs: Option<&InlinePageEpochTable>,
+    is_verify_mode: bool,
+) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
+    let mut out = Vec::with_capacity(bindings.len());
+    fetch_maxwell_textures_2d_into(
+        stage,
+        bindings,
+        stage_cbufs,
+        native_root_tables,
+        tex_cb_index,
+        via_header_index,
+        header_pool,
+        sampler_pool,
+        turing_gob_swap,
+        bus,
+        cache,
+        null_tex_counter,
+        scratch,
+        resident_ctx,
+        last_vk_error,
+        out_watched_ranges,
+        out_watched_epochs,
+        pre_read_handles,
+        desc_pool_cache,
+        inline_epochs,
+        is_verify_mode,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "appends resolved textures directly into caller Vec to avoid per-stage heap churn"
+)]
+pub(super) fn fetch_maxwell_textures_2d_into(
+    stage: ShaderStage,
+    bindings: &[Texture2dBinding],
+    stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+    native_root_tables: Option<&NativeRootTables>,
+    tex_cb_index: u32,
+    via_header_index: bool,
+    header_pool: Maxwell3dDescriptorPool,
+    sampler_pool: Maxwell3dDescriptorPool,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
     mut cache: Option<&mut TextureDecodeCache>,
     null_tex_counter: Option<&AtomicU64>,
     mut scratch: Option<&mut DrawScratchBuffers>,
@@ -809,12 +865,12 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
     mut desc_pool_cache: Option<&mut DescriptorPoolCache>,
     inline_epochs: Option<&InlinePageEpochTable>,
     is_verify_mode: bool,
-) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
+    out: &mut Vec<DecodedTexture2d>,
+) -> Result<(), GpuExecError> {
     if bindings.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let base_binding = texture_2d_descriptor_binding(stage, 0);
-    let mut out = Vec::with_capacity(bindings.len());
     let pool_cache_global = desc_pool_cache
         .as_deref_mut()
         .and_then(|pc| pc.sync_mapping(bus));
@@ -1523,7 +1579,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
             out.push(decoded);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Resolves one texture header/sampler pair to a decoded texture, or `None` when it was bound as

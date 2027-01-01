@@ -862,9 +862,9 @@ impl ShadowPage {
 struct PendingWrites {
     /// 1024-bit bloom filter over 4 KiB pages present in `shadow_pages` for O(1) miss rejection.
     page_bloom: [u64; 16],
-    /// Direct-mapped 16-entry L1 `(page, arena_idx)` fronting `shadow_pages` so consecutive
+    /// Direct-mapped 64-entry L1 `(page, arena_idx)` fronting `shadow_pages` so consecutive
     /// inline cbuf batches hitting hot pages avoid `FastMap` hashing.
-    shadow_l1: [(u64, u32); 16],
+    shadow_l1: [(u64, u32); 64],
     /// Dense slab holding live `(page, Box<ShadowPage>)` entries indexed by `shadow_pages` and
     /// `shadow_l1`.
     shadow_arena: Vec<Option<(u64, Box<ShadowPage>)>>,
@@ -888,7 +888,7 @@ impl Default for PendingWrites {
     fn default() -> Self {
         Self {
             page_bloom: [0; 16],
-            shadow_l1: [(u64::MAX, u32::MAX); 16],
+            shadow_l1: [(u64::MAX, u32::MAX); 64],
             shadow_arena: Vec::new(),
             shadow_free_slots: Vec::new(),
             shadow_pages: FastMap::default(),
@@ -909,7 +909,7 @@ impl PendingWrites {
 
     #[inline(always)]
     const fn l1_slot(page: u64) -> usize {
-        ((page ^ (page >> 4)) & 15) as usize
+        ((page ^ (page >> 6)) & 63) as usize
     }
 
     #[inline(always)]
@@ -991,7 +991,7 @@ impl PendingWrites {
             }
             self.shadow_free_slots.clear();
             self.shadow_pages.clear();
-            self.shadow_l1 = [(u64::MAX, u32::MAX); 16];
+            self.shadow_l1 = [(u64::MAX, u32::MAX); 64];
             self.page_bloom = [0; 16];
             self.pushes_since_sweep = 0;
         } else if self.shadow_pages.len() >= Self::SWEEP_MIN_PAGES

@@ -262,7 +262,8 @@ use super::texture_watch::watch_before_read;
 use super::textures::{
     ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, common_sample_grid,
     compute_integer_tex_masks, compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
-    fetch_maxwell_textures_2d_inner_diag, is_sint_vk_format, is_uint_vk_format,
+    fetch_maxwell_textures_2d_inner_diag, fetch_maxwell_textures_2d_into, is_sint_vk_format,
+    is_uint_vk_format,
     resolve_tic_texture, tic_dirty_overlap_phys_ranges, validate_desc_words,
 };
 use super::tic::{
@@ -1567,7 +1568,11 @@ impl ImageStage {
                             image_id,
                             surface_key,
                             ..
-                        } => surfaces.get(surface_key).is_some_and(|s| {
+                        } => image_id
+                            .and_then(|id| surfaces.get_by_id(id))
+                            .filter(|s| s.key == *surface_key)
+                            .or_else(|| surfaces.get(surface_key))
+                            .is_some_and(|s| {
                             if *handle != s.handle || *image_id != Some(s.image_id) {
                                 handles_changed = true;
                             }
@@ -2589,7 +2594,7 @@ impl ImageStage {
                 if let Some((diff_idxs, diff_cnt)) = delta_patch {
                     TEX_ABS_STRIKE1.fetch_add(1, Ordering::Relaxed);
                     for &di in &diff_idxs[..diff_cnt] {
-                        let fetched_delta = fetch_maxwell_textures_2d_inner_diag(
+                        fetch_maxwell_textures_2d_into(
                             stage,
                             &bindings[di..=di],
                             stage_cbufs,
@@ -2611,8 +2616,8 @@ impl ImageStage {
                             Some(&mut self.descriptor_pool_cache),
                             Some(&self.image_inline_page_epochs),
                             false,
+                            &mut normal_textures,
                         )?;
-                        normal_textures.extend(fetched_delta);
                     }
                     continue;
                 }

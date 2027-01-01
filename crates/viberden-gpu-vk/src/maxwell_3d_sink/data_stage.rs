@@ -1363,7 +1363,12 @@ impl DataStage {
         self.prime_compute_scratch();
         let target = self.compute_dummy_target;
         let timers_enabled = self.perf.timing_enabled();
-        let shader = compute_sink.prepare_shader_for_resident(snapshot, bus, timers_enabled)?;
+        let shader = compute_sink.prepare_shader_for_resident(
+            snapshot,
+            &self.dirty_ssbos,
+            bus,
+            timers_enabled,
+        )?;
         let tr = &shader.3;
         self.ssbo_content_cache.sync_landed_ssbos(bus);
         let t_cb = timers_enabled.then(Instant::now);
@@ -1371,23 +1376,11 @@ impl DataStage {
         cbufs.clear();
         let mut cbuf_ids = std::mem::take(&mut self.scratch_compute_cbuf_ids);
         cbuf_ids.clear();
-        let mut cpu_read_cbuf_mask = 0u32;
-        for ssbo in &tr.resources.ssbos {
-            if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
-                cpu_read_cbuf_mask |= bit;
-            }
-        }
-        for tex in &tr.resources.textures_2d {
-            let slot = tex.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
-            if let Some(bit) = 1u32.checked_shl(slot) {
-                cpu_read_cbuf_mask |= bit;
-            }
-        }
-        for img in &tr.resources.storage_images {
-            let slot = img.handle.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
-            if let Some(bit) = 1u32.checked_shl(slot) {
-                cpu_read_cbuf_mask |= bit;
-            }
+        let mut cpu_read_cbuf_mask = tr.cpu_read_cbuf_fixed;
+        if tr.cpu_read_cbuf_uses_bindless
+            && let Some(bit) = 1u32.checked_shl(snapshot.bindless_cb_slot)
+        {
+            cpu_read_cbuf_mask |= bit;
         }
         let mut resident_ubos = std::mem::take(&mut self.scratch_compute_resident_ubos);
         resident_ubos.clear();

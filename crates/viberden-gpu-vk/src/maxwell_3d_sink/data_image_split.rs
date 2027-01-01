@@ -108,6 +108,28 @@ pub(super) struct ImageComputeSlot {
 }
 
 const MAX_RECYCLED_COMPUTE_SLOTS: usize = 256;
+const MAX_RECYCLED_CLEAR_BOXES: usize = 256;
+
+struct LinearSsboClearOp {
+    op_seq: u64,
+    target: ActiveSessionKey,
+    content_id: u64,
+    offset: u64,
+    len: u64,
+    data: u32,
+    phys_ranges: Vec<(u64, u64)>,
+    ssbo_updates: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+    early_copies: Vec<EarlyCopy>,
+}
+
+struct SetGpuRenderConditionOp {
+    op_seq: u64,
+    cond_seq: u64,
+    addr: GpuVAddr,
+    pa: u64,
+    test: RenderTest,
+    ram_fallback: [u8; RENDER_REPORT_BYTES],
+}
 
 /// Opaque stream-ordered operation sent from [`SplitDataStage`] (`viberden-gpu-back`) to
 /// [`SplitImageStage`] (`viberden-gpu-image`).
@@ -162,17 +184,7 @@ enum ImageOpInner {
         work_seqs: ImageWorkSeqBudget,
         cmd: Box<Maxwell3dClearSnapshot>,
     },
-    LinearSsboClear {
-        op_seq: u64,
-        target: ActiveSessionKey,
-        content_id: u64,
-        offset: u64,
-        len: u64,
-        data: u32,
-        phys_ranges: Vec<(u64, u64)>,
-        ssbo_updates: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
-        early_copies: Vec<EarlyCopy>,
-    },
+    LinearSsboClear(Box<LinearSsboClearOp>),
     ResidentCompute(Box<ImageComputeSlot>),
     Blit2d {
         op_seq: u64,
@@ -193,14 +205,7 @@ enum ImageOpInner {
         op_seq: u64,
         counter: ChannelHandle,
     },
-    SetGpuRenderCondition {
-        op_seq: u64,
-        cond_seq: u64,
-        addr: GpuVAddr,
-        pa: u64,
-        test: RenderTest,
-        ram_fallback: [u8; RENDER_REPORT_BYTES],
-    },
+    SetGpuRenderCondition(Box<SetGpuRenderConditionOp>),
     ResolveGpuCond {
         op_seq: u64,
         cond_seq: u64,
@@ -243,14 +248,14 @@ impl ImageOp {
     pub const fn op_seq(&self) -> u64 {
         match &self.0 {
             ImageOpInner::ResidentDraw(slot) => slot.draw.geom.op_seq,
+            ImageOpInner::LinearSsboClear(b) => b.op_seq,
+            ImageOpInner::SetGpuRenderCondition(b) => b.op_seq,
             ImageOpInner::ExactDraw { op_seq, .. }
             | ImageOpInner::ResidentClear { op_seq, .. }
-            | ImageOpInner::LinearSsboClear { op_seq, .. }
             | ImageOpInner::Blit2d { op_seq, .. }
             | ImageOpInner::Report { op_seq, .. }
             | ImageOpInner::SelectZPass { op_seq, .. }
             | ImageOpInner::ClearZPass { op_seq, .. }
-            | ImageOpInner::SetGpuRenderCondition { op_seq, .. }
             | ImageOpInner::ResolveGpuCond { op_seq, .. }
             | ImageOpInner::Barrier { op_seq, .. }
             | ImageOpInner::InlineCbufWritten { op_seq, .. }
@@ -278,7 +283,7 @@ impl ImageOp {
                 | ImageOpInner::ResidentCompute(_)
                 | ImageOpInner::Blit2d { .. }
                 | ImageOpInner::Report { .. }
-                | ImageOpInner::SetGpuRenderCondition { .. }
+                | ImageOpInner::SetGpuRenderCondition(_)
         )
     }
 
@@ -287,13 +292,13 @@ impl ImageOp {
             ImageOpInner::ResidentDraw(_) => "ResidentDraw",
             ImageOpInner::ExactDraw { .. } => "ExactDraw",
             ImageOpInner::ResidentClear { .. } => "ResidentClear",
-            ImageOpInner::LinearSsboClear { .. } => "LinearSsboClear",
+            ImageOpInner::LinearSsboClear(_) => "LinearSsboClear",
             ImageOpInner::ResidentCompute(_) => "ResidentCompute",
             ImageOpInner::Blit2d { .. } => "Blit2d",
             ImageOpInner::Report { .. } => "Report",
             ImageOpInner::SelectZPass { .. } => "SelectZPass",
             ImageOpInner::ClearZPass { .. } => "ClearZPass",
-            ImageOpInner::SetGpuRenderCondition { .. } => "SetGpuRenderCondition",
+            ImageOpInner::SetGpuRenderCondition(_) => "SetGpuRenderCondition",
             ImageOpInner::ResolveGpuCond { .. } => "ResolveGpuCond",
             ImageOpInner::Barrier { .. } => "Barrier",
             ImageOpInner::InlineCbufWritten { .. } => "InlineCbufWritten",
@@ -313,6 +318,7 @@ impl ImageOp {
 )]
 pub(super) enum ImageReturnItem {
     DrawSlot(Box<ImageDrawSlot>),
+    ClearBox(Box<Maxwell3dClearSnapshot>),
     ComputeScratch {
         scratch: RecycledComputeScratch,
         compute_slot: Option<Box<ImageComputeSlot>>,
@@ -455,6 +461,11 @@ pub struct SplitDataStage {
         reason = "the boxes go to the next stage and back as they are"
     )]
     compute_slot_pool: Vec<Box<ImageComputeSlot>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "the boxes go to the next stage and back as they are"
+    )]
+    clear_box_pool: Vec<Box<Maxwell3dClearSnapshot>>,
     scratch_img_write_ranges: Vec<(u64, u64)>,
     last_draw_ctx: Option<Arc<super::exact_draw::ValidatedDrawContext>>,
     last_draw_zeta_va_len: Option<(u64, u64)>,
@@ -571,6 +582,7 @@ impl VkMaxwell3dSink {
             ret_rx: Some(ret_rx),
             draw_slot_pool: Vec::new(),
             compute_slot_pool: Vec::new(),
+            clear_box_pool: Vec::new(),
             scratch_img_write_ranges: Vec::new(),
             last_draw_ctx: None,
             last_draw_zeta_va_len: None,
@@ -729,6 +741,11 @@ impl SplitDataStage {
                     ImageReturnItem::DrawSlot(slot) => {
                         if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                             self.draw_slot_pool.push(slot);
+                        }
+                    }
+                    ImageReturnItem::ClearBox(b) => {
+                        if self.clear_box_pool.len() < MAX_RECYCLED_CLEAR_BOXES {
+                            self.clear_box_pool.push(b);
                         }
                     }
                     ImageReturnItem::ComputeScratch {
@@ -1176,14 +1193,16 @@ impl SplitDataStage {
         ram_fallback: [u8; RENDER_REPORT_BYTES],
     ) -> ImageOp {
         let op_seq = self.allocate_op_seq();
-        ImageOp(ImageOpInner::SetGpuRenderCondition {
-            op_seq,
-            cond_seq,
-            addr,
-            pa,
-            test,
-            ram_fallback,
-        })
+        ImageOp(ImageOpInner::SetGpuRenderCondition(Box::new(
+            SetGpuRenderConditionOp {
+                op_seq,
+                cond_seq,
+                addr,
+                pa,
+                test,
+                ram_fallback,
+            },
+        )))
     }
 
     /// Prepares a synchronous resolve op for a GPU-deferred render condition (used when a guest
@@ -1557,9 +1576,9 @@ impl SplitDataStage {
             if let Ok(phys) =
                 self.data
                     .phys_range_cache
-                    .resolve(rt.range.gpu_va(), rt.range.len(), bus)
+                    .resolve_slice(rt.range.gpu_va(), rt.range.len(), bus)
             {
-                ranges.extend_from_slice(&phys);
+                ranges.extend_from_slice(phys);
             } else {
                 self.image_writes
                     .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::Clear);
@@ -1571,9 +1590,9 @@ impl SplitDataStage {
             if let Ok(phys) =
                 self.data
                     .phys_range_cache
-                    .resolve(z.range.gpu_va(), z.range.len(), bus)
+                    .resolve_slice(z.range.gpu_va(), z.range.len(), bus)
             {
-                ranges.extend_from_slice(&phys);
+                ranges.extend_from_slice(phys);
             } else {
                 self.image_writes
                     .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::Clear);
@@ -1583,11 +1602,18 @@ impl SplitDataStage {
             self.note_image_writes_with_bus(op_seq, &ranges, bus);
         }
         self.scratch_img_write_ranges = ranges;
+        let cmd_box = match self.clear_box_pool.pop() {
+            Some(mut b) => {
+                *b = cmd.clone();
+                b
+            }
+            None => Box::new(cmd.clone()),
+        };
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
         Ok(Some(ImageOp(ImageOpInner::ResidentClear {
             op_seq,
             work_seqs,
-            cmd: Box::new(cmd.clone()),
+            cmd: cmd_box,
         })))
     }
 
@@ -1733,17 +1759,19 @@ impl SplitDataStage {
             .fetch_add(1, Ordering::Relaxed);
         let target =
             ActiveSessionKey::single(pixel_width, rt.height, fmt, None, Maxwell3dSampleCount::S1);
-        Ok(Some(ImageOp(ImageOpInner::LinearSsboClear {
-            op_seq,
-            target,
-            content_id,
-            offset: rel_off,
-            len: footprint,
-            data: fill_word,
-            phys_ranges: phys_ranges.to_vec(),
-            ssbo_updates,
-            early_copies,
-        })))
+        Ok(Some(ImageOp(ImageOpInner::LinearSsboClear(Box::new(
+            LinearSsboClearOp {
+                op_seq,
+                target,
+                content_id,
+                offset: rel_off,
+                len: footprint,
+                data: fill_word,
+                phys_ranges: phys_ranges.to_vec(),
+                ssbo_updates,
+                early_copies,
+            },
+        )))))
     }
 
     /// Prepares a resident compute dispatch on `DataStage` and registers any writable storage
@@ -2297,26 +2325,29 @@ impl SplitImageStage {
     pub fn execute_op_no_bus_deferred_progress(&mut self, op: ImageOp) -> Result<(), GpuExecError> {
         let t_img_ph = self.image.perf.start_timer();
         let res = match op.0 {
-            ImageOpInner::LinearSsboClear {
-                target,
-                content_id,
-                offset,
-                len,
-                data,
-                phys_ranges,
-                ssbo_updates,
-                early_copies,
-                ..
-            } => self.exec_linear_ssbo_clear(
-                target,
-                content_id,
-                offset,
-                len,
-                data,
-                phys_ranges,
-                ssbo_updates,
-                early_copies,
-            ),
+            ImageOpInner::LinearSsboClear(b) => {
+                let LinearSsboClearOp {
+                    target,
+                    content_id,
+                    offset,
+                    len,
+                    data,
+                    phys_ranges,
+                    ssbo_updates,
+                    early_copies,
+                    ..
+                } = *b;
+                self.exec_linear_ssbo_clear(
+                    target,
+                    content_id,
+                    offset,
+                    len,
+                    data,
+                    phys_ranges,
+                    ssbo_updates,
+                    early_copies,
+                )
+            }
             ImageOpInner::SelectZPass { counter, .. } => {
                 self.selected_zpass = counter;
                 self.image.send_zpass_selection(counter)
@@ -2436,7 +2467,7 @@ impl SplitImageStage {
             | ImageOpInner::ResidentCompute(_)
             | ImageOpInner::Blit2d { .. }
             | ImageOpInner::Report { .. }
-            | ImageOpInner::SetGpuRenderCondition { .. } => {
+            | ImageOpInner::SetGpuRenderCondition(_) => {
                 Err(GpuExecError::InvalidSurface("image_op_requires_bus"))
             }
         };
@@ -2577,7 +2608,9 @@ impl SplitImageStage {
                 self.image.run_exact_draw(*op, bus)
             }
             ImageOpInner::ResidentClear { work_seqs, cmd, .. } => {
-                self.exec_resident_clear(&cmd, work_seqs, bus)
+                let res = self.exec_resident_clear(&cmd, work_seqs, bus);
+                self.push_return_item(ImageReturnItem::ClearBox(cmd));
+                res
             }
             ImageOpInner::ResidentCompute(mut slot) => {
                 self.learn_compute_caps();
@@ -2621,26 +2654,29 @@ impl SplitImageStage {
                 }
                 self.image.write_report(&report, work_seq, op_seq, bus)
             }
-            ImageOpInner::LinearSsboClear {
-                target,
-                content_id,
-                offset,
-                len,
-                data,
-                phys_ranges,
-                ssbo_updates,
-                early_copies,
-                ..
-            } => self.exec_linear_ssbo_clear(
-                target,
-                content_id,
-                offset,
-                len,
-                data,
-                phys_ranges,
-                ssbo_updates,
-                early_copies,
-            ),
+            ImageOpInner::LinearSsboClear(b) => {
+                let LinearSsboClearOp {
+                    target,
+                    content_id,
+                    offset,
+                    len,
+                    data,
+                    phys_ranges,
+                    ssbo_updates,
+                    early_copies,
+                    ..
+                } = *b;
+                self.exec_linear_ssbo_clear(
+                    target,
+                    content_id,
+                    offset,
+                    len,
+                    data,
+                    phys_ranges,
+                    ssbo_updates,
+                    early_copies,
+                )
+            }
             ImageOpInner::SelectZPass { counter, .. } => {
                 self.selected_zpass = counter;
                 self.image.send_zpass_selection(counter)
@@ -2648,16 +2684,14 @@ impl SplitImageStage {
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
-            ImageOpInner::SetGpuRenderCondition {
-                cond_seq,
-                addr,
-                pa,
-                test,
-                ram_fallback,
-                ..
-            } => self
-                .image
-                .set_gpu_render_condition(cond_seq, addr, pa, test, ram_fallback, bus),
+            ImageOpInner::SetGpuRenderCondition(b) => self.image.set_gpu_render_condition(
+                b.cond_seq,
+                b.addr,
+                b.pa,
+                b.test,
+                b.ram_fallback,
+                bus,
+            ),
             ImageOpInner::ResolveGpuCond {
                 cond_seq, reply, ..
             } => {

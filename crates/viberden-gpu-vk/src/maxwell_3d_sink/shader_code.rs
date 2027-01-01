@@ -432,6 +432,7 @@ type CbufDependency = (u32, Maxwell3dConstBufferBinding, GpuVAddr, ByteLen, u64)
 struct CachedBrxVariant {
     bytecode: Arc<[u8]>,
     digest: Option<ShaderBytecodeDigest>,
+    code_hash: u64,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
     global_write_epoch: Option<u64>,
@@ -1170,6 +1171,7 @@ impl ShaderBytecodeCache {
                 CachedBrxVariant {
                     bytecode: Arc::clone(&arc),
                     digest,
+                    code_hash: 0,
                     gmmu_gen,
                     host_epoch: cur_host,
                     global_write_epoch,
@@ -1287,6 +1289,189 @@ impl ShaderBytecodeCache {
             bus,
         );
         Ok((arc, has_brx, code_hash))
+    }
+
+    /// Like [`Self::fetch_graphics_with_jump_tables`], for raw compute shaders so `BRX` compute
+    /// dispatches hit `translate_compute_cached_with_arc_and_hash` via `Arc::ptr_eq` with zero
+    /// per-dispatch bytecode clone, jump-table scan, `fnv1a_64` hash, or `memcmp`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolves compute jump-table variants and caches each against cbuf epochs"
+    )]
+    pub(crate) fn fetch_compute_with_jump_tables(
+        &mut self,
+        program_va: GpuVAddr,
+        is_ampere: bool,
+        qmd_cbufs: &[viberden_gpu_core::QmdConstBuffer],
+        dirty_ssbos: &DirtySsboIndex,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(Arc<[u8]>, u64), GpuExecError> {
+        let key = ShaderBytecodeCacheKey {
+            gpu_va: program_va.get(),
+            stage_tag: 255,
+            is_ampere,
+        };
+        let (base_arc, has_brx, base_hash) = self.fetch_compute(program_va, is_ampere, bus)?;
+        if !has_brx {
+            return Ok((base_arc, base_hash));
+        }
+        let mut stage_cbufs: [Option<Maxwell3dConstBufferBinding>; 8] = [None; 8];
+        for (dst, cb) in stage_cbufs.iter_mut().zip(qmd_cbufs.iter()) {
+            if cb.valid && cb.address.get() != 0 {
+                *dst = Some(Maxwell3dConstBufferBinding {
+                    address: cb.address,
+                    size: cb.size,
+                });
+            }
+        }
+        let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
+        let cur_global = bus.global_write_epoch();
+        if let (Some(gmmu_gen), Some(entry)) = (cur_gmmu, self.entries.get_mut(&key)) {
+            let mut hit_idx = None;
+            for (vi, v) in entry.brx_variants.iter_mut().enumerate() {
+                let Some(cbuf_deps) = &v.cbuf_deps else {
+                    continue;
+                };
+                if v.gmmu_gen != gmmu_gen || v.host_epoch != cur_host {
+                    continue;
+                }
+                let bindings_ok = cbuf_deps.iter().all(|&(bank, expected, _, _, _)| {
+                    usize::try_from(bank)
+                        .ok()
+                        .and_then(|i| stage_cbufs.get(i).copied().flatten())
+                        == Some(expected)
+                });
+                if !bindings_ok {
+                    continue;
+                }
+                let any_dirty_ssbo = cbuf_deps
+                    .iter()
+                    .any(|&(_, _, va, len, _)| dirty_ssbos.overlaps_va(va.get(), len.get()));
+                if any_dirty_ssbo {
+                    continue;
+                }
+                let mem_ok = if cbuf_deps.is_empty()
+                    || (v.global_write_epoch.is_some() && v.global_write_epoch == cur_global)
+                {
+                    true
+                } else {
+                    let ok = cbuf_deps.iter().all(|&(_, _, va, len, ep)| {
+                        bus.region_write_epoch_for_gpu_range(va, len) == Some(ep)
+                    });
+                    if ok {
+                        v.global_write_epoch = cur_global;
+                    }
+                    ok
+                };
+                if mem_ok {
+                    hit_idx = Some(vi);
+                    break;
+                }
+            }
+            let hit_idx = hit_idx.or_else(|| {
+                entry.brx_variants.iter().position(|v| {
+                    v.table_words
+                        .iter()
+                        .all(|words| words.are_bound(&stage_cbufs, &mut self.scratch, bus))
+                })
+            });
+            if let Some(vi) = hit_idx {
+                if vi > 0 {
+                    let v = entry.brx_variants.remove(vi);
+                    entry.brx_variants.insert(0, v);
+                }
+                if let Some(v) = entry.brx_variants.first() {
+                    return Ok((Arc::clone(&v.bytecode), v.code_hash));
+                }
+            }
+        }
+
+        let mut buf = base_arc.to_vec();
+        let mut raw_cbuf_spans: Vec<(u32, Maxwell3dConstBufferBinding, u64, u64)> = Vec::new();
+        let mut table_words = Vec::new();
+        {
+            let mut read_word = |bank: u32, offset: u32| -> Result<u32, GpuExecError> {
+                let cb = usize::try_from(bank)
+                    .ok()
+                    .and_then(|i| stage_cbufs.get(i).copied().flatten())
+                    .ok_or(GpuExecError::InvalidSurface(
+                        "kepler_compute_missing_jump_table_cbuf",
+                    ))?;
+                let w = read_cbuf_word(&cb, offset, "kepler_compute_jump_table_oob", bus)?;
+                let va_start = cb.address.get().saturating_add(u64::from(offset));
+                let va_end = va_start.saturating_add(4);
+                if let Some(slot) = raw_cbuf_spans
+                    .iter_mut()
+                    .find(|(b, c, _, _)| *b == bank && *c == cb)
+                {
+                    slot.2 = slot.2.min(va_start);
+                    slot.3 = slot.3.max(va_end);
+                } else {
+                    raw_cbuf_spans.push((bank, cb, va_start, va_end));
+                }
+                TableWords::note(&mut table_words, bank, offset, w);
+                Ok(w)
+            };
+            if is_ampere {
+                viberden_shader::attach_ampere_jump_tables(&mut buf, 0, &mut read_word)?;
+            } else {
+                viberden_shader::frontend::maxwell::attach_jump_tables(&mut buf, 0, &mut read_word)?;
+            }
+        }
+        let code_hash = crate::maxwell_3d::fnv1a_64(&buf);
+        let arc: Arc<[u8]> = Arc::from(buf);
+        if let (Some(gmmu_gen), Some(entry)) = (cur_gmmu, self.entries.get_mut(&key)) {
+            let mut cbuf_deps = Vec::with_capacity(raw_cbuf_spans.len());
+            let mut deps_ok = true;
+            let global_write_epoch = bus.global_write_epoch();
+            let require_armed = bus.armed_invalidation_epoch().is_some();
+            for (bank, cb, va_start, va_end) in raw_cbuf_spans {
+                let va = GpuVAddr::new(va_start);
+                let len = ByteLen::new(va_end.saturating_sub(va_start).max(4));
+                if dirty_ssbos.overlaps_va(va.get(), len.get()) {
+                    deps_ok = false;
+                    break;
+                }
+                let Some(ep) = bus.region_write_epoch_for_gpu_range(va, len) else {
+                    deps_ok = false;
+                    break;
+                };
+                if require_armed {
+                    let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
+                        super::ssbo_cache::ARM_RO_SITE_SHADER,
+                    );
+                    let armed_ok = bus
+                        .arm_ro_gpu_range(va, len)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|st| !st.is_empty());
+                    if !armed_ok {
+                        deps_ok = false;
+                        break;
+                    }
+                }
+                cbuf_deps.push((bank, cb, va, len, ep));
+            }
+            deps_ok = deps_ok
+                && (table_words.iter())
+                    .all(|words| words.are_bound(&stage_cbufs, &mut self.scratch, bus));
+            entry.brx_variants.insert(
+                0,
+                CachedBrxVariant {
+                    bytecode: Arc::clone(&arc),
+                    digest: None,
+                    code_hash,
+                    gmmu_gen,
+                    host_epoch: cur_host,
+                    global_write_epoch,
+                    cbuf_deps: deps_ok.then_some(cbuf_deps),
+                    root_deps: Vec::new(),
+                    table_words,
+                },
+            );
+            entry.brx_variants.truncate(8);
+        }
+        Ok((arc, code_hash))
     }
 }
 

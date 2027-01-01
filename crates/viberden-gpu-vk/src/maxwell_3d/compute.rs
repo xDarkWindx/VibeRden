@@ -36,6 +36,265 @@ use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::{VkBackendError as E, VkHeadlessContext};
 
+const COMPUTE_SET0_L0_SLOTS: usize = 32;
+const COMPUTE_SET0_L0_MASK: usize = COMPUTE_SET0_L0_SLOTS - 1;
+const COMPUTE_SET0_L0_WAYS: usize = 4;
+const COMPUTE_SET0_L0_MAX_UBOS: usize = 8;
+const COMPUTE_SET0_L0_MAX_SSBOS: usize = 8;
+const COMPUTE_SET0_L0_MAX_IMGS: usize = 4;
+const COMPUTE_SET0_L0_MAX_SIMGS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct ComputeSet0L0Entry {
+    set_layout_raw: u64,
+    clear_gen: u64,
+    ubo_len: u8,
+    ssbo_len: u8,
+    img_len: u8,
+    simg_len: u8,
+    ubos: [(u32, u64, u64, u64); COMPUTE_SET0_L0_MAX_UBOS],
+    ssbos: [(u32, u64, u64, u64); COMPUTE_SET0_L0_MAX_SSBOS],
+    imgs: [(u32, u64, u64, i32); COMPUTE_SET0_L0_MAX_IMGS],
+    simgs: [(u32, u64); COMPUTE_SET0_L0_MAX_SIMGS],
+    set: vk::DescriptorSet,
+}
+
+impl ComputeSet0L0Entry {
+    const EMPTY: Self = Self {
+        set_layout_raw: 0,
+        clear_gen: 0,
+        ubo_len: 0,
+        ssbo_len: 0,
+        img_len: 0,
+        simg_len: 0,
+        ubos: [(0, 0, 0, 0); COMPUTE_SET0_L0_MAX_UBOS],
+        ssbos: [(0, 0, 0, 0); COMPUTE_SET0_L0_MAX_SSBOS],
+        imgs: [(0, 0, 0, 0); COMPUTE_SET0_L0_MAX_IMGS],
+        simgs: [(0, 0); COMPUTE_SET0_L0_MAX_SIMGS],
+        set: vk::DescriptorSet::null(),
+    };
+}
+
+struct ComputeSet0L0Cache {
+    sets: Box<[[ComputeSet0L0Entry; COMPUTE_SET0_L0_WAYS]]>,
+}
+
+impl Default for ComputeSet0L0Cache {
+    fn default() -> Self {
+        Self {
+            sets: vec![[ComputeSet0L0Entry::EMPTY; COMPUTE_SET0_L0_WAYS]; COMPUTE_SET0_L0_SLOTS]
+                .into_boxed_slice(),
+        }
+    }
+}
+
+impl ComputeSet0L0Cache {
+    #[inline]
+    const fn slot(layout_raw: u64) -> usize {
+        ((layout_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize) & COMPUTE_SET0_L0_MASK
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compares raw compute descriptor handles directly without building Vulkan info structs"
+    )]
+    fn lookup(
+        &mut self,
+        layout_raw: u64,
+        clear_gen: u64,
+        use_dynamic_ubos: bool,
+        ubo_descs: &[(u32, vk::Buffer, u64, u64)],
+        ssbo_descs: &[(u32, vk::Buffer, u64, u64)],
+        resident_sampled_views: &[(
+            u32,
+            ImageHandle,
+            usize,
+            vk::ImageView,
+            vk::Sampler,
+            vk::ImageLayout,
+            vk::ImageAspectFlags,
+        )],
+        resident_static_sampled_views: &[(u32, vk::ImageView, vk::Sampler)],
+        resident_storage_views: &[(u32, ImageHandle, usize, vk::ImageView, bool)],
+    ) -> Option<vk::DescriptorSet> {
+        let img_n = resident_sampled_views
+            .len()
+            .saturating_add(resident_static_sampled_views.len());
+        if ubo_descs.len() > COMPUTE_SET0_L0_MAX_UBOS
+            || ssbo_descs.len() > COMPUTE_SET0_L0_MAX_SSBOS
+            || img_n > COMPUTE_SET0_L0_MAX_IMGS
+            || resident_storage_views.len() > COMPUTE_SET0_L0_MAX_SIMGS
+        {
+            return None;
+        }
+        let ways = self.sets.get_mut(Self::slot(layout_raw))?;
+        for w in 0..COMPUTE_SET0_L0_WAYS {
+            let e = &ways[w];
+            if e.set == vk::DescriptorSet::null()
+                || e.set_layout_raw != layout_raw
+                || e.clear_gen != clear_gen
+                || usize::from(e.ubo_len) != ubo_descs.len()
+                || usize::from(e.ssbo_len) != ssbo_descs.len()
+                || usize::from(e.img_len) != img_n
+                || usize::from(e.simg_len) != resident_storage_views.len()
+            {
+                continue;
+            }
+            let ubos_match = e.ubos[..ubo_descs.len()]
+                .iter()
+                .zip(ubo_descs.iter())
+                .all(|(&(eb, ebuf, eoff, erng), &(b, buf, off, rng))| {
+                    let doff = if use_dynamic_ubos { 0 } else { off };
+                    eb == b && ebuf == vk::Handle::as_raw(buf) && eoff == doff && erng == rng
+                });
+            if !ubos_match {
+                continue;
+            }
+            let ssbos_match = e.ssbos[..ssbo_descs.len()]
+                .iter()
+                .zip(ssbo_descs.iter())
+                .all(|(&(eb, ebuf, eoff, erng), &(b, buf, off, rng))| {
+                    eb == b && ebuf == vk::Handle::as_raw(buf) && eoff == off && erng == rng
+                });
+            if !ssbos_match {
+                continue;
+            }
+            let mut img_ok = true;
+            let mut idx = 0_usize;
+            for &(b, _, _, view, sampler, layout, _) in resident_sampled_views {
+                if e.imgs[idx]
+                    != (
+                        b,
+                        vk::Handle::as_raw(view),
+                        vk::Handle::as_raw(sampler),
+                        layout.as_raw(),
+                    )
+                {
+                    img_ok = false;
+                    break;
+                }
+                idx += 1;
+            }
+            if img_ok {
+                let sro = Lay::SHADER_READ_ONLY_OPTIMAL.as_raw();
+                for &(b, view, sampler) in resident_static_sampled_views {
+                    if e.imgs[idx]
+                        != (b, vk::Handle::as_raw(view), vk::Handle::as_raw(sampler), sro)
+                    {
+                        img_ok = false;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            if !img_ok {
+                continue;
+            }
+            let simgs_match = e.simgs[..resident_storage_views.len()]
+                .iter()
+                .zip(resident_storage_views.iter())
+                .all(|(&(eb, ev), &(b, _, _, view, _))| eb == b && ev == vk::Handle::as_raw(view));
+            if !simgs_match {
+                continue;
+            }
+            let hit = e.set;
+            if w > 0 {
+                ways[..=w].rotate_right(1);
+            }
+            return Some(hit);
+        }
+        None
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "populates one 4-way MRU slot after persistent_desc_cache hit or insert"
+    )]
+    fn insert(
+        &mut self,
+        layout_raw: u64,
+        clear_gen: u64,
+        use_dynamic_ubos: bool,
+        ubo_descs: &[(u32, vk::Buffer, u64, u64)],
+        ssbo_descs: &[(u32, vk::Buffer, u64, u64)],
+        resident_sampled_views: &[(
+            u32,
+            ImageHandle,
+            usize,
+            vk::ImageView,
+            vk::Sampler,
+            vk::ImageLayout,
+            vk::ImageAspectFlags,
+        )],
+        resident_static_sampled_views: &[(u32, vk::ImageView, vk::Sampler)],
+        resident_storage_views: &[(u32, ImageHandle, usize, vk::ImageView, bool)],
+        set: vk::DescriptorSet,
+    ) {
+        let img_n = resident_sampled_views
+            .len()
+            .saturating_add(resident_static_sampled_views.len());
+        if ubo_descs.len() > COMPUTE_SET0_L0_MAX_UBOS
+            || ssbo_descs.len() > COMPUTE_SET0_L0_MAX_SSBOS
+            || img_n > COMPUTE_SET0_L0_MAX_IMGS
+            || resident_storage_views.len() > COMPUTE_SET0_L0_MAX_SIMGS
+        {
+            return;
+        }
+        let Some(ways) = self.sets.get_mut(Self::slot(layout_raw)) else {
+            return;
+        };
+        let mut entry = ComputeSet0L0Entry {
+            set_layout_raw: layout_raw,
+            clear_gen,
+            ubo_len: ubo_descs.len() as u8,
+            ssbo_len: ssbo_descs.len() as u8,
+            img_len: img_n as u8,
+            simg_len: resident_storage_views.len() as u8,
+            ubos: [(0, 0, 0, 0); COMPUTE_SET0_L0_MAX_UBOS],
+            ssbos: [(0, 0, 0, 0); COMPUTE_SET0_L0_MAX_SSBOS],
+            imgs: [(0, 0, 0, 0); COMPUTE_SET0_L0_MAX_IMGS],
+            simgs: [(0, 0); COMPUTE_SET0_L0_MAX_SIMGS],
+            set,
+        };
+        for (dst, &(b, buf, off, rng)) in entry.ubos.iter_mut().zip(ubo_descs.iter()) {
+            let doff = if use_dynamic_ubos { 0 } else { off };
+            *dst = (b, vk::Handle::as_raw(buf), doff, rng);
+        }
+        for (dst, &(b, buf, off, rng)) in entry.ssbos.iter_mut().zip(ssbo_descs.iter()) {
+            *dst = (b, vk::Handle::as_raw(buf), off, rng);
+        }
+        let mut idx = 0_usize;
+        for &(b, _, _, view, sampler, layout, _) in resident_sampled_views {
+            entry.imgs[idx] = (
+                b,
+                vk::Handle::as_raw(view),
+                vk::Handle::as_raw(sampler),
+                layout.as_raw(),
+            );
+            idx += 1;
+        }
+        let sro = Lay::SHADER_READ_ONLY_OPTIMAL.as_raw();
+        for &(b, view, sampler) in resident_static_sampled_views {
+            entry.imgs[idx] = (b, vk::Handle::as_raw(view), vk::Handle::as_raw(sampler), sro);
+            idx += 1;
+        }
+        for (dst, &(b, _, _, view, _)) in entry.simgs.iter_mut().zip(resident_storage_views.iter())
+        {
+            *dst = (b, vk::Handle::as_raw(view));
+        }
+        let mut victim = COMPUTE_SET0_L0_WAYS - 1;
+        for (i, w) in ways.iter().enumerate() {
+            if w.set == set || w.set == vk::DescriptorSet::null() || w.clear_gen != clear_gen {
+                victim = i;
+                break;
+            }
+        }
+        ways[..=victim].rotate_right(1);
+        ways[0] = entry;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ResidentComputeState {
     pipelines: FxHashMap<
@@ -66,6 +325,9 @@ pub(super) struct ResidentComputeState {
         vk::PipelineLayout,
         vk::Pipeline,
     )>,
+    /// 4-way per-layout L0 persistent descriptor-set cache avoiding stack Vulkan struct
+    /// initialization and `DescSetCache` hashing on repeated resident compute dispatches.
+    set0_l0: ComputeSet0L0Cache,
     pub(super) ubo_pool: Vec<VkBufferEntry>,
     pub(super) ssbo_upload_pool: Vec<VkBufferEntry>,
     ssbo_readback_pool: Vec<VkBufferEntry>,
@@ -1408,6 +1670,24 @@ impl Maxwell3dVkSession {
                 && inline_sampled_imgs.is_empty();
             let cacheable_set =
                 cacheable_shape && self.reusable_desc_pool != vk::DescriptorPool::null();
+            if can_use_persistent {
+                let layout_raw = vk::Handle::as_raw(set_layout);
+                let clear_gen = self.persistent_desc_cache.clear_gen();
+                if let Some(hit_set) = self.compute_state.set0_l0.lookup(
+                    layout_raw,
+                    clear_gen,
+                    use_dynamic_ubos,
+                    ubo_descs,
+                    ssbo_descs,
+                    resident_sampled_views,
+                    resident_static_sampled_views,
+                    resident_storage_views,
+                ) {
+                    self.persistent_desc_cache.bump_pers_hit();
+                    desc_set_already_written = true;
+                    return Ok((vk::DescriptorPool::null(), hit_set));
+                }
+            }
             if can_use_persistent || cacheable_set {
                 let mut ubo_arr = [(0u32, vk::DescriptorBufferInfo::default()); 16];
                 for (slot, &(binding, buffer, offset, range)) in
@@ -1551,6 +1831,8 @@ impl Maxwell3dVkSession {
                     }
                 };
                 if can_use_persistent {
+                    let layout_raw = vk::Handle::as_raw(set_layout);
+                    let clear_gen = self.persistent_desc_cache.clear_gen();
                     match self.persistent_desc_cache.get_hit_or_compute_hash(
                         set_layout,
                         ubo_slice,
@@ -1560,6 +1842,17 @@ impl Maxwell3dVkSession {
                     ) {
                         Ok(cached_set) => {
                             self.persistent_desc_cache.bump_pers_hit();
+                            self.compute_state.set0_l0.insert(
+                                layout_raw,
+                                clear_gen,
+                                use_dynamic_ubos,
+                                ubo_descs,
+                                ssbo_descs,
+                                resident_sampled_views,
+                                resident_static_sampled_views,
+                                resident_storage_views,
+                                cached_set,
+                            );
                             desc_set_already_written = true;
                             return Ok((vk::DescriptorPool::null(), cached_set));
                         }
@@ -1588,6 +1881,17 @@ impl Maxwell3dVkSession {
                                     img_slice,
                                     simg_slice,
                                     self.ubo_ring.vk_buffer(),
+                                    set,
+                                );
+                                self.compute_state.set0_l0.insert(
+                                    layout_raw,
+                                    clear_gen,
+                                    use_dynamic_ubos,
+                                    ubo_descs,
+                                    ssbo_descs,
+                                    resident_sampled_views,
+                                    resident_static_sampled_views,
+                                    resident_storage_views,
                                     set,
                                 );
                                 self.persistent_desc_pool_allocs =

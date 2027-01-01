@@ -20,6 +20,7 @@ pub(super) struct HeapImages {
     textures: Vec<ResidentTextureImage>,
     surfaces: Vec<ResidentSurfaceEntry>,
     copies: Vec<PooledFeedbackImage>,
+    scratch_views: FxHashSet<vk::ImageView>,
     last_heap_gen: u64,
 }
 
@@ -37,31 +38,80 @@ impl HeapImages {
             return;
         }
         let cur_heap_gen = heap.slot_change_gen();
-        if gone.retired_textures.is_empty()
-            && gone.retired_surfaces.is_empty()
-            && gone.pooled_feedback_images.is_empty()
-            && self.last_heap_gen == cur_heap_gen
-        {
+        if self.last_heap_gen == cur_heap_gen {
+            if gone.retired_textures.is_empty()
+                && gone.retired_surfaces.is_empty()
+                && gone.pooled_feedback_images.is_empty()
+            {
+                return;
+            }
+            // Existing kept images were already checked against `cur_heap_gen` (and cleared from
+            // idle heap slots), so none of them can become free until `slot_change_gen` advances.
+            // Only inspect newly arriving `gone` items to avoid O(total_kept) scans and set allocs.
+            self.scratch_views.clear();
+            for view in gone
+                .retired_textures
+                .iter()
+                .flat_map(|t| t.views.values())
+                .chain(gone.retired_surfaces.iter().flat_map(|s| s.views.values()))
+                .chain(
+                    gone.pooled_feedback_images
+                        .iter()
+                        .flat_map(|c| c.views.values()),
+                )
+                .copied()
+            {
+                if heap.any_slot_contains_view(view) {
+                    self.scratch_views.insert(view);
+                }
+            }
+            if self.scratch_views.is_empty() {
+                return;
+            }
+            heap.forget_in_idle_slots(dev, &self.scratch_views);
+            let views = &self.scratch_views;
+            let still_live =
+                |view: &vk::ImageView| views.contains(view) && heap.any_slot_contains_view(*view);
+            self.textures.extend(
+                gone.retired_textures
+                    .extract_if(.., |t| t.views.values().any(still_live)),
+            );
+            self.surfaces.extend(
+                gone.retired_surfaces
+                    .extract_if(.., |s| s.views.values().any(still_live)),
+            );
+            self.copies.extend(
+                gone.pooled_feedback_images
+                    .extract_if(.., |c| c.views.values().any(still_live)),
+            );
+            self.last_heap_gen = heap.slot_change_gen();
             return;
         }
         self.textures.append(&mut gone.retired_textures);
         self.surfaces.append(&mut gone.retired_surfaces);
         self.copies.append(&mut gone.pooled_feedback_images);
-        let views: FxHashSet<vk::ImageView> = (self.textures.iter())
+        self.scratch_views.clear();
+        for view in self
+            .textures
+            .iter()
             .flat_map(|texture| texture.views.values())
             .chain(self.surfaces.iter().flat_map(|s| s.views.values()))
             .chain(self.copies.iter().flat_map(|copy| copy.views.values()))
             .copied()
-            .filter(|&view| heap.any_slot_contains_view(view))
-            .collect();
-        if views.is_empty() {
+        {
+            if heap.any_slot_contains_view(view) {
+                self.scratch_views.insert(view);
+            }
+        }
+        if self.scratch_views.is_empty() {
             gone.retired_textures.append(&mut self.textures);
             gone.retired_surfaces.append(&mut self.surfaces);
             gone.pooled_feedback_images.append(&mut self.copies);
             self.last_heap_gen = heap.slot_change_gen();
             return;
         }
-        heap.forget_in_idle_slots(dev, &views);
+        heap.forget_in_idle_slots(dev, &self.scratch_views);
+        let views = &self.scratch_views;
         let free =
             |view: &vk::ImageView| !views.contains(view) || !heap.any_slot_contains_view(*view);
         (gone.retired_textures).extend(

@@ -5,7 +5,9 @@
 //! - Primary: `Vibeden/src/video_core/macro_turing.h:61-341` and `macro.h:230-280`.
 //! - Hardware origin: Mesa `mme_tu104_sim.c` / `mme_tu104.c` (TU104/GA10x dual-issue VLIW MME64).
 
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -495,9 +497,12 @@ impl TuringMmeInstruction {
     }
 }
 
+static NEXT_MME_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Immutable snapshot of a [`TuringMmeProgramStore`] cached lock-free by engines.
 #[derive(Debug)]
 pub struct TuringMmeProgramSnapshot {
+    snapshot_id: u64,
     decoded: Box<[TuringMmeInstruction]>,
     positions: [Option<u32>; TURING_MME_MACRO_COUNT],
     macro_has_state_read: [bool; TURING_MME_MACRO_COUNT],
@@ -564,6 +569,7 @@ impl TuringMmeProgramSnapshot {
             }
         }
         Self {
+            snapshot_id: NEXT_MME_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             decoded: store.decoded.clone(),
             positions: store.positions,
             macro_has_state_read,
@@ -978,6 +984,296 @@ pub struct TuringMmeExecReport {
     pub methods_emitted: usize,
 }
 
+const MAX_MEMO_PARAMS: usize = 8;
+const MAX_MEMO_DRAM_READS: usize = 32;
+const MAX_MEMO_DRAM_WRITES: usize = 32;
+const MAX_MEMO_METHODS: usize = 256;
+const MAX_MEMO_ARENA_WORDS: usize = 262_144;
+const MAX_MEMO_CHAIN_DEPTH: usize = 4;
+const MEMO_HEADER_WORDS: usize = 9;
+
+#[derive(Debug, Default, Clone)]
+struct MemoHasher(u64);
+
+impl Hasher for MemoHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(5) ^ u64::from(b);
+            self.0 = self.0.wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+}
+
+#[inline]
+fn hash_memo_key(start_pc: u32, params: &[u32]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325_u64 ^ u64::from(start_pc);
+    h = h.wrapping_mul(0x0000_0100_0000_01B3) ^ (params.len() as u64);
+    for &w in params {
+        h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Flat-arena memoization cache for pure (non-STATE, non-DMA) Turing MME64 macro invocations.
+///
+/// Every cached entry guards on exact `(start_pc, params, initial_dram_reads)` so replay is
+/// bit-for-bit identical to running the interpreter, including across save-state restores.
+#[derive(Debug, Clone)]
+struct TuringMacroMemo {
+    snapshot_id: u64,
+    last_by_macro: [u32; TURING_MME_MACRO_COUNT],
+    arena: Vec<u32>,
+    buckets: HashMap<u64, u32, BuildHasherDefault<MemoHasher>>,
+}
+
+impl Default for TuringMacroMemo {
+    fn default() -> Self {
+        Self {
+            snapshot_id: 0,
+            last_by_macro: [u32::MAX; TURING_MME_MACRO_COUNT],
+            arena: Vec::new(),
+            buckets: HashMap::default(),
+        }
+    }
+}
+
+impl TuringMacroMemo {
+    #[inline]
+    fn sync_snapshot(&mut self, snapshot_id: u64) {
+        if self.snapshot_id != snapshot_id {
+            self.snapshot_id = snapshot_id;
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.last_by_macro.fill(u32::MAX);
+        self.arena.clear();
+        self.buckets.clear();
+    }
+
+    #[inline]
+    fn match_entry(&self, off: u32, start_pc: u32, params: &[u32], dram: &[u32]) -> Option<usize> {
+        let base = off as usize;
+        let hdr = self.arena.get(base..base.saturating_add(MEMO_HEADER_WORDS))?;
+        if hdr[1] != start_pc || hdr[3] as usize != params.len() {
+            return None;
+        }
+        let p_start = base.saturating_add(MEMO_HEADER_WORDS);
+        let p_end = p_start.saturating_add(params.len());
+        if self.arena.get(p_start..p_end)? != params {
+            return None;
+        }
+        let read_count = hdr[6] as usize;
+        let r_start = p_end;
+        let r_end = r_start.saturating_add(read_count.saturating_mul(2));
+        let reads = self.arena.get(r_start..r_end)?;
+        for pair in reads.chunks_exact(2) {
+            if dram.get(pair[0] as usize).copied() != Some(pair[1]) {
+                return None;
+            }
+        }
+        Some(base)
+    }
+
+    #[inline]
+    fn lookup(
+        &mut self,
+        macro_index: usize,
+        start_pc: u32,
+        params: &[u32],
+        dram: &[u32],
+        limits: TuringMmeLimits,
+    ) -> Option<(usize, u64)> {
+        if let Some(&last_off) = self.last_by_macro.get(macro_index)
+            && last_off != u32::MAX
+            && let Some(base) = self.match_entry(last_off, start_pc, params, dram)
+        {
+            let hdr = self.arena.get(base..base.saturating_add(MEMO_HEADER_WORDS))?;
+            if hdr[5] <= limits.max_steps && (hdr[8] as usize) <= limits.max_emitted_methods {
+                return Some((base, 0));
+            }
+        }
+        let key = hash_memo_key(start_pc, params);
+        let mut cur = self.buckets.get(&key).copied().unwrap_or(u32::MAX);
+        for _ in 0..MAX_MEMO_CHAIN_DEPTH {
+            if cur == u32::MAX {
+                break;
+            }
+            if let Some(base) = self.match_entry(cur, start_pc, params, dram) {
+                let hdr = self.arena.get(base..base.saturating_add(MEMO_HEADER_WORDS))?;
+                if hdr[5] <= limits.max_steps && (hdr[8] as usize) <= limits.max_emitted_methods {
+                    if let Some(slot) = self.last_by_macro.get_mut(macro_index) {
+                        *slot = cur;
+                    }
+                    return Some((base, key));
+                }
+            }
+            cur = self.arena.get(cur as usize).copied().unwrap_or(u32::MAX);
+        }
+        None
+    }
+
+    #[inline]
+    fn replay(
+        &self,
+        base: usize,
+        dram: &mut [u32],
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Option<TuringMmeExecReport> {
+        let hdr = self.arena.get(base..base.saturating_add(MEMO_HEADER_WORDS))?;
+        let end_pc = hdr[2];
+        let param_count = hdr[3] as usize;
+        let consumed_params = hdr[4] as usize;
+        let steps_executed = hdr[5];
+        let read_count = hdr[6] as usize;
+        let write_count = hdr[7] as usize;
+        let method_count = hdr[8] as usize;
+        let w_start = base
+            .saturating_add(MEMO_HEADER_WORDS)
+            .saturating_add(param_count)
+            .saturating_add(read_count.saturating_mul(2));
+        let w_end = w_start.saturating_add(write_count.saturating_mul(2));
+        let m_end = w_end.saturating_add(method_count.saturating_mul(2));
+        let writes = self.arena.get(w_start..w_end)?;
+        let methods = self.arena.get(w_end..m_end)?;
+        for pair in writes.chunks_exact(2) {
+            if let Some(slot) = dram.get_mut(pair[0] as usize) {
+                *slot = pair[1];
+            }
+        }
+        out.reserve(method_count);
+        for pair in methods.chunks_exact(2) {
+            let [m0, m1, _, _] = pair[0].to_le_bytes();
+            out.push(MmeEmittedMethod {
+                method: u16::from_le_bytes([m0, m1]),
+                arg: pair[1],
+            });
+        }
+        Some(TuringMmeExecReport {
+            pc: end_pc,
+            consumed_params,
+            steps_executed,
+            methods_emitted: method_count,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inserts one flat memo entry into the arena without temporary Vecs"
+    )]
+    fn insert(
+        &mut self,
+        macro_index: usize,
+        start_pc: u32,
+        params: &[u32],
+        report: TuringMmeExecReport,
+        reads: &[(u32, u32)],
+        writes: &[(u32, u32)],
+        methods: &[MmeEmittedMethod],
+    ) {
+        let needed = MEMO_HEADER_WORDS
+            .saturating_add(params.len())
+            .saturating_add(reads.len().saturating_mul(2))
+            .saturating_add(writes.len().saturating_mul(2))
+            .saturating_add(methods.len().saturating_mul(2));
+        if self.arena.len().saturating_add(needed) > MAX_MEMO_ARENA_WORDS {
+            self.clear();
+        }
+        let Ok(off) = u32::try_from(self.arena.len()) else {
+            return;
+        };
+        let key = hash_memo_key(start_pc, params);
+        let prev_off = self.buckets.get(&key).copied().unwrap_or(u32::MAX);
+        self.arena.reserve(needed);
+        self.arena.push(prev_off);
+        self.arena.push(start_pc);
+        self.arena.push(report.pc);
+        self.arena.push(u32::try_from(params.len()).unwrap_or(0));
+        self.arena
+            .push(u32::try_from(report.consumed_params).unwrap_or(0));
+        self.arena.push(report.steps_executed);
+        self.arena.push(u32::try_from(reads.len()).unwrap_or(0));
+        self.arena.push(u32::try_from(writes.len()).unwrap_or(0));
+        self.arena.push(u32::try_from(methods.len()).unwrap_or(0));
+        self.arena.extend_from_slice(params);
+        for &(idx, val) in reads {
+            self.arena.push(idx);
+            self.arena.push(val);
+        }
+        for &(idx, val) in writes {
+            self.arena.push(idx);
+            self.arena.push(val);
+        }
+        for m in methods {
+            self.arena.push(u32::from(m.method));
+            self.arena.push(m.arg);
+        }
+        self.buckets.insert(key, off);
+        if let Some(slot) = self.last_by_macro.get_mut(macro_index) {
+            *slot = off;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct TuringMmeMemoRecorder {
+    disabled: bool,
+    reads: Vec<(u32, u32)>,
+    writes: Vec<(u32, u32)>,
+}
+
+impl TuringMmeMemoRecorder {
+    #[inline]
+    fn reset(&mut self) {
+        self.disabled = false;
+        self.reads.clear();
+        self.writes.clear();
+    }
+
+    #[inline]
+    fn note_dram_read(&mut self, idx: u32, val: u32) {
+        if self.disabled {
+            return;
+        }
+        if self.writes.iter().any(|&(w, _)| w == idx) || self.reads.iter().any(|&(r, _)| r == idx) {
+            return;
+        }
+        if self.reads.len() >= MAX_MEMO_DRAM_READS {
+            self.disabled = true;
+            return;
+        }
+        self.reads.push((idx, val));
+    }
+
+    #[inline]
+    fn note_dram_write(&mut self, idx: u32, val: u32) {
+        if self.disabled {
+            return;
+        }
+        if let Some(slot) = self.writes.iter_mut().find(|(w, _)| *w == idx) {
+            slot.1 = val;
+            return;
+        }
+        if self.writes.len() >= MAX_MEMO_DRAM_WRITES {
+            self.disabled = true;
+            return;
+        }
+        self.writes.push((idx, val));
+    }
+}
+
 /// Pure Turing/Ampere MME64 interpreter owning per-engine persistent Data RAM (`0xC00` words),
 /// execution limits, and deterministic counters.
 #[derive(Debug, Clone, viberden_state::SaveState)]
@@ -994,6 +1290,10 @@ pub struct TuringMmeInterpreter {
     dma_fifo_scratch: Box<[u32]>,
     #[state(skip, reason = "room for work")]
     dma_raw_bytes_scratch: Vec<u8>,
+    #[state(skip, reason = "derived pure macro memoization cache")]
+    memo: TuringMacroMemo,
+    #[state(skip, reason = "room for work")]
+    memo_rec_scratch: TuringMmeMemoRecorder,
 }
 
 impl Default for TuringMmeInterpreter {
@@ -1005,6 +1305,8 @@ impl Default for TuringMmeInterpreter {
             dram_undo_scratch: Vec::new(),
             dma_fifo_scratch: vec![0_u32; TURING_MME_DMA_FIFO_WORDS].into_boxed_slice(),
             dma_raw_bytes_scratch: Vec::new(),
+            memo: TuringMacroMemo::default(),
+            memo_rec_scratch: TuringMmeMemoRecorder::default(),
         }
     }
 }
@@ -1020,6 +1322,8 @@ impl TuringMmeInterpreter {
             dram_undo_scratch: Vec::new(),
             dma_fifo_scratch: vec![0_u32; TURING_MME_DMA_FIFO_WORDS].into_boxed_slice(),
             dma_raw_bytes_scratch: Vec::new(),
+            memo: TuringMacroMemo::default(),
+            memo_rec_scratch: TuringMmeMemoRecorder::default(),
         })
     }
 
@@ -1088,6 +1392,7 @@ impl TuringMmeInterpreter {
             bus,
             out,
             true,
+            false,
         )
     }
 
@@ -1141,6 +1446,54 @@ impl TuringMmeInterpreter {
             });
         }
         let track_provisional = snap.macro_reads_state(macro_index);
+        let try_memo = !track_provisional && params.len() <= MAX_MEMO_PARAMS;
+        if try_memo {
+            self.memo.sync_snapshot(snap.snapshot_id);
+            if let Some((base, _)) =
+                self.memo
+                    .lookup(macro_index, start_pc, params, &self.dram, self.limits)
+                && let Some(report) = self.memo.replay(base, &mut self.dram, out)
+            {
+                self.counters.macros_executed = self.counters.macros_executed.saturating_add(1);
+                self.counters.steps_executed = self
+                    .counters
+                    .steps_executed
+                    .saturating_add(u64::from(report.steps_executed));
+                self.counters.methods_emitted = self
+                    .counters
+                    .methods_emitted
+                    .saturating_add(u64::try_from(report.methods_emitted).unwrap_or(u64::MAX));
+                return Ok(report);
+            }
+            let start_out = out.len();
+            self.memo_rec_scratch.reset();
+            let res = self.execute_at_pc_inner(
+                &snap.decoded,
+                start_pc,
+                params,
+                regs,
+                bus,
+                out,
+                false,
+                true,
+            );
+            if let Ok(report) = res
+                && !self.memo_rec_scratch.disabled
+                && report.methods_emitted <= MAX_MEMO_METHODS
+                && let Some(emitted_slice) = out.get(start_out..)
+            {
+                self.memo.insert(
+                    macro_index,
+                    start_pc,
+                    params,
+                    report,
+                    &self.memo_rec_scratch.reads,
+                    &self.memo_rec_scratch.writes,
+                    emitted_slice,
+                );
+            }
+            return res;
+        }
         self.execute_at_pc_inner(
             &snap.decoded,
             start_pc,
@@ -1149,6 +1502,7 @@ impl TuringMmeInterpreter {
             bus,
             out,
             track_provisional,
+            false,
         )
     }
 
@@ -1162,7 +1516,7 @@ impl TuringMmeInterpreter {
         bus: Option<&mut dyn GpuMemoryReader>,
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
-        self.execute_at_pc_inner(instructions, start_pc, params, regs, bus, out, true)
+        self.execute_at_pc_inner(instructions, start_pc, params, regs, bus, out, true, false)
     }
 
     #[expect(
@@ -1178,10 +1532,12 @@ impl TuringMmeInterpreter {
         bus: Option<&mut (dyn GpuMemoryReader + '_)>,
         out: &mut Vec<MmeEmittedMethod>,
         track_provisional: bool,
+        record_memo: bool,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
         let start_out_len = out.len();
         self.dram_undo_scratch.clear();
         let mut dma_reads_delta = 0_u64;
+        let memo_rec = record_memo.then_some(&mut self.memo_rec_scratch);
 
         let result = execute_program(
             instructions,
@@ -1197,6 +1553,7 @@ impl TuringMmeInterpreter {
             bus,
             out,
             track_provisional,
+            memo_rec,
         );
 
         match result {
@@ -1262,6 +1619,7 @@ fn execute_program<R: MmeRegisterFile>(
     mut bus: Option<&mut (dyn GpuMemoryReader + '_)>,
     out: &mut Vec<MmeEmittedMethod>,
     track_provisional: bool,
+    mut memo_rec: Option<&mut TuringMmeMemoRecorder>,
 ) -> Result<TuringMmeExecReport, TuringMmeError> {
     let mut gprs = [0_u32; TURING_MME_GPR_COUNT];
     let mut initialized = 0_u32;
@@ -1390,6 +1748,7 @@ fn execute_program<R: MmeRegisterFile>(
                     address_low,
                     regs,
                     &mut bus,
+                    memo_rec.as_deref_mut(),
                 )?;
                 if usize::from(dst_lane) > TURING_MME_GPR_COUNT {
                     return Err(TuringMmeError::InvalidDestinationRegister(dst_lane));
@@ -1447,6 +1806,7 @@ fn execute_program<R: MmeRegisterFile>(
                     address_low,
                     regs,
                     &mut bus,
+                    memo_rec.as_deref_mut(),
                 )?;
                 if usize::from(dst_lane) > TURING_MME_GPR_COUNT {
                     return Err(TuringMmeError::InvalidDestinationRegister(dst_lane));
@@ -1491,6 +1851,7 @@ fn execute_program<R: MmeRegisterFile>(
                         track_provisional,
                         regs,
                         out,
+                        memo_rec.as_deref_mut(),
                     )?;
                 }
             }
@@ -1514,6 +1875,7 @@ fn execute_program<R: MmeRegisterFile>(
                         track_provisional,
                         regs,
                         out,
+                        memo_rec.as_deref_mut(),
                     )?;
                 }
             }
@@ -1577,6 +1939,7 @@ fn exec_alu_op<R: MmeRegisterFile>(
     address_low: u32,
     regs: &mut R,
     bus: &mut Option<&mut (dyn GpuMemoryReader + '_)>,
+    memo_rec: Option<&mut TuringMmeMemoRecorder>,
 ) -> Result<u32, TuringMmeError> {
     let value = match op_lane {
         0 => {
@@ -1607,6 +1970,9 @@ fn exec_alu_op<R: MmeRegisterFile>(
         }
         5 => *carry,
         7 => {
+            if let Some(rec) = memo_rec {
+                rec.disabled = true;
+            }
             if x != 0x1000 || y != 1 {
                 return Err(TuringMmeError::UnsupportedExtendedOp { x, y });
             }
@@ -1674,6 +2040,9 @@ fn exec_alu_op<R: MmeRegisterFile>(
             }
         }
         22 => {
+            if let Some(rec) = memo_rec {
+                rec.disabled = true;
+            }
             let [b0, b1, _, _] = x.wrapping_add(y).to_le_bytes();
             let method = u16::from_le_bytes([b0, b1]);
             if !regs.is_known(method) {
@@ -1722,6 +2091,9 @@ fn exec_alu_op<R: MmeRegisterFile>(
                     is_write: false,
                 });
             };
+            if let Some(rec) = memo_rec {
+                rec.note_dram_read(x, word);
+            }
             word
         }
         31 => {
@@ -1732,6 +2104,9 @@ fn exec_alu_op<R: MmeRegisterFile>(
                     is_write: true,
                 });
             };
+            if let Some(rec) = memo_rec {
+                rec.note_dram_write(x, y);
+            }
             dram_undo.push((idx, *slot));
             *slot = y;
             0
@@ -1762,13 +2137,27 @@ fn emit_mme64_value<R: MmeRegisterFile>(
     track_provisional: bool,
     regs: &mut R,
     out: &mut Vec<MmeEmittedMethod>,
+    memo_rec: Option<&mut TuringMmeMemoRecorder>,
 ) -> Result<(), TuringMmeError> {
     let [m0, m1, _, _] = (*method).to_le_bytes();
     let method_u16 = u16::from_le_bytes([m0, m1]);
     match method_u16 {
-        MME64_DMA_ADDR_HIGH => *address_high = value & 0xFF,
-        MME64_DMA_ADDR_LOW => *address_low = value,
+        MME64_DMA_ADDR_HIGH => {
+            if let Some(rec) = memo_rec {
+                rec.disabled = true;
+            }
+            *address_high = value & 0xFF;
+        }
+        MME64_DMA_ADDR_LOW => {
+            if let Some(rec) = memo_rec {
+                rec.disabled = true;
+            }
+            *address_low = value;
+        }
         MME64_DMA_COUNT => {
+            if let Some(rec) = memo_rec {
+                rec.disabled = true;
+            }
             let cnt = usize::try_from(value)
                 .map_err(|_| TuringMmeError::FifoDmaLengthOutOfBounds(value))?;
             if cnt > TURING_MME_DMA_FIFO_WORDS {

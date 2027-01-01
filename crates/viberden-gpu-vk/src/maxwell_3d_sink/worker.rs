@@ -1037,6 +1037,8 @@ pub(super) struct ResidentClearAsyncMsg {
     pub(super) target: ActiveSessionKey,
     pub(super) color: Option<Box<WorkerResidentClearColorReq>>,
     pub(super) zeta: Option<Box<WorkerResidentClearZetaReq>>,
+    #[expect(clippy::vec_box, reason = "fused trim requests keep the common empty Vec at 0 heap bytes")]
+    pub(super) trims: Vec<Box<crate::maxwell_3d::TrimAndCreateSurfaceReq>>,
     pub(super) optimistic_sync: Option<OptimisticSurfaceSync>,
 }
 
@@ -1100,6 +1102,7 @@ pub(super) struct FillResidentSsboMsg {
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
     pub(super) early_copies: Vec<EarlyCopy>,
     pub(super) discard_surfaces: Vec<u64>,
+    pub(super) optimistic_sync: Option<OptimisticSurfaceSync>,
 }
 
 pub(super) struct CopyResidentSsboMsg {
@@ -3837,11 +3840,8 @@ impl WorkerState {
             None => crate::maxwell_3d::ForgottenLeftovers::default(),
         };
         if !forgotten.is_empty() {
-            self.mirror_epoch.fetch_add(1, Ordering::Release);
-            if !forgotten.trimmed.is_empty() {
-                self.topology_epoch.fetch_add(1, Ordering::Release);
-            }
-            self.land_epoch.fetch_add(1, Ordering::Release);
+            self.dirty_surfaces
+                .publish_sync_mirror_forget(forgotten.clone());
             self.publish_dirty_surfaces();
         }
         forgotten
@@ -4616,14 +4616,38 @@ impl WorkerState {
                     target,
                     color,
                     zeta,
+                    trims,
                     optimistic_sync,
                 } = *b;
                 let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
-                let res =
-                    self.handle_resident_clear(&target, color.as_deref(), zeta.as_deref(), false);
+                let mut trim_err = None;
+                if !trims.is_empty() {
+                    match self.ensure_session_resident(&target) {
+                        Ok(session) => {
+                            for trim_req in &trims {
+                                if let Err(err) =
+                                    session.resident_trim_and_create_surface(trim_req)
+                                {
+                                    trim_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(err) => trim_err = Some(err),
+                    }
+                }
+                let res = match trim_err {
+                    Some(err) => Err(err),
+                    None => self.handle_resident_clear(
+                        &target,
+                        color.as_deref(),
+                        zeta.as_deref(),
+                        false,
+                    ),
+                };
                 let is_err = res.is_err();
                 if let Err(err) = res {
                     self.async_error.record(|| err.to_string());
@@ -4969,8 +4993,10 @@ impl WorkerState {
                     ssbo_updates,
                     early_copies,
                     discard_surfaces,
+                    optimistic_sync,
                 } = *b;
                 let had_discard = !discard_surfaces.is_empty();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     if !discard_surfaces.is_empty() {
                         session.discard_resident_surfaces(&discard_surfaces)?;
@@ -4986,9 +5012,22 @@ impl WorkerState {
                 });
                 self.ack_applied_overlay_patches();
                 if had_discard {
-                    self.mirror_epoch.fetch_add(1, Ordering::Release);
-                    self.topology_epoch.fetch_add(1, Ordering::Release);
-                    self.land_epoch.fetch_add(1, Ordering::Release);
+                    let session_recreated =
+                        self.mirror_epoch.load(Ordering::Relaxed) != before_epoch;
+                    let optimistic_matched = optimistic_sync.is_some_and(|sync| {
+                        res.is_ok()
+                            && !session_recreated
+                            && self.session.as_ref().is_some_and(|s| {
+                                let tbl = s.resident_surfaces();
+                                tbl.len() == sync.expected_surface_count
+                                    && tbl.dirty_count() == sync.expected_dirty_count
+                            })
+                    });
+                    if !optimistic_matched {
+                        self.mirror_epoch.fetch_add(1, Ordering::Release);
+                        self.topology_epoch.fetch_add(1, Ordering::Release);
+                        self.land_epoch.fetch_add(1, Ordering::Release);
+                    }
                     self.publish_dirty_surfaces();
                 }
                 self.note_async_error(res);

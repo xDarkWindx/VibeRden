@@ -1370,6 +1370,52 @@ impl VkMaxwell3dLandHandle {
     }
 
     /// Attempts to forget dirty leftover/partial surfaces overlapping `phys_ranges` without
+    /// draining `ImageStage`: invokes `blocking_op(extent)` to check whether any queued
+    /// `ImageStage` write overlaps the full owned extent of matched leftovers. Returns
+    /// `Ok((forgotten, op_opt))` on success, `Err(Some(op_seq))` when blocked by a specific
+    /// queued op `op_seq`, or `Err(None)` when an unsent leftover pre-mark overlaps `phys_ranges`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns prepared forget result or optional blocking op sequence"
+    )]
+    pub fn try_prepare_in_order_forget_leftovers_or_wait<F>(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        blocking_op: F,
+    ) -> Result<
+        (
+            crate::maxwell_3d::ForgottenLeftovers,
+            Option<super::data_image_split::ImageOp>,
+        ),
+        Option<u64>,
+    >
+    where
+        F: FnOnce(&[(u64, u64)]) -> Option<u64>,
+    {
+        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps_leftovers(phys_ranges) {
+            return Ok((crate::maxwell_3d::ForgottenLeftovers::default(), None));
+        }
+        let (forget_seq, target_ids, forgotten) = self
+            .dirty_surfaces
+            .try_forget_leftovers_in_order_or_wait(phys_ranges, blocking_op)?;
+        if forgotten.is_empty() || forget_seq == 0 {
+            return Ok((forgotten, None));
+        }
+        self.perf
+            .forgotten_leftovers
+            .fetch_add(forgotten.total_count(), Ordering::Relaxed);
+        let op = super::data_image_split::ImageOp::forget_leftovers(
+            super::worker::ForgetLeftoversAsyncMsg {
+                forget_seq,
+                target_ids,
+                phys_ranges: phys_ranges.to_vec(),
+                expected: forgotten.clone(),
+            },
+        );
+        Ok((forgotten, Some(op)))
+    }
+
+    /// Attempts to forget dirty leftover/partial surfaces overlapping `phys_ranges` without
     /// draining `ImageStage`: verifies via `extent_safe` that no queued `ImageStage` write
     /// overlaps the full owned extent of any matched leftover, updates `DirtySurfaceIndex`, and
     /// returns an in-order [`super::data_image_split::ImageOp`] for the caller to enqueue behind
@@ -1386,27 +1432,10 @@ impl VkMaxwell3dLandHandle {
     where
         F: FnOnce(&[(u64, u64)]) -> bool,
     {
-        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps_leftovers(phys_ranges) {
-            return Some((crate::maxwell_3d::ForgottenLeftovers::default(), None));
-        }
-        let (forget_seq, target_ids, forgotten) = self
-            .dirty_surfaces
-            .try_forget_leftovers_in_order(phys_ranges, extent_safe)?;
-        if forgotten.is_empty() || forget_seq == 0 {
-            return Some((forgotten, None));
-        }
-        self.perf
-            .forgotten_leftovers
-            .fetch_add(forgotten.total_count(), Ordering::Relaxed);
-        let op = super::data_image_split::ImageOp::forget_leftovers(
-            super::worker::ForgetLeftoversAsyncMsg {
-                forget_seq,
-                target_ids,
-                phys_ranges: phys_ranges.to_vec(),
-                expected: forgotten.clone(),
-            },
-        );
-        Some((forgotten, Some(op)))
+        self.try_prepare_in_order_forget_leftovers_or_wait(phys_ranges, |extent| {
+            if extent_safe(extent) { None } else { Some(0) }
+        })
+        .ok()
     }
 
     /// With `image_to_buffer=forget`, ends what the leftovers (and trimmed partial surfaces) on

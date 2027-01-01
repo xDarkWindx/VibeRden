@@ -580,6 +580,7 @@ impl VkMaxwell3dSink {
                     ssbo_updates,
                     early_copies,
                     discard_surfaces: discard_ids,
+                    optimistic_sync: None,
                 },
             )))?;
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
@@ -1036,41 +1037,47 @@ impl ImageStage {
             self.commit_landed_ssbos(landed, bus)?;
         }
         Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_SSBO_LAND_NS, t_sland);
+        let force_flush = self.config.residency_mode == GpuResidencyMode::Verify;
         let t_pl = self.perf.start_timer();
-        let superseded_image_ids = match (pre_color_key.as_ref(), pre_zeta_key.as_ref()) {
-            (Some(c), Some(z)) => {
-                self.pre_land_for_resident_keys(
+        self.defer_clear_trims_active = !force_flush;
+        let pl_res = match (pre_color_key.as_ref(), pre_zeta_key.as_ref()) {
+            (Some(c), Some(z)) => self
+                .pre_land_for_resident_keys(
                     &[c.next(is_full_rect), z.next(full_zeta_clear)],
                     &mut snapshots,
                     &target,
                     &mut work_seqs,
                     bus,
-                )?
-                .superseded
-            }
-            (Some(c), None) => {
-                self.pre_land_for_resident_keys(
+                )
+                .map(|p| p.superseded),
+            (Some(c), None) => self
+                .pre_land_for_resident_keys(
                     &[c.next(is_full_rect)],
                     &mut snapshots,
                     &target,
                     &mut work_seqs,
                     bus,
-                )?
-                .superseded
-            }
-            (None, Some(z)) => {
-                self.pre_land_for_resident_keys(
+                )
+                .map(|p| p.superseded),
+            (None, Some(z)) => self
+                .pre_land_for_resident_keys(
                     &[z.next(full_zeta_clear)],
                     &mut snapshots,
                     &target,
                     &mut work_seqs,
                     bus,
-                )?
-                .superseded
-            }
-            (None, None) => {
-                self.pre_land_for_resident_keys(&[], &mut snapshots, &target, &mut work_seqs, bus)?
-                    .superseded
+                )
+                .map(|p| p.superseded),
+            (None, None) => self
+                .pre_land_for_resident_keys(&[], &mut snapshots, &target, &mut work_seqs, bus)
+                .map(|p| p.superseded),
+        };
+        self.defer_clear_trims_active = false;
+        let superseded_image_ids = match pl_res {
+            Ok(ids) => ids,
+            Err(err) => {
+                let _ = self.flush_deferred_clear_trims(bus);
+                return Err(err);
             }
         };
         Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_PLAND_NS, t_pl);
@@ -1124,6 +1131,7 @@ impl ImageStage {
                         // GPU; skip `arm_ro_gpu_range` so covered dirty aliases are not landed.
                         None
                     } else {
+                        self.flush_deferred_clear_trims(bus)?;
                         (region_write_epoch, page_stamps) =
                             watch_before_read(&[(rt.address, ByteLen::new(footprint))], bus);
                         Some(read_rt_pixels_from_bus_gob_swap(
@@ -1190,6 +1198,7 @@ impl ImageStage {
                     // dirty on GPU; skip `arm_ro_gpu_range` so covered dirty aliases are not landed.
                     (None, None)
                 } else {
+                    self.flush_deferred_clear_trims(bus)?;
                     (region_write_epoch, page_stamps) =
                         watch_before_read(&[(zeta.address, ByteLen::new(footprint))], bus);
                     let (zeta_fmt, raw_zeta, _) = read_zeta_raw_with_swizzled_gob_swap(
@@ -1224,7 +1233,6 @@ impl ImageStage {
         let color_rows = color_req.as_ref().map(|c| c.key.rows());
         let zeta_rows = zeta_req.as_ref().map(|z| z.key.rows());
 
-        let force_flush = self.config.residency_mode == GpuResidencyMode::Verify;
         let surfaces = self.mirror.surfaces(&snapshots);
         let color_already_dirty = color_req
             .as_ref()
@@ -1241,7 +1249,7 @@ impl ImageStage {
             }
         }
         let t_mw = self.perf.start_timer();
-        self.mark_written_again(
+        if let Err(err) = self.mark_written_again(
             color_req
                 .iter()
                 .map(|color| &color.key)
@@ -1249,7 +1257,10 @@ impl ImageStage {
             &snapshots,
             &mut work_seqs,
             bus,
-        )?;
+        ) {
+            let _ = self.flush_deferred_clear_trims(bus);
+            return Err(err);
+        }
         Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_MARK_NS, t_mw);
         if !force_flush
             && color_already_dirty
@@ -1257,15 +1268,38 @@ impl ImageStage {
             && superseded_image_ids.is_empty()
         {
             CLEAR_DIAG_ALREADY_DIRTY.fetch_add(1, Ordering::Relaxed);
-            self.check_async_error()?;
-            self.send_async_worker_msg(WorkerMsg::ResidentClearAsync(Box::new(
+            if let Err(err) = self.check_async_error() {
+                let _ = self.flush_deferred_clear_trims(bus);
+                return Err(err);
+            }
+            let fused_trims = std::mem::take(&mut self.deferred_clear_trims);
+            let optimistic_sync = fused_trims.last().map(|t| t.sync);
+            let mut trim_meta: Vec<(u64, u64, bool)> = Vec::with_capacity(fused_trims.len());
+            let mut trim_reqs: Vec<Box<crate::maxwell_3d::TrimAndCreateSurfaceReq>> =
+                Vec::with_capacity(fused_trims.len());
+            for t in fused_trims {
+                trim_meta.push((t.image_id, t.sync.pre_mark_seq, t.has_trimmed_pre_mark));
+                trim_reqs.push(t.req);
+            }
+            if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync(Box::new(
                 super::worker::ResidentClearAsyncMsg {
                     target,
                     color: color_req,
                     zeta: zeta_req,
-                    optimistic_sync: None,
+                    trims: trim_reqs,
+                    optimistic_sync,
                 },
-            )))?;
+            ))) {
+                for (img_id, pre_seq, _) in trim_meta {
+                    self.give_up_hand_over(&[img_id], pre_seq, bus);
+                }
+                return Err(err);
+            }
+            for (_, pre_seq, has_trimmed) in trim_meta {
+                if has_trimmed {
+                    self.dirty_surfaces.mark_leftover_pre_mark_sent(pre_seq);
+                }
+            }
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             if let Some(ref mut heap) = self.cached_bindless_heap {
                 if let Some(ref phys) = color_phys {
@@ -1449,6 +1483,7 @@ impl ImageStage {
                 &mut work_seqs,
                 bus,
             ) {
+                let _ = self.flush_deferred_clear_trims(bus);
                 self.dirty_surfaces.cancel_pre_mark(pre_seq);
                 self.cached_mirror_epoch = 0;
                 return Err(err);
@@ -1460,11 +1495,20 @@ impl ImageStage {
             drop(snapshots);
             let (expected_surface_count, expected_dirty_count) = self
                 .apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
+            let fused_trims = std::mem::take(&mut self.deferred_clear_trims);
+            let mut trim_meta: Vec<(u64, u64, bool)> = Vec::with_capacity(fused_trims.len());
+            let mut trim_reqs: Vec<Box<crate::maxwell_3d::TrimAndCreateSurfaceReq>> =
+                Vec::with_capacity(fused_trims.len());
+            for t in fused_trims {
+                trim_meta.push((t.image_id, t.sync.pre_mark_seq, t.has_trimmed_pre_mark));
+                trim_reqs.push(t.req);
+            }
             if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync(Box::new(
                 super::worker::ResidentClearAsyncMsg {
                     target,
                     color: color_req,
                     zeta: zeta_req,
+                    trims: trim_reqs,
                     optimistic_sync: Some(OptimisticSurfaceSync {
                         pre_mark_seq: pre_seq,
                         expected_surface_count,
@@ -1472,9 +1516,17 @@ impl ImageStage {
                     }),
                 },
             ))) {
+                for (img_id, t_seq, _) in trim_meta {
+                    self.give_up_hand_over(&[img_id], t_seq, bus);
+                }
                 self.dirty_surfaces.cancel_pre_mark(pre_seq);
                 self.cached_mirror_epoch = 0;
                 return Err(err);
+            }
+            for (_, t_seq, has_trimmed) in trim_meta {
+                if has_trimmed {
+                    self.dirty_surfaces.mark_leftover_pre_mark_sent(t_seq);
+                }
             }
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             if let Some(ref mut heap) = self.cached_bindless_heap {
@@ -1488,6 +1540,7 @@ impl ImageStage {
             Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
             return Ok(());
         }
+        self.flush_deferred_clear_trims(bus)?;
         if !superseded_image_ids.is_empty() {
             self.cached_mirror_epoch = 0;
         }

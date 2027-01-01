@@ -645,6 +645,8 @@ impl VkMaxwell3dSink {
             cached_land_handle,
             list_slots,
             selected_zpass_counter: None,
+            defer_clear_trims_active: false,
+            deferred_clear_trims: Vec::new(),
         };
         let mut sink = Self { data, image };
         if has_window_present {

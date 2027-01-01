@@ -2537,18 +2537,45 @@ impl SplitImageStage {
         ssbo_updates: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
         early_copies: Vec<EarlyCopy>,
     ) -> Result<(), GpuExecError> {
+        self.image.sync_mirror_forgets();
         let mut discard_surfaces = Vec::new();
         for snap in self.image.mirror.list().iter() {
             if crate::resident_surfaces::ranges_overlap(&snap.key.phys_ranges, &phys_ranges) {
                 self.image.clear_only_surface_ids.remove(&snap.image_id);
+                self.image.validated_clean_surfaces.remove(&snap.image_id);
                 if !discard_surfaces.contains(&snap.image_id) {
                     discard_surfaces.push(snap.image_id);
                 }
             }
         }
-        if !discard_surfaces.is_empty() {
-            self.image.cached_mirror_epoch = 0;
-        }
+        let optimistic_sync = if !discard_surfaces.is_empty()
+            && self.image.cached_mirror_epoch != 0
+            && self.image.mirror_epoch.load(Ordering::Acquire) == self.image.cached_mirror_epoch
+        {
+            let (expected_surface_count, expected_dirty_count) = self
+                .image
+                .apply_optimistic_surface_updates(Vec::new(), &discard_surfaces, false);
+            let old_land = self.image.listed.land;
+            self.image.land_epoch.fetch_add(1, Ordering::Release);
+            self.image.listed.land = self.image.listed.land.wrapping_add(1);
+            if self.image.last_pre_land_land_epoch == old_land && old_land != 0 {
+                self.image.last_pre_land_land_epoch = self.image.listed.land;
+            } else {
+                self.image.last_pre_land_land_epoch = 0;
+                self.image.pre_land_under_budget = false;
+                self.image.pre_land_clean_keys.clear();
+            }
+            Some(super::worker::OptimisticSurfaceSync {
+                pre_mark_seq: 0,
+                expected_surface_count,
+                expected_dirty_count,
+            })
+        } else {
+            if !discard_surfaces.is_empty() {
+                self.image.cached_mirror_epoch = 0;
+            }
+            None
+        };
         self.image.check_async_error()?;
         self.image
             .send_async_worker_msg(WorkerMsg::FillResidentSsbo(Box::new(
@@ -2561,6 +2588,7 @@ impl SplitImageStage {
                     ssbo_updates,
                     early_copies,
                     discard_surfaces,
+                    optimistic_sync,
                 },
             )))?;
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);

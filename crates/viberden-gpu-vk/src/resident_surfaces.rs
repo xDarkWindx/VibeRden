@@ -102,7 +102,7 @@ use crate::VkBackendError as E;
 use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
-use crate::resources::{VkMemAlloc, dev_handles, free_mem_alloc};
+use crate::resources::{VkMemAlloc, dev_handles};
 
 type Res<T> = Result<T, E>;
 
@@ -2062,10 +2062,11 @@ impl ResidentSurfaceEntry {
     }
 
     /// Destroys all cached `VkImageView`s, the `VkImage`, and releases its `VkMemAlloc`.
-    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
-        let Ok((h, dev)) = dev_handles(ctx) else {
-            return;
-        };
+    pub(crate) fn destroy_raw(
+        self,
+        dev: &ash::Device,
+        pool: &std::sync::Mutex<crate::resources::VkMemoryPool>,
+    ) {
         for (_, view) in self.views {
             // SAFETY: Device is idle / no GPU work references `view`.
             unsafe { dev.destroy_image_view(view, None) };
@@ -2075,8 +2076,16 @@ impl ResidentSurfaceEntry {
             unsafe { dev.destroy_image(self.image, None) };
         }
         if let Some(alloc) = self.memory {
-            free_mem_alloc(h, dev, alloc);
+            crate::resources::free_mem_alloc_raw(dev, pool, alloc);
         }
+    }
+
+    /// Destroys all cached `VkImageView`s, the `VkImage`, and releases its `VkMemAlloc`.
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        let Ok((h, dev)) = dev_handles(ctx) else {
+            return;
+        };
+        self.destroy_raw(dev, &h.memory_pool);
     }
 }
 

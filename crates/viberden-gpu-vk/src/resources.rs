@@ -257,6 +257,11 @@ pub(crate) struct VkMemAlloc {
     slab_id: Option<u32>,
 }
 
+// SAFETY: `VkMemAlloc` is uniquely owned; `mapped_ptr` points into a persistent Vulkan device
+// memory mapping whose lifetime is bounded by `VkDeviceMemory`/`VkMemoryPool` and is never
+// dereferenced concurrently once moved to a teardown thread after GPU completion.
+unsafe impl Send for VkMemAlloc {}
+
 struct SlabBlock {
     id: u32,
     memory: vk::DeviceMemory,
@@ -524,32 +529,21 @@ impl VkMemoryPool {
         })
     }
 
-    fn free_slab_alloc(&mut self, dev: &ash::Device, alloc: &VkMemAlloc, slab_id: u32) {
-        let Some(blocks) =
+    fn free_slab_alloc(&mut self, alloc: &VkMemAlloc, slab_id: u32) -> Option<(vk::DeviceMemory, bool)> {
+        let blocks =
             self.buckets
-                .get_mut(&(alloc.mem_type, alloc.pool_kind, alloc.size_class))
-        else {
-            return;
-        };
-        let Some(pos) = blocks.iter().position(|b| b.id == slab_id) else {
-            return;
-        };
-        let Some(block) = blocks.get_mut(pos) else {
-            return;
-        };
+                .get_mut(&(alloc.mem_type, alloc.pool_kind, alloc.size_class))?;
+        let pos = blocks.iter().position(|b| b.id == slab_id)?;
+        let block = blocks.get_mut(pos)?;
         block.free_span(alloc.offset, alloc.size);
         if block.live_allocs == 0 {
             let empty_count = blocks.iter().filter(|b| b.live_allocs == 0).count();
             if empty_count > MAX_EMPTY_SLABS_PER_BUCKET {
                 let removed = blocks.swap_remove(pos);
-                if removed.mapped_base.is_some() {
-                    // SAFETY: `live_allocs == 0`, so no GPU or host references remain in this slab.
-                    unsafe { dev.unmap_memory(removed.memory) };
-                }
-                // SAFETY: `live_allocs == 0`, all child objects in this slab were already destroyed.
-                unsafe { dev.free_memory(removed.memory, None) };
+                return Some((removed.memory, removed.mapped_base.is_some()));
             }
         }
+        None
     }
 }
 
@@ -723,10 +717,24 @@ fn alloc_pooled_mem_kind(
     clippy::needless_pass_by_value,
     reason = "takes the allocation so that nothing can use it after the free"
 )]
-pub(crate) fn free_mem_alloc(h: &VkContextHandles, dev: &ash::Device, alloc: VkMemAlloc) {
+pub(crate) fn free_mem_alloc_raw(
+    dev: &ash::Device,
+    pool: &std::sync::Mutex<VkMemoryPool>,
+    alloc: VkMemAlloc,
+) {
     if let Some(slab_id) = alloc.slab_id {
-        let mut pool = h.memory_pool.lock().unwrap_or_else(PoisonError::into_inner);
-        pool.free_slab_alloc(dev, &alloc, slab_id);
+        let detached = {
+            let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.free_slab_alloc(&alloc, slab_id)
+        };
+        if let Some((memory, mapped)) = detached {
+            if mapped {
+                // SAFETY: `live_allocs == 0`, so no GPU or host references remain in this slab.
+                unsafe { dev.unmap_memory(memory) };
+            }
+            // SAFETY: `live_allocs == 0`, all child objects in this slab were already destroyed.
+            unsafe { dev.free_memory(memory, None) };
+        }
     } else {
         if alloc.mapped_ptr.is_some() {
             // SAFETY: Dedicated allocation was persistently mapped and has no live GPU/host users.
@@ -737,6 +745,14 @@ pub(crate) fn free_mem_alloc(h: &VkContextHandles, dev: &ash::Device, alloc: VkM
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "takes the allocation so that nothing can use it after the free"
+)]
+pub(crate) fn free_mem_alloc(h: &VkContextHandles, dev: &ash::Device, alloc: VkMemAlloc) {
+    free_mem_alloc_raw(dev, &h.memory_pool, alloc);
+}
+
 /// Device buffer paired with its pooled/dedicated `VkMemAlloc` and optional persistent host mapping.
 pub(crate) struct VkBufferEntry {
     pub(crate) buffer: vk::Buffer,
@@ -745,6 +761,10 @@ pub(crate) struct VkBufferEntry {
     host_coherent: bool,
     mapped_ptr: Option<ptr::NonNull<u8>>,
 }
+
+// SAFETY: `VkBufferEntry` is uniquely owned; `mapped_ptr` points into `self.alloc`'s persistent
+// Vulkan mapping and is only accessed via `&self`/`&mut self` or released during teardown.
+unsafe impl Send for VkBufferEntry {}
 
 impl VkBufferEntry {
     pub(crate) fn create_with_preferred(
@@ -951,11 +971,19 @@ impl VkBufferEntry {
         Ok(unsafe { std::slice::from_raw_parts(base.as_ptr(), len) })
     }
 
+    pub(crate) fn destroy_raw(
+        self,
+        dev: &ash::Device,
+        pool: &std::sync::Mutex<VkMemoryPool>,
+    ) {
+        // SAFETY: Caller ensures GPU work referencing `self.buffer` has completed.
+        unsafe { dev.destroy_buffer(self.buffer, None) };
+        free_mem_alloc_raw(dev, pool, self.alloc);
+    }
+
     pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
         if let Ok((h, dev)) = dev_handles(ctx) {
-            // SAFETY: Caller ensures GPU work referencing `self.buffer` has completed.
-            unsafe { dev.destroy_buffer(self.buffer, None) };
-            free_mem_alloc(h, dev, self.alloc);
+            self.destroy_raw(dev, &h.memory_pool);
         }
     }
 }

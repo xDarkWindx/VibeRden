@@ -15,6 +15,7 @@ mod cpu_copies;
 mod descriptors;
 mod formats;
 mod fused_draw;
+pub(crate) use fused_draw::DeferredVkDestroyBatch;
 mod hand_over;
 mod heap_images;
 mod limits;
@@ -655,6 +656,17 @@ type MipChainCacheKey = (
 /// Physical memory, layout and depth format of a converted level.
 type LevelBytesKey = (Arc<[(u64, u64)]>, ResidentSurfaceLayout, Option<u32>);
 
+/// Hook allowing `Maxwell3dVkSession::recycle_transient` to offload retired Vulkan object
+/// destruction to `viberden-vk-drop` while guaranteeing a strict flush barrier before teardown.
+pub(crate) struct DeferredVkDestroyHook {
+    pub(crate) try_send: Box<
+        dyn Fn(
+            Box<fused_draw::DeferredVkDestroyBatch>,
+        ) -> Result<(), Box<fused_draw::DeferredVkDestroyBatch>>,
+    >,
+    pub(crate) flush: Box<dyn Fn()>,
+}
+
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     swapchain: Option<WindowSwapchainCore>,
@@ -837,6 +849,7 @@ pub struct Maxwell3dVkSession {
     blend_constants: [f32; 4],
     depth_bias: DepthBiasParams,
     perf: Arc<Vk3dPerfAtomics>,
+    deferred_vk_destroy: Option<DeferredVkDestroyHook>,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -1145,12 +1158,17 @@ impl Maxwell3dVkSession {
             blend_constants: [0.0; 4],
             depth_bias: DepthBiasParams::default(),
             perf: Arc::new(Vk3dPerfAtomics::default()),
+            deferred_vk_destroy: None,
             _not_send_or_sync: PhantomData,
         })
     }
 
     pub(crate) fn set_perf_atomics(&mut self, perf: Arc<Vk3dPerfAtomics>) {
         self.perf = perf;
+    }
+
+    pub(crate) fn set_deferred_vk_destroy(&mut self, hook: Option<DeferredVkDestroyHook>) {
+        self.deferred_vk_destroy = hook;
     }
 
     pub(crate) fn set_shared_image_id(&mut self, shared: Arc<AtomicU64>) {
@@ -1386,8 +1404,14 @@ impl Maxwell3dVkSession {
     }
 
     fn destroy_child_handles(&mut self) -> WaitOutcome {
+        let deferred_vk_destroy = self.deferred_vk_destroy.take();
         self.shaders_ahead = None;
         let _ = self.flush_pending_batch();
+        // Drain all deferred Vulkan handle destructions BEFORE touching `VkMemoryPool` or
+        // `VkDevice`, so `viberden-vk-drop` holds zero references to device handles on teardown.
+        if let Some(hook) = deferred_vk_destroy {
+            (hook.flush)();
+        }
         // Strictly join all background compile workers BEFORE touching any Vulkan handles.
         self.pool.shutdown_workers();
         self.pipeline_cache_saver.wait();

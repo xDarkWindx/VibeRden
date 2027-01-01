@@ -1724,6 +1724,8 @@ enum WorkerDropBatch {
     #[expect(clippy::vec_box, reason = "the boxes themselves are recycled")]
     ComputeReqs(Vec<Box<ResidentComputeReq>>),
     ClearReqs(Vec<DroppedClearReqs>),
+    VkDestroy(Box<crate::maxwell_3d::DeferredVkDestroyBatch>),
+    Flush(SyncSender<()>),
 }
 
 /// Background thread off-loading `Arc` drops, `ResidentSurfaceKey`/`ResidentTexBinding` clears,
@@ -1770,6 +1772,12 @@ impl WorkerDropHandle {
                         WorkerDropBatch::ClearReqs(clears) => {
                             drop(clears);
                         }
+                        WorkerDropBatch::VkDestroy(batch) => {
+                            batch.destroy();
+                        }
+                        WorkerDropBatch::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
                     }
                 }
             })
@@ -1789,6 +1797,30 @@ impl WorkerDropHandle {
         } else {
             Err(batch)
         }
+    }
+
+    fn make_vk_destroy_hook(&self) -> Option<crate::maxwell_3d::DeferredVkDestroyHook> {
+        let tx = self.tx.as_ref()?.clone();
+        let flush_tx = tx.clone();
+        Some(crate::maxwell_3d::DeferredVkDestroyHook {
+            try_send: Box::new(move |batch| {
+                tx.try_send(WorkerDropBatch::VkDestroy(batch)).map_err(|e| {
+                    let b = match e {
+                        mpsc::TrySendError::Full(b) | mpsc::TrySendError::Disconnected(b) => b,
+                    };
+                    match b {
+                        WorkerDropBatch::VkDestroy(batch) => batch,
+                        _ => unreachable!(),
+                    }
+                })
+            }),
+            flush: Box::new(move || {
+                let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                if flush_tx.send(WorkerDropBatch::Flush(ack_tx)).is_ok() {
+                    let _ = ack_rx.recv();
+                }
+            }),
+        })
     }
 
     fn shutdown(&mut self) {
@@ -2583,6 +2615,11 @@ impl WorkerState {
             }
             session.set_perf_atomics(Arc::clone(&self.perf));
             session.set_shared_image_id(Arc::clone(&self.shared_next_image_id));
+            session.set_deferred_vk_destroy(
+                self.drop_worker
+                    .as_ref()
+                    .and_then(WorkerDropHandle::make_vk_destroy_hook),
+            );
             if let Some(wp) = self.config.window_present.as_ref() {
                 session.attach_window_swapchain(wp.hwnd, wp.display)?;
             }

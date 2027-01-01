@@ -2022,15 +2022,23 @@ impl ResidentTextureImage {
         Ok(view)
     }
 
+    pub(crate) fn destroy_raw(
+        self,
+        dev: &ash::Device,
+        pool: &std::sync::Mutex<crate::resources::VkMemoryPool>,
+    ) {
+        for (_, view) in self.views {
+            // SAFETY: Caller ensures GPU work referencing `view` has completed.
+            unsafe { dev.destroy_image_view(view, None) };
+        }
+        // SAFETY: All views are destroyed and no GPU work references `self.image`.
+        unsafe { dev.destroy_image(self.image, None) };
+        crate::resources::free_mem_alloc_raw(dev, pool, self.alloc);
+    }
+
     pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
         if let Ok((h, dev)) = dev_handles(ctx) {
-            for (_, view) in self.views {
-                // SAFETY: Caller ensures GPU work referencing `view` has completed.
-                unsafe { dev.destroy_image_view(view, None) };
-            }
-            // SAFETY: All views are destroyed and no GPU work references `self.image`.
-            unsafe { dev.destroy_image(self.image, None) };
-            crate::resources::free_mem_alloc(h, dev, self.alloc);
+            self.destroy_raw(dev, &h.memory_pool);
         }
     }
 }

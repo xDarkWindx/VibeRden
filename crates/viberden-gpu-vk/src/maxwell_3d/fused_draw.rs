@@ -1,7 +1,7 @@
 //! Exact draw path, one submission per draw.
 
 use std::ops::BitOr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use ash::vk::{
@@ -55,6 +55,102 @@ use crate::maxwell_3d_state::{
 use crate::resident_surfaces::{FxHashSet, ResidentSurfaceEntry};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::{VkBackendError as E, VkHeadlessContext};
+
+/// Retired Vulkan objects whose GPU timeline has completed, offloaded to `viberden-vk-drop` so
+/// `vkDestroyImage` / `vkDestroyBuffer` / WDDM VA unmaps never stall `viberden-vk-maxwell3d`.
+pub(crate) struct DeferredVkDestroyBatch {
+    dev: Arc<ash::Device>,
+    memory_pool: Arc<Mutex<crate::resources::VkMemoryPool>>,
+    extra_desc_pools: Vec<vk::DescriptorPool>,
+    retired_samplers: Vec<vk::Sampler>,
+    buffer_views: Vec<vk::BufferView>,
+    retired_textures: Vec<ResidentTextureImage>,
+    pending_textures: Vec<(ResidentTextureKey, ResidentTextureImage)>,
+    transient_textures: Vec<ResidentTextureImage>,
+    pooled_feedback_images: Vec<PooledFeedbackImage>,
+    dropped_images: Vec<PooledSurfaceImage>,
+    retired_surfaces: Vec<ResidentSurfaceEntry>,
+    feedback_images: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    tex_stagings: Vec<VkBufferEntry>,
+    ssbos: Vec<(u32, bool, usize, VkBufferEntry)>,
+    compute_ssbo_bufs: Vec<VkBufferEntry>,
+    compute_ubo_bufs: Vec<VkBufferEntry>,
+    pooled_depth_to_r32_bufs: Vec<VkBufferEntry>,
+    owned_buffers: Vec<VkBufferEntry>,
+}
+
+impl DeferredVkDestroyBatch {
+    pub(crate) fn destroy(self) {
+        let dev = self.dev.as_ref();
+        let pool = self.memory_pool.as_ref();
+        for desc_pool in self.extra_desc_pools {
+            if desc_pool != vk::DescriptorPool::null() {
+                // SAFETY: Caller ensures GPU work referencing `desc_pool` has completed.
+                unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
+            }
+        }
+        for sampler in self.retired_samplers {
+            if sampler != vk::Sampler::null() {
+                // SAFETY: Caller ensures GPU work referencing `sampler` has completed.
+                unsafe { dev.destroy_sampler(sampler, None) };
+            }
+        }
+        for view in self.buffer_views {
+            // SAFETY: Caller ensures GPU work referencing `view` has completed.
+            unsafe { dev.destroy_buffer_view(view, None) };
+        }
+        for tex in self.retired_textures {
+            tex.destroy_raw(dev, pool);
+        }
+        for (_, tex) in self.pending_textures {
+            tex.destroy_raw(dev, pool);
+        }
+        for tex in self.transient_textures {
+            tex.destroy_raw(dev, pool);
+        }
+        for fb in self.pooled_feedback_images {
+            fb.destroy_raw(dev, pool);
+        }
+        for image in self.dropped_images {
+            image.destroy_raw(dev, pool);
+        }
+        for surf in self.retired_surfaces {
+            surf.destroy_raw(dev, pool);
+        }
+        for (img, mem, view) in self.feedback_images {
+            if view != vk::ImageView::null() {
+                // SAFETY: GPU work referencing `view` has completed.
+                unsafe { dev.destroy_image_view(view, None) };
+            }
+            if img != vk::Image::null() {
+                // SAFETY: GPU work referencing `img` has completed.
+                unsafe { dev.destroy_image(img, None) };
+            }
+            if mem != vk::DeviceMemory::null() {
+                // SAFETY: `mem` is no longer bound to any live image.
+                unsafe { dev.free_memory(mem, None) };
+            }
+        }
+        for staging in self.tex_stagings {
+            staging.destroy_raw(dev, pool);
+        }
+        for (_, _, _, ssbo) in self.ssbos {
+            ssbo.destroy_raw(dev, pool);
+        }
+        for buf in self.compute_ssbo_bufs {
+            buf.destroy_raw(dev, pool);
+        }
+        for buf in self.compute_ubo_bufs {
+            buf.destroy_raw(dev, pool);
+        }
+        for buf in self.pooled_depth_to_r32_bufs {
+            buf.destroy_raw(dev, pool);
+        }
+        for buf in self.owned_buffers {
+            buf.destroy_raw(dev, pool);
+        }
+    }
+}
 
 pub(super) struct DrawTransient {
     pub(super) vbs: Vec<(u32, vk::Buffer, u64, u64)>,
@@ -180,6 +276,66 @@ impl DrawTransient {
         if other.xfb.is_some() {
             self.xfb = other.xfb.take();
         }
+    }
+
+    #[inline]
+    pub(super) fn has_offloadable_vk_destroys(&self) -> bool {
+        let count = self.extra_desc_pools.len()
+            | self.retired_samplers.len()
+            | self.buffer_views.len()
+            | self.retired_textures.len()
+            | self.pending_textures.len()
+            | self.transient_textures.len()
+            | self.pooled_feedback_images.len()
+            | self.dropped_images.len()
+            | self.retired_surfaces.len()
+            | self.feedback_images.len()
+            | self.tex_stagings.len()
+            | self.ssbos.len()
+            | self.compute_ssbo_bufs.len()
+            | self.compute_ubo_bufs.len()
+            | self.pooled_depth_to_r32_bufs.len()
+            | self.owned_buffers.len();
+        count != 0 || self.desc_pool != vk::DescriptorPool::null()
+    }
+
+    pub(super) fn take_offloadable_vk_destroys(
+        &mut self,
+        ctx: &VkHeadlessContext,
+    ) -> Option<Box<DeferredVkDestroyBatch>> {
+        if !self.has_offloadable_vk_destroys() {
+            return None;
+        }
+        let Ok((h, _)) = dev_handles(ctx) else {
+            return None;
+        };
+        let dev = Arc::clone(h.device().ok()?);
+        let memory_pool = Arc::clone(&h.memory_pool);
+        let mut extra_desc_pools = std::mem::take(&mut self.extra_desc_pools);
+        if self.desc_pool != vk::DescriptorPool::null() {
+            extra_desc_pools.push(self.desc_pool);
+            self.desc_pool = vk::DescriptorPool::null();
+        }
+        Some(Box::new(DeferredVkDestroyBatch {
+            dev,
+            memory_pool,
+            extra_desc_pools,
+            retired_samplers: std::mem::take(&mut self.retired_samplers),
+            buffer_views: std::mem::take(&mut self.buffer_views),
+            retired_textures: std::mem::take(&mut self.retired_textures),
+            pending_textures: std::mem::take(&mut self.pending_textures),
+            transient_textures: std::mem::take(&mut self.transient_textures),
+            pooled_feedback_images: std::mem::take(&mut self.pooled_feedback_images),
+            dropped_images: std::mem::take(&mut self.dropped_images),
+            retired_surfaces: std::mem::take(&mut self.retired_surfaces),
+            feedback_images: std::mem::take(&mut self.feedback_images),
+            tex_stagings: std::mem::take(&mut self.tex_stagings),
+            ssbos: std::mem::take(&mut self.ssbos),
+            compute_ssbo_bufs: std::mem::take(&mut self.compute_ssbo_bufs),
+            compute_ubo_bufs: std::mem::take(&mut self.compute_ubo_bufs),
+            pooled_depth_to_r32_bufs: std::mem::take(&mut self.pooled_depth_to_r32_bufs),
+            owned_buffers: std::mem::take(&mut self.owned_buffers),
+        }))
     }
 
     pub(super) fn destroy_contents(&mut self, ctx: &VkHeadlessContext) {

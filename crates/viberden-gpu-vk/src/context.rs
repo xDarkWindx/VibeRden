@@ -104,7 +104,7 @@ pub(crate) struct VkContextHandles {
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
     pub(crate) timeline_semaphore: vk::Semaphore,
-    pub(crate) memory_pool: Mutex<crate::resources::VkMemoryPool>,
+    pub(crate) memory_pool: Arc<Mutex<crate::resources::VkMemoryPool>>,
 }
 
 impl VkContextHandles {
@@ -424,7 +424,7 @@ fn create_instance_and_surface(
         command_pool: vk::CommandPool::null(),
         command_buffer: vk::CommandBuffer::null(),
         timeline_semaphore: vk::Semaphore::null(),
-        memory_pool: Mutex::new(crate::resources::VkMemoryPool::default()),
+        memory_pool: Arc::new(Mutex::new(crate::resources::VkMemoryPool::default())),
     }));
     let h = guard.0.as_mut().ok_or_else(destroyed_err)?;
     if val {

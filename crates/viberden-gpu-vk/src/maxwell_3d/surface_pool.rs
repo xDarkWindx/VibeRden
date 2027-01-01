@@ -7,7 +7,7 @@ use super::recent_pool::{Kept, RecentPool};
 use crate::context::VkHeadlessContext;
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceEntry, ResidentSurfaceViewKey};
-use crate::resources::{VkMemAlloc, dev_handles, free_mem_alloc};
+use crate::resources::{VkMemAlloc, dev_handles};
 
 /// Images to keep: more than the targets that a frame replaces.
 const MAX_IMAGES: usize = 512;
@@ -37,10 +37,11 @@ pub(super) struct PooledSurfaceImage {
 }
 
 impl PooledSurfaceImage {
-    pub(super) fn destroy(mut self, ctx: &VkHeadlessContext) {
-        let Ok((h, dev)) = dev_handles(ctx) else {
-            return;
-        };
+    pub(super) fn destroy_raw(
+        mut self,
+        dev: &ash::Device,
+        pool: &std::sync::Mutex<crate::resources::VkMemoryPool>,
+    ) {
         for (_, view) in self.views.drain() {
             // SAFETY: the pool only takes images that no GPU work refers to any more.
             unsafe { dev.destroy_image_view(view, None) };
@@ -48,8 +49,15 @@ impl PooledSurfaceImage {
         // SAFETY: as above.
         unsafe { dev.destroy_image(self.image, None) };
         if let Some(alloc) = self.memory.take() {
-            free_mem_alloc(h, dev, alloc);
+            crate::resources::free_mem_alloc_raw(dev, pool, alloc);
         }
+    }
+
+    pub(super) fn destroy(self, ctx: &VkHeadlessContext) {
+        let Ok((h, dev)) = dev_handles(ctx) else {
+            return;
+        };
+        self.destroy_raw(dev, &h.memory_pool);
     }
 }
 

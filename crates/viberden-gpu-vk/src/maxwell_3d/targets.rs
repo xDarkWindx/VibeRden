@@ -28,7 +28,7 @@ use crate::maxwell_3d_state::{
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceLayout, ResidentSurfaceViewKey};
 use crate::resources::{
     VkBufferEntry, VkMemAlloc, create_2d_array_image_mutable_with_formats, create_2d_image_and_mem,
-    dev_handles, free_mem_alloc,
+    dev_handles,
 };
 use crate::{VkBackendError as E, VkHeadlessContext};
 
@@ -402,10 +402,11 @@ impl PooledFeedbackImage {
         Ok(view)
     }
 
-    pub(super) fn destroy(mut self, ctx: &VkHeadlessContext) {
-        let Ok((h, dev)) = dev_handles(ctx) else {
-            return;
-        };
+    pub(super) fn destroy_raw(
+        mut self,
+        dev: &ash::Device,
+        pool: &std::sync::Mutex<crate::resources::VkMemoryPool>,
+    ) {
         for (_, view) in self.views.drain() {
             if view != vk::ImageView::null() {
                 // SAFETY: GPU work referencing `view` has completed.
@@ -416,7 +417,14 @@ impl PooledFeedbackImage {
             // SAFETY: GPU work referencing `self.image` has completed.
             unsafe { dev.destroy_image(self.image, None) };
         }
-        free_mem_alloc(h, dev, self.memory);
+        crate::resources::free_mem_alloc_raw(dev, pool, self.memory);
+    }
+
+    pub(super) fn destroy(self, ctx: &VkHeadlessContext) {
+        let Ok((h, dev)) = dev_handles(ctx) else {
+            return;
+        };
+        self.destroy_raw(dev, &h.memory_pool);
     }
 }
 

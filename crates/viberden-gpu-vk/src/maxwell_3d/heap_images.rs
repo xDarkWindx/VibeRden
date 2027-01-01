@@ -322,6 +322,12 @@ impl Maxwell3dVkSession {
         );
         self.invalidate_destroyed_transient_handles(gone);
         if let Some(ctx) = self.context.as_ref() {
+            if let Some(ref hook) = self.deferred_vk_destroy
+                && let Some(batch) = gone.take_offloadable_vk_destroys(ctx)
+                && let Err(returned) = (hook.try_send)(batch)
+            {
+                returned.destroy();
+            }
             gone.destroy_contents(ctx);
         }
     }

@@ -2884,7 +2884,9 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
   sistema do host trocados por paradas (`patch.rs`); o `GuestMemory` guarda os bytes originais. Exclusivos rodam como estão e
   só param em página fechada: o host a abre e o guest repete o par.
 - **Entrada e saída do guest** são por sinal: entra por `rt_sigreturn`, sai por parada, falta de página ou `SIGUSR2`. O
-  tratador só guarda os registradores e volta ao host; o interpretador executa a instrução que parou.
+  tratador só guarda os registradores e volta ao host; o interpretador executa a instrução que parou. Uma parada custa 3,0 µs no
+  OnePlus 7 e, em *Link's Awakening*, elas somam menos de 1 % do tempo dos três núcleos (165 s). Por isso as chamadas e a leitura
+  do relógio sem sinal, como no Eden, ficam para depois: um jogo com dez vezes mais paradas mudaria isso.
 - **Interpretador:** executa cada acesso que para numa página fechada, então precisa conhecer todos os loads e stores do
   Cortex-A57; `viberden-cpu-nce/tests/native.rs` compara os dois no aparelho.
 - **Memória do host para o guest** (`copy_aarch64.rs`) copia por registradores inteiros e em ordem: byte a byte, outro núcleo
@@ -2902,7 +2904,7 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
   fecha (`memory_fault` em `0x8`) se a primeira atrasa: no OnePlus 7, quase sempre com o AES em tabelas, em 3 de 7
   rodadas com o do processador e em 2 de 5 somando `storage_speed=card`. O atraso que resta não foi achado.
 - **Falta:** jogos de 32 bits (recusados com `nce`), atualizações, DLC e configurações no app, *swapchain* direto (hoje cada
-  quadro é copiado pela CPU) e desempenho.
+  quadro é copiado pela CPU: 37 ms na thread da GPU por quadro em *Link's Awakening* no OnePlus 7) e desempenho.
 
 O porte **não é meta das Fases 0–2** (`PRINCIPLES.md`: um backend, uma plataforma até rodar). O resto desta
 seção reserva costuras que hoje custam um tipo ou um parâmetro e depois custariam uma

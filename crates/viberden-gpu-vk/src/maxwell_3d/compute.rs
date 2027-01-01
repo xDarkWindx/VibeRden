@@ -888,7 +888,13 @@ impl Maxwell3dVkSession {
                                 .ok_or(E::RecorderStateViolation("ubo_range_overflow"))?;
                             let src_buf = self
                                 .resident_ssbos
-                                .buffer_by_content_id(ctx, *content_id, req_end, host_flags)?
+                                .buffer_range_by_content_id(
+                                    ctx,
+                                    *content_id,
+                                    *buf_offset,
+                                    req_end,
+                                    host_flags,
+                                )?
                                 .ok_or(E::RecorderStateViolation("missing_resident_compute_ubo"))?;
                             if !snapshot_copy
                                 && buf_offset.is_multiple_of(min_ubo_align)
@@ -952,7 +958,13 @@ impl Maxwell3dVkSession {
                             .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
                         let vk_buf = self
                             .resident_ssbos
-                            .buffer_by_content_id(ctx, *content_id, req_end, host_flags)?
+                            .buffer_range_by_content_id(
+                                ctx,
+                                *content_id,
+                                *buf_offset,
+                                req_end,
+                                host_flags,
+                            )?
                             .ok_or(E::RecorderStateViolation("missing_resident_compute_ssbo"))?;
                         if is_image {
                             texels_in_buffers.push((*binding, vk_buf, *buf_offset, size));
@@ -1025,7 +1037,13 @@ impl Maxwell3dVkSession {
                         .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
                     let vk_buf = self
                         .resident_ssbos
-                        .buffer_by_content_id(ctx, meta.content_id, req_end, host_flags)?
+                        .buffer_range_by_content_id(
+                            ctx,
+                            meta.content_id,
+                            meta.buf_offset,
+                            req_end,
+                            host_flags,
+                        )?
                         .ok_or(E::RecorderStateViolation("missing_resident_compute_ssbo"))?;
                     for &(_, binding, offset, range) in &group.members {
                         let descs: &mut Vec<_> = if buffer_images.contains(&binding) {

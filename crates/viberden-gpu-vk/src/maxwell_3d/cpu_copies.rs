@@ -60,15 +60,36 @@ impl CpuCopiesInFlight {
             buffer.destroy(ctx);
         }
     }
+
+    pub(super) fn has_unsubmitted(&self) -> bool {
+        self.copies.iter().any(|c| c.fence == u64::MAX)
+    }
+
+    pub(super) fn unsubmitted_count(&self) -> usize {
+        self.copies.iter().filter(|c| c.fence == u64::MAX).count()
+    }
+
+    pub(super) fn seal_unsubmitted(&mut self, fence: u64) {
+        for copy in &mut self.copies {
+            if copy.fence == u64::MAX {
+                copy.fence = fence;
+            }
+        }
+    }
 }
 
 impl Maxwell3dVkSession {
-    /// Copies each `(image, last write)` and submits the batch. Returns those that it cannot copy
-    /// this way.
+    /// Copies each `(image, last write)` into `pending_cb`, coalescing small-image readbacks onto
+    /// the active batch when a render pass is open or a recent submit just fired, and submitting
+    /// immediately once enough copies accumulate or the batch is quiet. Returns those that it
+    /// cannot copy this way.
     pub(crate) fn copy_surfaces_for_cpu(
         &mut self,
         images: &[(u64, WorkSeq)],
     ) -> Res<Vec<(u64, WorkSeq)>> {
+        const CPU_COPY_COALESCE_CAP: usize = 8;
+        const CPU_COPY_MIN_SUBMIT_INTERVAL: std::time::Duration =
+            std::time::Duration::from_micros(600);
         let mut missing = Vec::new();
         let mut recorded = Vec::new();
         for &(image_id, written) in images {
@@ -87,25 +108,19 @@ impl Maxwell3dVkSession {
         if recorded.is_empty() {
             return Ok(missing);
         }
-        match self
-            .submit_pending_batch_async_inner(EagerSkip::None, super::perf::SubmitCause::CpuCopy)
-        {
-            Ok(Some(fence)) => {
-                self.cpu_copies
-                    .copies
-                    .extend(recorded.into_iter().map(|copy| Copy {
-                        fence: fence.get(),
-                        ..copy
-                    }));
-                Ok(missing)
-            }
-            res => {
-                self.pending_transient
-                    .owned_buffers
-                    .extend(recorded.into_iter().map(|copy| copy.buffer));
-                res.and(Err(E::RecorderStateViolation("cpu_copy_batch_is_gone")))
-            }
+        self.cpu_copies.copies.extend(recorded);
+        let should_submit = self.cpu_copies.unsubmitted_count() >= CPU_COPY_COALESCE_CAP
+            || (self.active_render_pass.is_none()
+                && self
+                    .last_submit_at
+                    .is_none_or(|t| t.elapsed() >= CPU_COPY_MIN_SUBMIT_INTERVAL));
+        if should_submit {
+            let _ = self.submit_pending_batch_async_inner(
+                EagerSkip::None,
+                super::perf::SubmitCause::CpuCopy,
+            )?;
         }
+        Ok(missing)
     }
 
     fn record_copy_for_cpu(&mut self, image_id: u64, written: WorkSeq) -> Res<Option<Copy>> {

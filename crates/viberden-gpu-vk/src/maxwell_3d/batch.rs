@@ -18,7 +18,6 @@ use super::fused_draw::DrawTransient;
 use super::perf::{SubmitCause, Vk3dPerfAtomics};
 use super::present::LastPresentedSource;
 use super::ssbos::{EagerReadbackJob, EagerSkip, PendingEagerSsboReadback, StagedEagerReadback};
-use super::targets::PooledFeedbackImage;
 use super::{Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
@@ -118,6 +117,8 @@ impl Maxwell3dVkSession {
         self.batch_retained_pipelines.clear();
         self.active_render_pass = None;
         self.active_pass_fast = None;
+        self.active_pass_wrote_zeta = false;
+        self.active_pass_wrote_color = false;
         self.bound_graphics_pipeline = vk::Pipeline::null();
         self.bound_set0 = None;
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
@@ -172,6 +173,8 @@ impl Maxwell3dVkSession {
     #[track_caller]
     pub(super) fn end_active_render_pass(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         self.active_pass_fast = None;
+        self.active_pass_wrote_zeta = false;
+        self.active_pass_wrote_color = false;
         self.deferred_fragment_barrier = false;
         self.bound_instance_id_offset = None;
         if self.active_render_pass.take().is_some() {
@@ -583,14 +586,10 @@ impl Maxwell3dVkSession {
             return Ok(());
         }
         let retired = real_retired;
-        // Feedback copies are keyed by ephemeral `ImageHandle` so retired sources cannot be found
-        // again. `mip_chain_cache` owns its own `PooledFeedbackImage` keyed by physical backing
-        // span and validates per-slice `(image_id, producer_gen)` + `RecentChanges`, so keeping it
-        // alive across hand-overs avoids redundant mip re-copies and `BindlessHeap` view churn.
-        let copies = (self.feedback_copy_cache)
-            .remove_all(|&(source, ..)| retired.iter().any(|r| r.handle == Some(source)));
-        let evicted_fb: Vec<PooledFeedbackImage> = copies.into_iter().map(|copy| copy.fb).collect();
-        self.note_kept_copies();
+        // Both `feedback_copy_cache` and `mip_chain_cache` own `PooledFeedbackImage`s keyed by
+        // physical backing span and validate `(image_id, producer_gen)` / `RecentChanges`, so
+        // keeping both alive across hand-overs avoids redundant pool churn and `BindlessHeap` /
+        // persistent descriptor invalidation.
         let hits_last_presented = matches!(
             &self.last_presented,
             LastPresentedSource::Resident { key, .. } if retired.iter().any(|r| r.key == *key)
@@ -606,12 +605,11 @@ impl Maxwell3dVkSession {
                 self.last_presented = LastPresentedSource::None;
             }
         }
-        // Retired surfaces and evicted feedback copies keep their `VkImageView`s alive in
-        // `SurfaceImagePool` / `feedback_image_pool`; descriptor caches are invalidated in
-        // `recycle_transient` / `destroy_transient` right before actual Vulkan destruction.
+        // Retired surfaces keep their `VkImageView`s alive in `SurfaceImagePool`; descriptor
+        // caches are invalidated in `recycle_transient` / `destroy_transient` right before actual
+        // Vulkan destruction.
         self.retire(DrawTransient {
             retired_surfaces: retired,
-            pooled_feedback_images: evicted_fb,
             ..DrawTransient::empty()
         });
         Ok(())
@@ -746,6 +744,8 @@ impl Maxwell3dVkSession {
             std::time::Duration::from_micros(1200);
         const IDLE_EAGER_MIN_INTERVAL_NON_RP: std::time::Duration =
             std::time::Duration::from_micros(450);
+        const IDLE_REPORT_MIN_INTERVAL_RP: std::time::Duration =
+            std::time::Duration::from_micros(1200);
         const IDLE_REPORT_MIN_INTERVAL: std::time::Duration =
             std::time::Duration::from_micros(350);
         if self.pending_cb.is_none() {
@@ -763,13 +763,30 @@ impl Maxwell3dVkSession {
             {
                 self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
             }
-        } else if self.active_render_pass.is_none()
-            && self.zpass.ledger.records_report_of(None)
-            && self
+        } else if self.zpass.ledger.records_report_of(None) {
+            let min_interval = if self.active_render_pass.is_some() {
+                IDLE_REPORT_MIN_INTERVAL_RP
+            } else {
+                IDLE_REPORT_MIN_INTERVAL
+            };
+            if self
                 .last_submit_at
-                .is_none_or(|t| t.elapsed() >= IDLE_REPORT_MIN_INTERVAL)
-        {
-            self.submit_recorded_reports()?;
+                .is_none_or(|t| t.elapsed() >= min_interval)
+            {
+                self.submit_recorded_reports()?;
+            }
+        } else if self.cpu_copies.has_unsubmitted() {
+            let min_interval = if self.active_render_pass.is_some() {
+                IDLE_REPORT_MIN_INTERVAL_RP
+            } else {
+                IDLE_REPORT_MIN_INTERVAL
+            };
+            if self
+                .last_submit_at
+                .is_none_or(|t| t.elapsed() >= min_interval)
+            {
+                self.submit_pending_batch_async_with_cause(SubmitCause::CpuCopy)?;
+            }
         } else if self.pending_ops >= 256 && self.active_render_pass.is_none() {
             self.submit_pending_batch_async_with_cause(SubmitCause::IdleOps)?;
         }
@@ -1283,6 +1300,7 @@ impl Maxwell3dVkSession {
             clock.note_submit();
         }
         self.seal_zpass_of_submission(cb, next_fence);
+        self.cpu_copies.seal_unsubmitted(next_fence.get());
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
         if let Some(counter) = self.perf.vk_submits_by_cause.get(cause as usize) {
             counter.fetch_add(1, Ordering::Relaxed);

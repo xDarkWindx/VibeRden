@@ -83,7 +83,7 @@ pub(super) fn prepare_xfb(
         let size = u64::from(target.size_bytes);
         let end = (offset.checked_add(size)).ok_or(E::RecorderStateViolation("xfb_overflow"))?;
         let buffer = kept
-            .buffer_by_content_id(ctx, content_id, end, HOST_VISIBLE_COHERENT)?
+            .buffer_range_by_content_id(ctx, content_id, offset, end, HOST_VISIBLE_COHERENT)?
             .ok_or(E::RecorderStateViolation("missing_resident_xfb_buffer"))?;
         *(bound.get_mut(usize::from(target.slot)))
             .ok_or(E::RecorderStateViolation("invalid_xfb_buffer_target"))? =

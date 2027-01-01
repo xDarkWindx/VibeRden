@@ -205,7 +205,13 @@ impl TexelWindow {
         let end = (self.offset.checked_add(self.len))
             .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
         let buffer = buffers
-            .buffer_by_content_id(ctx, self.content_id, end, HOST_VISIBLE_COHERENT)?
+            .buffer_range_by_content_id(
+                ctx,
+                self.content_id,
+                self.offset,
+                end,
+                HOST_VISIBLE_COHERENT,
+            )?
             .ok_or(E::RecorderStateViolation("missing_resident_compute_ssbo"))?;
         view_of_texels(ctx, buffer, format, (self.offset, self.len))
     }

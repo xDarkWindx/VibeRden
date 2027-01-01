@@ -1306,12 +1306,19 @@ impl super::data_stage::DataStage {
                     && cached.global_write_epoch == cur_global)
                     || (cached.armed_invalidation_epoch.is_some()
                         && cur_armed == cached.armed_invalidation_epoch)
-                    || (!cached.vs_region_epochs.is_empty()
-                        && cached.vs_region_epochs.is_valid(bus)
-                        && (!cached.fs_enabled
-                            || (!cached.fs_region_epochs.is_empty()
-                                && cached.fs_region_epochs.is_valid(bus))))
                 {
+                    cached.global_write_epoch = cur_global;
+                    true
+                } else if !cached.vs_region_epochs.is_empty()
+                    && cached.vs_region_epochs.is_valid(bus)
+                    && (!cached.fs_enabled
+                        || (!cached.fs_region_epochs.is_empty()
+                            && cached.fs_region_epochs.is_valid(bus)))
+                {
+                    cached.global_write_epoch = cur_global;
+                    if cached.armed_invalidation_epoch.is_some() {
+                        cached.armed_invalidation_epoch = cur_armed;
+                    }
                     true
                 } else {
                     let vs_ok = bus.region_write_epoch_for_gpu_range(

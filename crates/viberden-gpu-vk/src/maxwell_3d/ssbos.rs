@@ -617,29 +617,6 @@ impl BatchBufUsage {
     }
 
     #[inline]
-    pub(super) fn mark_whole(&mut self, buf: vk::Buffer) {
-        let raw = vk::Handle::as_raw(buf);
-        for &(r, s, e) in &self.l0 {
-            if r == raw && s == 0 && e == u64::MAX {
-                return;
-            }
-        }
-        self.by_buf
-            .entry(raw)
-            .or_default()
-            .mark_whole(&mut self.vec_pool);
-        for slot in &mut self.l0 {
-            if slot.0 == raw {
-                *slot = (raw, 0, u64::MAX);
-                return;
-            }
-        }
-        let idx = usize::from(self.l0_next) & 7;
-        self.l0[idx] = (raw, 0, u64::MAX);
-        self.l0_next = self.l0_next.wrapping_add(1);
-    }
-
-    #[inline]
     pub(super) fn overlaps(&self, buf: vk::Buffer, start: u64, end: u64) -> bool {
         if self.by_buf.is_empty() || start >= end {
             return false;

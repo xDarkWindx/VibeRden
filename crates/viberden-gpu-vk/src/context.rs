@@ -93,6 +93,7 @@ pub(crate) struct VkContextHandles {
     pub(crate) device_fault: Option<ash::ext::device_fault::Device>,
     pub(crate) has_draw_indirect_count: bool,
     pub(crate) queue: vk::Queue,
+    pub(crate) side_queue: Option<vk::Queue>,
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
     pub(crate) timeline_semaphore: vk::Semaphore,
@@ -409,6 +410,7 @@ fn create_instance_and_surface(
         device_fault: None,
         has_draw_indirect_count: false,
         queue: vk::Queue::null(),
+        side_queue: None,
         command_pool: vk::CommandPool::null(),
         command_buffer: vk::CommandBuffer::null(),
         timeline_semaphore: vk::Semaphore::null(),
@@ -1091,12 +1093,24 @@ fn init_logical_device(
     h.has_draw_indirect_count = opt.draw_indirect_count;
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
-    let prio = [1.0_f32];
+    // SAFETY: `h.instance` and `pdev` are valid Vulkan 1.3 handles.
+    let qfs = unsafe { h.instance.get_physical_device_queue_family_properties(pdev) };
+    let side_queue_available = usize::try_from(qfi)
+        .ok()
+        .and_then(|idx| qfs.get(idx))
+        .is_some_and(|qf| qf.queue_count >= 2);
+    let prio_two = [1.0_f32, 1.0_f32];
+    let prio_one = [1.0_f32];
+    let prio: &[f32] = if side_queue_available {
+        &prio_two
+    } else {
+        &prio_one
+    };
     let mut global_prio_info = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
         .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
     let mut q_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(qfi)
-        .queue_priorities(&prio);
+        .queue_priorities(prio);
     if use_high_global_priority {
         q_info = q_info.push_next(&mut global_prio_info);
     }
@@ -1247,7 +1261,7 @@ fn init_logical_device(
             // global GPU queue priority (e.g. non-privileged user/sandbox).
             let q_info_default = vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(qfi)
-                .queue_priorities(&prio);
+                .queue_priorities(prio);
             let dev_info_retry = dev_info.queue_create_infos(std::slice::from_ref(&q_info_default));
             // SAFETY: Same lifetime guarantees as above with `q_info_default` live across call.
             unsafe { h.instance.create_device(pdev, &dev_info_retry, None) }
@@ -1277,8 +1291,9 @@ fn init_logical_device(
     h.queue_family_index = qfi;
     // SAFETY: `h.instance` and `pdev` are valid handles.
     h.memory_properties = unsafe { h.instance.get_physical_device_memory_properties(pdev) };
-    // SAFETY: Queue family `qfi` was created with 1 queue, so index `0` is valid.
+    // SAFETY: Queue family `qfi` was created with 1 or 2 queues (`side_queue_available`).
     h.queue = unsafe { device.get_device_queue(qfi, 0) };
+    h.side_queue = side_queue_available.then(|| unsafe { device.get_device_queue(qfi, 1) });
     let dev = h.device.insert(Arc::new(device));
     let pool_info = vk::CommandPoolCreateInfo::default()
         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)

@@ -28,6 +28,7 @@ mod present;
 mod recent_pool;
 mod requests;
 mod resident_draw;
+mod side_queue;
 mod ssbos;
 mod surface_images;
 mod surface_pool;
@@ -154,6 +155,7 @@ use resident_draw::{ActivePassFastKey, ActiveRenderPassKey, ResidentDrawScratch}
 use ssbos::ResidentSsboBuffers;
 pub(crate) use ssbos::{
     EarlyCopy, NULL_SSBO_BYTES, NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID, SsboPart,
+    UrgentLandWait,
 };
 pub(crate) use surface_images::surface_bytes;
 use surface_pool::SurfaceImagePool;
@@ -815,6 +817,7 @@ pub struct Maxwell3dVkSession {
     local_pipe_evicted_seen: u64,
     fence_seq: GpuFenceSeq,
     last_completed_timeline: u64,
+    side_queue: Option<side_queue::SideCopyQueue>,
     zpass: ZPassCounters,
     depth_reconfigure_count: u64,
     d24_emulated_via_d32_count: u64,
@@ -888,6 +891,11 @@ impl Maxwell3dVkSession {
                     return Err(e);
                 }
             };
+        let side_queue = {
+            let (h, dev) = dev_handles(&context)?;
+            h.side_queue
+                .and_then(|q| side_queue::SideCopyQueue::create(dev, h.queue_family_index, q).ok())
+        };
         let mut translate_config = config.translate_config.clone();
         translate_config.device_caps = device_limits.to_shader_device_caps();
         let pool = match PipelineCompilePool::new(
@@ -1115,6 +1123,7 @@ impl Maxwell3dVkSession {
             local_pipe_evicted_seen: 0,
             fence_seq: GpuFenceSeq::ZERO,
             last_completed_timeline: 0,
+            side_queue,
             zpass: ZPassCounters::default(),
             depth_reconfigure_count: 0,
             d24_emulated_via_d32_count,
@@ -1395,6 +1404,9 @@ impl Maxwell3dVkSession {
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
         self.zpass.destroy(ctx, dev);
+        if let Some(sq) = self.side_queue.take() {
+            sq.destroy(dev);
+        }
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
         self.persistent_desc_cache.clear();

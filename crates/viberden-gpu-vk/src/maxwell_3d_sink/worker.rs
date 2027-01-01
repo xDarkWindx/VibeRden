@@ -3680,15 +3680,15 @@ impl WorkerState {
         let (reports, ssbos): (Vec<_>, Vec<_>) = primary.into_iter().partition(is_report);
         let report_ids: Vec<u64> = reports.iter().map(|c| c.part.content_id).collect();
         let any_ssbo = !ssbos.is_empty();
-        let mut wait_fence: Option<u64> = None;
+        let mut wait_target: Option<crate::maxwell_3d::UrgentLandWait> = None;
         let mut prep_err = None;
         if let Some(session) = self.session.as_mut() {
             match session.prepare_urgent_early_land_nonblocking(ssbos, &report_ids) {
-                Ok(f) => {
+                Ok(w) => {
                     if any_ssbo {
                         self.eager_land_armed = true;
                     }
-                    wait_fence = f;
+                    wait_target = w;
                 }
                 Err(err) => prep_err = Some(err),
             }
@@ -3697,17 +3697,26 @@ impl WorkerState {
             self.note_async_error(Err(err));
         }
         self.sync_resident_batch_flushes();
-        if let Some(fence) = wait_fence
-            && let Some((dev, semaphore)) = self
-                .session
-                .as_ref()
-                .and_then(Maxwell3dVkSession::timeline_wait_handle)
-        {
-            return UrgentLandReply::WaitFence {
-                dev,
-                semaphore,
-                fence,
+        if let Some(wait) = wait_target {
+            let handle = match wait {
+                crate::maxwell_3d::UrgentLandWait::Main(fence) => self
+                    .session
+                    .as_ref()
+                    .and_then(Maxwell3dVkSession::timeline_wait_handle)
+                    .map(|(dev, sem)| (dev, sem, fence)),
+                crate::maxwell_3d::UrgentLandWait::Side(fence) => self
+                    .session
+                    .as_ref()
+                    .and_then(Maxwell3dVkSession::side_timeline_wait_handle)
+                    .map(|(dev, sem)| (dev, sem, fence)),
             };
+            if let Some((dev, semaphore, fence)) = handle {
+                return UrgentLandReply::WaitFence {
+                    dev,
+                    semaphore,
+                    fence,
+                };
+            }
         }
         self.finish_copies();
         UrgentLandReply::Done
@@ -3947,7 +3956,7 @@ impl WorkerState {
         if !self.has_early_ssbo_lander.load(Ordering::Relaxed) {
             return;
         }
-        let (want_ssbos, want_reports, has_news, min_fence) = {
+        let (want_ssbos, want_reports, has_news, min_fence, min_side_fence) = {
             let Some(session) = self.session.as_ref() else {
                 return;
             };
@@ -3956,9 +3965,14 @@ impl WorkerState {
             } else {
                 None
             };
+            let side_ssbo_fence = if self.eager_land_armed {
+                session.min_pending_side_eager_readback_fence()
+            } else {
+                None
+            };
             let has_news = session.has_zpass_news();
             let zpass_fence = session.min_pending_zpass_fence();
-            let want_ssbos = ssbo_fence.is_some();
+            let want_ssbos = ssbo_fence.is_some() || side_ssbo_fence.is_some();
             let want_reports = has_news || zpass_fence.is_some();
             if !want_ssbos && !want_reports {
                 if self.eager_land_armed {
@@ -3970,7 +3984,7 @@ impl WorkerState {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            (want_ssbos, want_reports, has_news, min_fence)
+            (want_ssbos, want_reports, has_news, min_fence, side_ssbo_fence)
         };
 
         let completed = if min_fence.is_some() {
@@ -3994,8 +4008,29 @@ impl WorkerState {
                 .as_ref()
                 .map_or(0, Maxwell3dVkSession::last_completed_timeline)
         };
+        let side_completed = if min_side_fence.is_some() {
+            self.last_early_land_poll = Some(Instant::now());
+            match self
+                .session
+                .as_mut()
+                .map(Maxwell3dVkSession::query_completed_side_timeline)
+            {
+                Some(Ok(v)) => v,
+                Some(Err(err)) => {
+                    self.note_async_error(Err(err));
+                    self.session
+                        .as_ref()
+                        .map_or(0, Maxwell3dVkSession::last_completed_side_timeline)
+                }
+                None => return,
+            }
+        } else {
+            0
+        };
 
-        if min_fence.is_none_or(|f| f > completed) && !has_news {
+        let main_ready = min_fence.is_some_and(|f| f <= completed);
+        let side_ready = min_side_fence.is_some_and(|f| f <= side_completed);
+        if !main_ready && !side_ready && !has_news {
             return;
         }
 
@@ -4427,10 +4462,14 @@ impl WorkerState {
             .is_none_or(|at| at.elapsed() >= MIN_IDLE_POLL)
             || self.session.as_ref().is_some_and(|s| {
                 let last = s.last_completed_timeline();
+                let last_side = s.last_completed_side_timeline();
                 s.has_zpass_news()
                     || (self.eager_land_armed
-                        && s.min_pending_eager_readback_fence()
-                            .is_some_and(|f| f <= last))
+                        && (s
+                            .min_pending_eager_readback_fence()
+                            .is_some_and(|f| f <= last)
+                            || s.min_pending_side_eager_readback_fence()
+                                .is_some_and(|f| f <= last_side)))
             });
         if poll_early_now {
             self.land_ready_early_copies_batched();

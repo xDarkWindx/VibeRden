@@ -333,6 +333,9 @@ impl Maxwell3dVkSession {
         } else if let Some(last) = self.in_flight_batches.back_mut() {
             last.transient.merge_from(&mut gone);
         } else {
+            // Ensure no in-flight SideCopyQueue readback still references any retired SSBO/staging
+            // buffer before recycling or destroying it immediately.
+            let _ = self.wait_side_queue_idle();
             self.recycle_transient(&mut gone);
         }
     }

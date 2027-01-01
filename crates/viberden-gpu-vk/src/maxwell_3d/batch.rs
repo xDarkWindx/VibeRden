@@ -661,6 +661,7 @@ impl Maxwell3dVkSession {
             self.free_batch(batch);
         }
         self.oldest_in_flight_ubo_ref_abs = None;
+        self.wait_side_queue_idle()?;
         self.recycle_stale_eager_readbacks(u64::MAX);
         self.flush_gpu_prof_timestamps();
         Ok(())
@@ -705,6 +706,50 @@ impl Maxwell3dVkSession {
             let submit = self.perf.vk_submits.load(Ordering::Relaxed);
             self.gpu_profiler.label(submit, span, label);
         }
+    }
+
+    /// Returns the highest side-queue timeline value observed as completed so far.
+    #[must_use]
+    pub(crate) fn last_completed_side_timeline(&self) -> u64 {
+        self.side_queue
+            .as_ref()
+            .map_or(0, super::side_queue::SideCopyQueue::last_completed)
+    }
+
+    /// Queries the side-queue timeline semaphore counter once, returning 0 when unavailable.
+    pub(crate) fn query_completed_side_timeline(&mut self) -> Res<u64> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(self.last_completed_side_timeline());
+        };
+        let (_, dev) = dev_handles(ctx)?;
+        let Some(sq) = self.side_queue.as_mut() else {
+            return Ok(0);
+        };
+        sq.query_completed(dev)
+    }
+
+    /// Waits for all in-flight `SideCopyQueue` buffer readbacks to finish, if any.
+    pub(super) fn wait_side_queue_idle(&mut self) -> Res<()> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(());
+        };
+        let (_, dev) = dev_handles(ctx)?;
+        let Some(sq) = self.side_queue.as_mut() else {
+            return Ok(());
+        };
+        if !sq.is_idle_known() {
+            sq.wait_idle(dev)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the live Vulkan device and side-queue timeline semaphore for off-worker waits.
+    #[must_use]
+    pub(crate) fn side_timeline_wait_handle(&self) -> Option<(Arc<ash::Device>, vk::Semaphore)> {
+        let ctx = self.context.as_ref()?;
+        let (_, dev) = dev_handles(ctx).ok()?;
+        let sq = self.side_queue.as_ref()?;
+        Some(sq.wait_handle(dev))
     }
 
     /// Returns the highest timeline semaphore value observed as completed so far.
@@ -777,16 +822,19 @@ impl Maxwell3dVkSession {
             return Ok(());
         }
         if self.has_pending_eager_ssbo_readbacks() {
-            let min_interval = if self.active_render_pass.is_some() {
-                IDLE_EAGER_MIN_INTERVAL_RP
-            } else {
-                IDLE_EAGER_MIN_INTERVAL_NON_RP
-            };
-            if self
-                .last_submit_at
-                .is_none_or(|t| t.elapsed() >= min_interval)
-            {
-                self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+            let _ = self.try_submit_all_ready_eager_ssbos_on_side_queue();
+            if self.has_pending_eager_ssbo_readbacks() {
+                let min_interval = if self.active_render_pass.is_some() {
+                    IDLE_EAGER_MIN_INTERVAL_RP
+                } else {
+                    IDLE_EAGER_MIN_INTERVAL_NON_RP
+                };
+                if self
+                    .last_submit_at
+                    .is_none_or(|t| t.elapsed() >= min_interval)
+                {
+                    self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+                }
             }
         } else if self.zpass.ledger.records_report_of(None) {
             let min_interval = if self.active_render_pass.is_some() {
@@ -822,8 +870,11 @@ impl Maxwell3dVkSession {
     /// awaiting copy (called at compute-to-graphics phase boundaries or `EndSubmitEagerLand`).
     pub(crate) fn submit_if_eager_ssbo_pending(&mut self, cause: SubmitCause) -> Res<()> {
         if self.has_unsubmitted_eager_ssbo_readbacks() {
-            let _ = self.acquire_batched_command_buffer()?;
-            let _ = self.submit_pending_batch_async_inner(EagerSkip::None, cause)?;
+            let _ = self.try_submit_all_ready_eager_ssbos_on_side_queue();
+            if self.has_unsubmitted_eager_ssbo_readbacks() {
+                let _ = self.acquire_batched_command_buffer()?;
+                let _ = self.submit_pending_batch_async_inner(EagerSkip::None, cause)?;
+            }
         }
         Ok(())
     }
@@ -934,6 +985,7 @@ impl Maxwell3dVkSession {
                     plan,
                     // Known once it is submitted.
                     fence: u64::MAX,
+                    on_side_queue: false,
                     staging: stg,
                     applied_overlay_patch_seq,
                     refused: false,
@@ -1317,14 +1369,30 @@ impl Maxwell3dVkSession {
         } else {
             &cbs_one
         };
+        let side_wait = self.side_queue.as_ref().and_then(|sq| sq.peek_main_wait());
+        let wait_sems = [side_wait.map_or(vk::Semaphore::null(), |(s, _)| s)];
+        let wait_vals = [side_wait.map_or(0, |(_, v)| v)];
+        let wait_stages = [Stg::ALL_COMMANDS];
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
-        let sub = vk::SubmitInfo::default()
+        let mut sub = vk::SubmitInfo::default()
             .command_buffers(cbs)
-            .signal_semaphores(&sems)
-            .push_next(&mut tl);
-        // SAFETY: `cbs` are executable and `timeline_semaphore` belongs to `dev`.
+            .signal_semaphores(&sems);
+        if side_wait.is_some() {
+            tl = tl.wait_semaphore_values(&wait_vals);
+            sub = sub
+                .wait_semaphores(&wait_sems)
+                .wait_dst_stage_mask(&wait_stages);
+        }
+        sub = sub.push_next(&mut tl);
+        // SAFETY: `cbs` are executable and `timeline_semaphore` (plus optional side semaphore) belong to `dev`.
         unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
+        if let Some((_, val)) = side_wait
+            && let Some(sq) = self.side_queue.as_mut()
+        {
+            sq.mark_main_waited(val);
+        }
+        self.resident_ssbos.on_batch_submitted(next_fence.get());
         self.fence_seq = next_fence;
         self.last_submit_at = Some(std::time::Instant::now());
         if let Some(clock) = &self.clock_hold {

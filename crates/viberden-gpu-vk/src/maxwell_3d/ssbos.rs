@@ -343,11 +343,19 @@ pub(super) struct EarlyCopyPlan {
 pub(super) struct PendingEagerSsboReadback {
     pub(super) plan: EarlyCopyPlan,
     pub(super) fence: u64,
+    pub(super) on_side_queue: bool,
     pub(super) staging: VkBufferEntry,
     /// Highest global `overlay_patch_seq` already recorded on resident buffers before this copy.
     pub(super) applied_overlay_patch_seq: u64,
     /// It was finished and memory did not take it. It stays for whoever asks for the bytes.
     pub(super) refused: bool,
+}
+
+/// Non-blocking wait target returned by [`Maxwell3dVkSession::prepare_urgent_early_land_nonblocking`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UrgentLandWait {
+    Main(u64),
+    Side(u64),
 }
 
 impl PendingEagerSsboReadback {
@@ -679,6 +687,8 @@ pub(crate) struct ResidentSsboBuffers {
     main_buf_writes: BatchBufUsage,
     /// Buffer byte ranges already written by reordered copies in `pending_upload_cb`.
     upload_buf_usage: BatchBufUsage,
+    /// Content IDs whose GPU shader writes were recorded into the currently open `pending_cb`.
+    pending_cb_dirty_ssbos: Vec<u64>,
     /// Reusable scratch buffer list for `record_ssbo_patch_copies` barriers.
     patched_bufs_scratch: Vec<vk::Buffer>,
     /// Reusable scratch region list for coalesced `vkCmdCopyBuffer` calls.
@@ -720,6 +730,10 @@ pub(super) struct ResidentSsboBuffer {
     pub(super) dirty_spans: Vec<(usize, usize)>,
     pub(super) write_gen: u64,
     pub(super) puller_write_seq: u64,
+    /// True while `pending_cb` holds an unsubmitted GPU write to this buffer.
+    pub(super) dirty_in_pending_cb: bool,
+    /// Main-queue timeline fence of the newest submitted GPU write to this buffer (`0` if none).
+    pub(super) last_write_fence: u64,
     /// What of it is copied back as soon as the GPU wrote it, because it is read again and again.
     early_part: Vec<(u64, u64)>,
     last_used: u64,
@@ -1081,6 +1095,8 @@ impl ResidentSsboBuffers {
                             dirty_spans: Vec::new(),
                             write_gen: 1,
                             puller_write_seq: 0,
+                            dirty_in_pending_cb: false,
+                            last_write_fence: 0,
                             early_part: Vec::new(),
                             last_used: seq,
                         },
@@ -1295,6 +1311,8 @@ impl ResidentSsboBuffers {
                     dirty_spans: Vec::new(),
                     write_gen: 0,
                     puller_write_seq: 0,
+                    dirty_in_pending_cb: false,
+                    last_write_fence: 0,
                     early_part: Vec::new(),
                     last_used: seq,
                 },
@@ -1382,6 +1400,8 @@ impl ResidentSsboBuffers {
                     dirty_spans: Vec::new(),
                     write_gen: 0,
                     puller_write_seq: 0,
+                    dirty_in_pending_cb: false,
+                    last_write_fence: 0,
                     early_part: Vec::new(),
                     last_used: seq,
                 },
@@ -1411,12 +1431,35 @@ impl ResidentSsboBuffers {
         if start < end {
             buf.insert_dirty_span(start, end);
             buf.write_gen = buf.write_gen.wrapping_add(1);
+            if !buf.dirty_in_pending_cb {
+                buf.dirty_in_pending_cb = true;
+                self.pending_cb_dirty_ssbos.push(content_id);
+            }
             self.main_buf_usage
                 .mark_range(buf.entry.buffer, start as u64, end as u64);
             self.main_buf_writes
                 .mark_range(buf.entry.buffer, start as u64, end as u64);
         }
         Ok(())
+    }
+
+    /// Stamps `submitted_fence` onto every SSBO written in the just-submitted main-queue batch so
+    /// subsequent readbacks know the latest write is already submitted on the main queue.
+    pub(super) fn on_batch_submitted(&mut self, submitted_fence: u64) {
+        for cid in self.pending_cb_dirty_ssbos.drain(..) {
+            if let Some(buf) = self.buffers.get_mut(&cid) {
+                buf.dirty_in_pending_cb = false;
+                buf.last_write_fence = buf.last_write_fence.max(submitted_fence);
+            }
+        }
+    }
+
+    /// Returns `true` when `pending_cb` or `pending_upload_cb` already has an unsubmitted write
+    /// overlapping `vk_buf`.
+    #[inline]
+    pub(super) fn has_pending_write_to(&self, vk_buf: vk::Buffer) -> bool {
+        self.main_buf_writes.overlaps(vk_buf, 0, u64::MAX)
+            || self.upload_buf_usage.overlaps(vk_buf, 0, u64::MAX)
     }
 
     /// Copies these parts back with the batch that writes them.
@@ -1516,15 +1559,20 @@ impl ResidentSsboBuffers {
         }
     }
 
-    /// The fence after which early copies have all the bytes of `jobs`, if they do.
-    fn early_copies_of(&self, jobs: &[DirtyCopyJob]) -> Option<u64> {
+    /// The `(main_fence, side_fence)` pair after which early copies have all the bytes of `jobs`,
+    /// if they do. Either component is `0` when no job uses that queue.
+    fn early_copies_of(&self, jobs: &[DirtyCopyJob]) -> Option<(u64, u64)> {
         jobs.iter()
-            .try_fold(0, |fence, &(content_id, _, start, end, _)| {
+            .try_fold((0_u64, 0_u64), |(mf, sf), &(content_id, _, start, end, _)| {
                 let early = self.eager_readbacks.get(&content_id)?;
                 let buf = self.buffers.get(&content_id)?;
                 (buf.shadow.is_some() && early.is_current(buf)).then_some(())?;
                 early.place_of(start, end)?;
-                Some(early.fence.max(fence))
+                if early.on_side_queue {
+                    Some((mf, sf.max(early.fence)))
+                } else {
+                    Some((mf.max(early.fence), sf))
+                }
             })
     }
 
@@ -1560,6 +1608,7 @@ impl ResidentSsboBuffers {
             buf.entry.destroy(ctx);
         }
         self.asked_early.clear();
+        self.pending_cb_dirty_ssbos.clear();
         self.geom_buf_cache.clear();
         self.draw_resident_bindings.clear();
         self.total_bytes = 0;
@@ -1575,13 +1624,24 @@ impl Maxwell3dVkSession {
         copies.any(|early| !early.refused)
     }
 
-    /// Returns the lowest timeline fence among active eager SSBO readbacks, if any.
+    /// Returns the lowest main-queue timeline fence among active eager SSBO readbacks, if any.
     #[must_use]
     pub(crate) fn min_pending_eager_readback_fence(&self) -> Option<u64> {
         self.resident_ssbos
             .eager_readbacks
             .values()
-            .filter(|early| !early.refused)
+            .filter(|early| !early.refused && !early.on_side_queue)
+            .map(|early| early.fence)
+            .min()
+    }
+
+    /// Returns the lowest side-queue timeline fence among active eager SSBO readbacks, if any.
+    #[must_use]
+    pub(crate) fn min_pending_side_eager_readback_fence(&self) -> Option<u64> {
+        self.resident_ssbos
+            .eager_readbacks
+            .values()
+            .filter(|early| !early.refused && early.on_side_queue)
             .map(|early| early.fence)
             .min()
     }
@@ -1597,24 +1657,44 @@ impl Maxwell3dVkSession {
         self.collect_completed_eager_ssbo_readbacks_at(completed)
     }
 
-    /// Completed eager SSBO readbacks at an already-queried `completed` timeline counter.
+    /// Completed eager SSBO readbacks at an already-queried `completed` main timeline counter
+    /// (also querying the side-queue timeline counter when any side-queue copy is pending).
     pub(crate) fn collect_completed_eager_ssbo_readbacks_at(
         &mut self,
         completed: u64,
     ) -> Res<Vec<PreparedEarlySsboCopy>> {
-        if !self
+        let has_side = self
             .resident_ssbos
             .eager_readbacks
             .values()
-            .any(|eager| eager.fence <= completed && !eager.refused)
-        {
+            .any(|eager| eager.on_side_queue && !eager.refused);
+        let side_completed = if has_side {
+            self.query_completed_side_timeline().unwrap_or(0)
+        } else {
+            0
+        };
+        if !self.resident_ssbos.eager_readbacks.values().any(|eager| {
+            !eager.refused
+                && if eager.on_side_queue {
+                    eager.fence <= side_completed
+                } else {
+                    eager.fence <= completed
+                }
+        }) {
             return Ok(Vec::new());
         }
         let ready_cids: Vec<u64> = self
             .resident_ssbos
             .eager_readbacks
             .iter()
-            .filter(|(_, eager)| eager.fence <= completed && !eager.refused)
+            .filter(|(_, eager)| {
+                !eager.refused
+                    && if eager.on_side_queue {
+                        eager.fence <= side_completed
+                    } else {
+                        eager.fence <= completed
+                    }
+            })
             .map(|(&cid, _)| cid)
             .collect();
         if ready_cids.is_empty() {
@@ -1825,6 +1905,18 @@ impl Maxwell3dVkSession {
         if self.resident_ssbos.eager_readbacks.is_empty() {
             return;
         }
+        let has_side = self
+            .resident_ssbos
+            .eager_readbacks
+            .values()
+            .any(|e| e.on_side_queue);
+        let side_completed = if completed_fence == u64::MAX {
+            u64::MAX
+        } else if has_side {
+            self.query_completed_side_timeline().unwrap_or(0)
+        } else {
+            0
+        };
         let stale_cids: Vec<u64> = self
             .resident_ssbos
             .eager_readbacks
@@ -1833,7 +1925,12 @@ impl Maxwell3dVkSession {
                 let stale = self.resident_ssbos.buffers.get(&cid).is_none_or(|buf| {
                     !eager.is_current(buf) || buf.dirty_on(&eager.plan.part).is_empty()
                 });
-                (eager.fence <= completed_fence && stale).then_some(cid)
+                let done = if eager.on_side_queue {
+                    eager.fence <= side_completed
+                } else {
+                    eager.fence <= completed_fence
+                };
+                (done && stale).then_some(cid)
             })
             .collect();
         for cid in stale_cids {
@@ -2197,6 +2294,9 @@ impl Maxwell3dVkSession {
     }
 
     pub(super) fn wait_for_early_copies(&self, fence: u64) -> Res<()> {
+        if fence == 0 {
+            return Ok(());
+        }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
@@ -2210,6 +2310,173 @@ impl Maxwell3dVkSession {
             Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
         }
         Ok(())
+    }
+
+    pub(super) fn wait_for_early_ssbo_copies(
+        &mut self,
+        (main_fence, side_fence): (u64, u64),
+    ) -> Res<()> {
+        self.wait_for_early_copies(main_fence)?;
+        if side_fence > 0 {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            if let Some(sq) = self.side_queue.as_mut() {
+                let t0 = self.perf.start_timer();
+                sq.wait_value(dev, side_fence)?;
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits eager readback copies on the dedicated `SideCopyQueue` for all already-submitted
+    /// `without_early_copy()` SSBOs (optionally restricted to `filter_cids`), leaving active render
+    /// passes and `pending_cb` completely untouched. Returns `true` if at least one buffer was
+    /// submitted on the side queue.
+    pub(super) fn try_submit_eager_ssbos_on_side_queue(
+        &mut self,
+        filter_cids: Option<&[u64]>,
+    ) -> Res<bool> {
+        if self.side_queue.is_none() {
+            return Ok(false);
+        }
+        let submitted_main = self.fence_seq.get();
+        if submitted_main == 0 {
+            return Ok(false);
+        }
+        let mut jobs: Vec<(u64, vk::Buffer, EarlyCopyPlan, u64)> = Vec::new();
+        for (cid, buf) in self.resident_ssbos.without_early_copy() {
+            if let Some(filter) = filter_cids
+                && !filter.contains(&cid)
+            {
+                continue;
+            }
+            if buf.dirty_in_pending_cb
+                || buf.last_write_fence == 0
+                || buf.last_write_fence > submitted_main
+                || self.resident_ssbos.has_pending_write_to(buf.entry.buffer)
+            {
+                continue;
+            }
+            if let Some(plan) = buf.plan_early_copy() {
+                jobs.push((cid, buf.entry.buffer, plan, buf.last_write_fence));
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        let mut max_writer_fence = 0_u64;
+        let mut staged: Vec<(u64, vk::Buffer, EarlyCopyPlan, VkBufferEntry, Vec<vk::BufferCopy>)> =
+            Vec::with_capacity(jobs.len());
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        for (cid, vk_buf, plan, writer_fence) in jobs {
+            max_writer_fence = max_writer_fence.max(writer_fence);
+            let total_bytes = plan.total_bytes;
+            let pool_idx = self
+                .resident_ssbos
+                .eager_staging_pool
+                .iter()
+                .position(|b| b.size_bytes >= total_bytes);
+            let stg = if let Some(idx) = pool_idx {
+                self.resident_ssbos.eager_staging_pool.swap_remove(idx)
+            } else {
+                let alloc_bytes = total_bytes.next_power_of_two().max(4096);
+                match VkBufferEntry::create_readback(ctx, alloc_bytes, BufUse::TRANSFER_DST) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        for (_, _, _, b, _) in staged.drain(..) {
+                            if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL
+                            {
+                                self.resident_ssbos.eager_staging_pool.push(b);
+                            } else {
+                                b.destroy(ctx);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            };
+            let mut regions = Vec::with_capacity(plan.spans.len());
+            for &(start, end, stg_off) in &plan.spans {
+                regions.push(vk::BufferCopy {
+                    src_offset: start as u64,
+                    dst_offset: stg_off,
+                    size: (end.saturating_sub(start)) as u64,
+                });
+            }
+            staged.push((cid, vk_buf, plan, stg, regions));
+        }
+        let (h, dev) = dev_handles(ctx)?;
+        let main_sem = h.timeline_semaphore;
+        let copy_slices: Vec<(vk::Buffer, vk::Buffer, &[vk::BufferCopy])> = staged
+            .iter()
+            .map(|&(_, src, _, ref stg, ref regs)| (src, stg.buffer, regs.as_slice()))
+            .collect();
+        let side_res = match self.side_queue.as_mut() {
+            Some(sq) => sq.submit_copies(
+                dev,
+                main_sem,
+                submitted_main,
+                max_writer_fence,
+                &copy_slices,
+            ),
+            None => Ok(None),
+        };
+        let side_val = match side_res {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                for (_, _, _, b, _) in staged {
+                    if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+                        self.resident_ssbos.eager_staging_pool.push(b);
+                    } else {
+                        b.destroy(ctx);
+                    }
+                }
+                return Ok(false);
+            }
+            Err(e) => {
+                for (_, _, _, b, _) in staged {
+                    if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+                        self.resident_ssbos.eager_staging_pool.push(b);
+                    } else {
+                        b.destroy(ctx);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let applied_overlay_patch_seq = self.last_applied_overlay_patch_seq();
+        let mut retired_staging: Vec<VkBufferEntry> = Vec::new();
+        for (cid, _, plan, stg, _) in staged {
+            let early = PendingEagerSsboReadback {
+                plan,
+                fence: side_val,
+                on_side_queue: true,
+                staging: stg,
+                applied_overlay_patch_seq,
+                refused: false,
+            };
+            if let Some(old) = self.resident_ssbos.eager_readbacks.insert(cid, early) {
+                retired_staging.push(old.staging);
+            }
+        }
+        if !retired_staging.is_empty() {
+            let mut gone = DrawTransient::empty();
+            gone.owned_buffers = retired_staging;
+            self.retire(gone);
+        }
+        if let Some(counter) = self
+            .perf
+            .vk_submits_by_cause
+            .get(super::perf::SubmitCause::SideCopy as usize)
+        {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn try_submit_all_ready_eager_ssbos_on_side_queue(&mut self) -> Res<bool> {
+        self.try_submit_eager_ssbos_on_side_queue(None)
     }
 
     /// Returns the live Vulkan device and timeline semaphore for off-worker fence waits.
@@ -2237,7 +2504,7 @@ impl Maxwell3dVkSession {
         &mut self,
         primary_ssbos: Vec<EarlyCopy>,
         primary_report_ids: &[u64],
-    ) -> Res<Option<u64>> {
+    ) -> Res<Option<UrgentLandWait>> {
         let primary_parts: Vec<SsboPart> = primary_ssbos.iter().map(|c| c.part.clone()).collect();
         let (primary_jobs, _) = if primary_parts.is_empty() {
             (Vec::new(), 0)
@@ -2245,9 +2512,17 @@ impl Maxwell3dVkSession {
             self.resident_ssbos
                 .collect_dirty_copy_jobs(Some(&primary_parts))
         };
-        let need_ssbo_submit = !primary_jobs.is_empty()
+        let mut need_ssbo_submit = !primary_jobs.is_empty()
             && self.resident_ssbos.early_copies_of(&primary_jobs).is_none();
         let need_report_submit = self.has_recorded_zpass_reports(primary_report_ids);
+        if need_ssbo_submit && !need_report_submit && self.side_queue.is_some() {
+            if !primary_ssbos.is_empty() {
+                self.resident_ssbos.ask_early_copies(&primary_ssbos);
+            }
+            let primary_cids: Vec<u64> = primary_jobs.iter().map(|&(cid, ..)| cid).collect();
+            let _ = self.try_submit_eager_ssbos_on_side_queue(Some(&primary_cids))?;
+            need_ssbo_submit = self.resident_ssbos.early_copies_of(&primary_jobs).is_none();
+        }
         if need_ssbo_submit || need_report_submit {
             if !primary_ssbos.is_empty() {
                 self.resident_ssbos.ask_early_copies(&primary_ssbos);
@@ -2270,16 +2545,36 @@ impl Maxwell3dVkSession {
                 early.refused = false;
             }
         }
-        let ssbo_fence = (!primary_jobs.is_empty())
+        let ssbo_fences = (!primary_jobs.is_empty())
             .then(|| self.resident_ssbos.early_copies_of(&primary_jobs))
             .flatten();
+        let (ssbo_main_fence, ssbo_side_fence) = ssbo_fences.unwrap_or((0, 0));
+        let completed_side = if ssbo_side_fence > 0 {
+            self.query_completed_side_timeline()?
+        } else {
+            0
+        };
+        if ssbo_side_fence > completed_side && primary_report_ids.is_empty() && ssbo_main_fence == 0
+        {
+            return Ok(Some(UrgentLandWait::Side(ssbo_side_fence)));
+        }
         let completed = self.query_completed_timeline()?;
         let report_fence = self.settle_and_find_zpass_report_fence(primary_report_ids, completed)?;
-        let wait_fence = match (ssbo_fence, report_fence) {
+        let main_wait = match (
+            (ssbo_main_fence > 0).then_some(ssbo_main_fence),
+            report_fence,
+        ) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
-        };
-        Ok(wait_fence.filter(|&f| f > completed))
+        }
+        .filter(|&f| f > completed);
+        if let Some(f) = main_wait {
+            return Ok(Some(UrgentLandWait::Main(f)));
+        }
+        if ssbo_side_fence > completed_side {
+            return Ok(Some(UrgentLandWait::Side(ssbo_side_fence)));
+        }
+        Ok(None)
     }
 
     /// Makes early copies of `copies`, unless there are some, and waits until the GPU made them.
@@ -2291,11 +2586,17 @@ impl Maxwell3dVkSession {
         }
         if self.resident_ssbos.early_copies_of(&jobs).is_none() {
             self.resident_ssbos.ask_early_copies(&copies);
-            let _ = self.acquire_batched_command_buffer()?;
-            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::SsboRb)?;
+            if self.side_queue.is_some() {
+                let cids: Vec<u64> = jobs.iter().map(|&(cid, ..)| cid).collect();
+                let _ = self.try_submit_eager_ssbos_on_side_queue(Some(&cids))?;
+            }
+            if self.resident_ssbos.early_copies_of(&jobs).is_none() {
+                let _ = self.acquire_batched_command_buffer()?;
+                self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::SsboRb)?;
+            }
         }
         match self.resident_ssbos.early_copies_of(&jobs) {
-            Some(fence) => {
+            Some(fences) => {
                 // Re-arm any previously refused (still current) eager copy covering `jobs` so the
                 // caller's immediate `finish_copies()` lands it instead of falling back to a
                 // synchronous `SubmitGate` + `readback_dirty_resident_ssbos` round-trip.
@@ -2304,7 +2605,7 @@ impl Maxwell3dVkSession {
                         early.refused = false;
                     }
                 }
-                self.wait_for_early_copies(fence)
+                self.wait_for_early_ssbo_copies(fences)
             }
             None => Ok(()),
         }
@@ -2318,25 +2619,28 @@ impl Maxwell3dVkSession {
         if jobs.is_empty() || total_bytes == 0 {
             return Ok(Vec::new());
         }
-        if let Some(fence) = self.resident_ssbos.early_copies_of(&jobs) {
-            if let Some(ctx) = self.context.as_ref()
-                && let Ok((h, dev)) = dev_handles(ctx)
-            {
-                // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-                let completed =
-                    unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
-                if completed >= fence {
-                    self.perf
-                        .ssbo_rb_early_ready
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    self.perf
-                        .ssbo_rb_early_inflight
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+        if let Some((main_fence, side_fence)) = self.resident_ssbos.early_copies_of(&jobs) {
+            let main_done = if main_fence > 0 {
+                self.query_completed_timeline().unwrap_or(0) >= main_fence
+            } else {
+                true
+            };
+            let side_done = if side_fence > 0 {
+                self.query_completed_side_timeline().unwrap_or(0) >= side_fence
+            } else {
+                true
+            };
+            if main_done && side_done {
+                self.perf
+                    .ssbo_rb_early_ready
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.perf
+                    .ssbo_rb_early_inflight
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             // Every asked byte is on its way: neither a submission nor another copy is needed.
-            self.wait_for_early_copies(fence)?;
+            self.wait_for_early_ssbo_copies((main_fence, side_fence))?;
             let changed = self.resident_ssbos.diff_dirty_from_early_copies(&jobs)?;
             self.resident_ssbos.landed(parts);
             return Ok(changed);

@@ -1536,6 +1536,18 @@ impl FastmemArena {
         Ok(())
     }
 
+    /// Protection of a committed host page. Windows says it of a shared view: there
+    /// [`Self::protect_shared_unlocked`] changes it without telling `state`.
+    fn committed_protect(&self, state: &ArenaState, page: u64) -> Option<VmProtect> {
+        let kept = state.committed_pages.get(page)?;
+        #[cfg(windows)]
+        if self.shares_physical_backing() {
+            let at = page.checked_mul(self.host_page_size.get())?;
+            return self.subrange_ptr(at).ok().and_then(query_os_protect);
+        }
+        Some(kept)
+    }
+
     /// Reads bytes from a committed/mapped, readable subrange `[offset, offset + dst.len())`.
     ///
     /// Uses `AtomicU8` with `Ordering::Relaxed` to remain free of Rust data-race UB when fastmem
@@ -1551,7 +1563,7 @@ impl FastmemArena {
         let state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            let Some(prot) = state.committed_pages.get(page) else {
+            let Some(prot) = self.committed_protect(&state, page) else {
                 return Err(OsVmError::UncommittedRange { offset, len });
             };
             if !prot.is_readable() {
@@ -1582,7 +1594,7 @@ impl FastmemArena {
         let state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            let Some(prot) = state.committed_pages.get(page) else {
+            let Some(prot) = self.committed_protect(&state, page) else {
                 return Err(OsVmError::UncommittedRange { offset, len });
             };
             if !prot.is_writable() {

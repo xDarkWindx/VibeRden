@@ -50814,20 +50814,40 @@ mod tests {
 
         let (tx, rx) = mpsc::sync_channel(4);
         let (_ret_tx, ret_rx) = mpsc::sync_channel(4);
+        let (image_host, image_view) = (Arc::clone(&host), Arc::clone(&as_view));
+        let (image_gate, image_lands) = (Arc::clone(&gate), land_handle.clone());
+        let (done, is_done) = mpsc::channel();
         let image_stage = std::thread::spawn(move || {
-            let came = rx.recv_timeout(std::time::Duration::from_secs(5));
-            if let Ok(super::ImageStageMsg::OpBatch(batch)) = came {
+            let mut guards = [image_host
+                .open_producer_view(super::GPU_IMAGE_WRITER_ID)
+                .unwrap()];
+            // One report that stands on the page, and the one that the other thread holds back.
+            for _ in 0..2 {
+                let came = rx.recv_timeout(std::time::Duration::from_secs(5));
+                let Ok(super::ImageStageMsg::OpBatch(batch)) = came else {
+                    // Lets the other thread go on, so that the test fails instead of hanging.
+                    progress.advance_to(u64::MAX);
+                    return (false, image);
+                };
+                let _commands = image_gate.run_image_commands();
+                let mut bus = super::CliGpuMemoryBus {
+                    guards: &mut guards,
+                    as_space: &image_view,
+                    syncpoints: &mut SyncpointTable::new(),
+                    published_syncpoints: None,
+                    gpu_ticks: 0,
+                    land_handle: image_lands.as_ref(),
+                    scratch: &RefCell::new(super::CliBusScratch::default()),
+                };
                 for op in batch.ops {
                     if let super::BatchedImageOp::Op(op) = op {
-                        image.execute_op_no_bus_deferred_progress(op).unwrap();
+                        image.execute_op_deferred_progress(op, &mut bus).unwrap();
                     }
                 }
                 progress.advance_to(batch.max_op_seq);
-                return (true, image);
+                done.send(()).unwrap();
             }
-            // Lets the other thread go on, so that the test fails instead of hanging.
-            progress.advance_to(u64::MAX);
-            (false, image)
+            (true, image)
         });
 
         let mut guards = vec![
@@ -50845,7 +50865,6 @@ mod tests {
             land_handle: land_handle.as_ref(),
             scratch: &scratch,
         };
-        let commands = gate.run_commands();
         let unsent = super::UnsentImageOps::of_this_thread(tx, ret_rx, Arc::new(AtomicU64::new(0)));
         let report = super::Maxwell3dReportWrite {
             value: Maxwell3dReportValue::ZPass(super::ChannelHandle::from_raw_parts(1, 1).unwrap()),
@@ -50853,7 +50872,14 @@ mod tests {
             byte_len: 16,
         };
         let op = data.prepare_zpass_report(&report, &mut bus);
-        assert!(!op.needs_bus(), "the report waits for the card");
+        unsent.borrow_mut().push(super::BatchedImageOp::Op(op));
+        // Watched, or the report would leave the page open and the write below would not wait.
+        host.arm_ro_and_snapshot_physical_pages(&[(GuestPAddr::new(PAGE), ByteLen::new(0x1000))])
+            .unwrap();
+        unsent.borrow_mut().send();
+        is_done.recv().unwrap();
+        let commands = gate.run_commands();
+        let op = data.prepare_zpass_report(&report, &mut bus);
         unsent.borrow_mut().push(super::BatchedImageOp::Op(op));
         let beside = GuestVAddr::new(PAGE + 0x100);
         let written = guards[0].write_bytes_draining_full_log(beside, &[7; 4]);

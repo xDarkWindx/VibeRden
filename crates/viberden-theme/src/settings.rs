@@ -32,6 +32,9 @@ const ADDED_TO_PRESET_BEFORE: (&str, &str) = ("image_alias", "gpu");
 const RESIDENCY: &str = "gpu_residency";
 /// Maximum persisted settings file size (`64 KiB`).
 pub const MAX_SETTINGS_BYTES: usize = 65_536;
+
+/// Most places for the save states of a game.
+pub const MAX_STATE_PLACES: u8 = 9;
 /// Minimum log aggregation window in seconds (`1 s`).
 pub const MIN_LOG_WINDOW_SECS: u8 = 1;
 /// Maximum log aggregation window in seconds (`30 s`).
@@ -578,6 +581,8 @@ pub struct GuiSettings {
     pub show_state_overlay: bool,
     /// Where it does.
     pub state_overlay_corner: OverlayAnchor,
+    /// Places for the save states of each game, from 1 to [`MAX_STATE_PLACES`].
+    pub state_places: u8,
     /// Optional user custom themes folder.
     pub custom_themes_dir: Option<String>,
     /// Optional Vibeden-compatible metadata & artwork root folder (`user/config`).
@@ -639,6 +644,7 @@ impl Default for GuiSettings {
             show_overlay: true,
             show_state_overlay: true,
             state_overlay_corner: OverlayAnchor::BottomLeft,
+            state_places: 3,
             custom_themes_dir: None,
             metadata_dir: None,
             game_dirs: Vec::new(),
@@ -947,6 +953,7 @@ impl GuiSettings {
         let _ = writeln!(out, "show_state_overlay={}", self.show_state_overlay);
         let corner = self.state_overlay_corner.id();
         let _ = writeln!(out, "state_overlay_corner={corner}");
+        let _ = writeln!(out, "state_places={}", self.state_places);
         if let Some(ref dir) = self.custom_themes_dir {
             let _ = writeln!(out, "custom_themes_dir={dir}");
         }
@@ -1103,6 +1110,10 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
         "show_state_overlay" => cfg.show_state_overlay = parse_bool(val, key, line)?,
         "state_overlay_corner" => {
             cfg.state_overlay_corner = OverlayAnchor::from_id(val).ok_or_else(invalid)?;
+        }
+        "state_places" => {
+            let places = val.parse().ok().filter(|n| (1..=MAX_STATE_PLACES).contains(n));
+            cfg.state_places = places.ok_or_else(invalid)?;
         }
         "custom_themes_dir" => cfg.custom_themes_dir = opt_nonempty(val),
         "metadata_dir" => cfg.metadata_dir = opt_nonempty(val),

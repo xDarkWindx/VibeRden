@@ -1,5 +1,7 @@
-//! The save states of a game: five places in its folder, and the one that is being written.
+//! The save states of a game: the numbered places in its folder, the backup of the state that was
+//! overwritten last, and the one that is being written.
 
+use std::cmp::Reverse;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -10,14 +12,37 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 use viberden_control::wire::{decode_response_line, save_state_request_line};
 
-/// Places for each game.
-pub(crate) const PLACES: usize = 5;
+/// Where a state of a game is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// One of those that the player saves into, from 1.
+    Number(u8),
+    /// What was in the place that was saved into last. It can only be loaded.
+    Backup,
+}
+
+impl Place {
+    fn file_name(self) -> String {
+        match self {
+            Self::Number(number) => format!("{number}.vrstate"),
+            Self::Backup => String::from("backup.vrstate"),
+        }
+    }
+
+    pub(crate) fn name(self) -> String {
+        match self {
+            Self::Number(number) => format!("Posição {number}"),
+            Self::Backup => String::from("Backup"),
+        }
+    }
+}
 
 /// What the player asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StateCommand {
-    Save(usize),
-    Load(usize),
+    /// Into the place with this number.
+    Save(u8),
+    Load(Place),
 }
 
 /// How far the game is.
@@ -140,16 +165,31 @@ impl Loading {
 }
 
 /// The states of the running game.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct GameStates {
     folder: Option<PathBuf>,
-    made: [Option<SystemTime>; PLACES],
-    last: usize,
-    saving: Option<(usize, Receiver<Result<(), String>>)>,
+    /// The places that are there, and when the state in each of them was made.
+    made: Vec<(Place, Option<SystemTime>)>,
+    last: u8,
+    saving: Option<Receiver<Result<(), String>>>,
     /// What the player wants to load once the file that is being written is complete.
-    next: Option<usize>,
+    next: Option<Place>,
     loading: Option<Loading>,
     progress: Option<StateProgress>,
+}
+
+impl Default for GameStates {
+    fn default() -> Self {
+        Self {
+            folder: None,
+            made: Vec::new(),
+            last: 1,
+            saving: None,
+            next: None,
+            loading: None,
+            progress: None,
+        }
+    }
 }
 
 /// The folder name of a game: what is left of `key` when a path cannot hold all of it.
@@ -163,45 +203,65 @@ fn folder_name(key: &str) -> String {
 }
 
 impl GameStates {
-    /// The states of the game `key` below `root`.
-    pub(crate) fn of(root: &Path, key: &str) -> Self {
+    /// The states of the game `key` below `root`, in places up to the number `places`.
+    pub(crate) fn of(root: &Path, key: &str, places: u8) -> Self {
         let mut states = Self {
             folder: Some(root.join(folder_name(key))),
             ..Self::default()
         };
-        states.look();
-        let newest = (0..PLACES).max_by_key(|&place| states.made(place));
-        states.last = newest.unwrap_or_default();
+        states.set_places(places);
+        let newest = (states.numbered()).max_by_key(|&(number, made)| (made, Reverse(number)));
+        states.last = newest.map_or(1, |(number, _)| number);
         states
+    }
+
+    /// The player wants places up to the number `places`. What is in the others stays on the disk.
+    pub(crate) fn set_places(&mut self, places: u8) {
+        if self.numbered().count() == usize::from(places) {
+            return;
+        }
+        let numbered = (1..=places).map(Place::Number);
+        self.made = (numbered.chain([Place::Backup]))
+            .map(|place| (place, None))
+            .collect();
+        self.last = self.last.min(places);
+        self.look();
     }
 
     /// Reads from disk which places are taken.
     fn look(&mut self) {
-        for place in 0..PLACES {
-            let made = (self.path(place)).and_then(|path| fs::metadata(path).ok()?.modified().ok());
-            if let Some(slot) = self.made.get_mut(place) {
-                *slot = made;
-            }
+        let Some(folder) = &self.folder else {
+            return;
+        };
+        for (place, made) in &mut self.made {
+            let file = fs::metadata(folder.join(place.file_name()));
+            *made = file.and_then(|file| file.modified()).ok();
         }
     }
 
-    fn path(&self, place: usize) -> Option<PathBuf> {
-        let folder = self.folder.as_ref()?;
-        Some(folder.join(format!("{}.vrstate", place.saturating_add(1))))
+    fn path(&self, place: Place) -> Option<PathBuf> {
+        Some(self.folder.as_ref()?.join(place.file_name()))
     }
 
-    /// When the state in `place` was made.
-    pub(crate) fn made(&self, place: usize) -> Option<SystemTime> {
-        self.made.get(place).copied().flatten()
+    /// All places, and when the state in each of them was made.
+    pub(crate) fn places(&self) -> impl Iterator<Item = (Place, Option<SystemTime>)> + '_ {
+        self.made.iter().copied()
+    }
+
+    fn numbered(&self) -> impl Iterator<Item = (u8, Option<SystemTime>)> + '_ {
+        self.places().filter_map(|(place, made)| match place {
+            Place::Number(number) => Some((number, made)),
+            Place::Backup => None,
+        })
     }
 
     /// When the newest state was made.
     pub(crate) fn newest(&self) -> Option<SystemTime> {
-        self.made.iter().copied().flatten().max()
+        self.numbered().filter_map(|(_, made)| made).max()
     }
 
-    /// The place that the keys use: the one used last.
-    pub(crate) const fn last(&self) -> usize {
+    /// The number of the place that the keys use: the one used last.
+    pub(crate) const fn last(&self) -> u8 {
         self.last
     }
 
@@ -247,46 +307,49 @@ impl GameStates {
     }
 
     /// The file to load from `place`, if there is one.
-    pub(crate) fn load(&mut self, place: usize) -> Option<PathBuf> {
+    pub(crate) fn load(&mut self, place: Place) -> Option<PathBuf> {
         let path = self.path(place).filter(|path| path.is_file())?;
-        self.last = place;
+        if let Place::Number(number) = place {
+            self.last = number;
+        }
         Some(path)
     }
 
     /// Whether `place` can be loaded now. While a state is being written that waits for its end:
     /// the game goes on before the file is complete, and what is there until then is the old one.
-    pub(crate) fn can_load_now(&mut self, place: usize) -> bool {
+    pub(crate) fn can_load_now(&mut self, place: Place) -> bool {
         self.next = self.is_saving().then_some(place);
         !self.is_saving()
     }
 
     /// The place that waited for the end of a save, once.
-    pub(crate) fn take_next(&mut self) -> Option<usize> {
+    pub(crate) fn take_next(&mut self) -> Option<Place> {
         if self.is_saving() {
             return None;
         }
         self.next.take()
     }
 
-    /// Asks the emulator behind `pipe` to write its session into `place`.
-    pub(crate) fn save(&mut self, place: usize, pipe: String, ctx: &egui::Context) {
-        let Some(path) = self.path(place).filter(|_| !self.is_saving()) else {
+    /// Asks the emulator behind `pipe` to write its session into the place `number`. What is there
+    /// becomes the backup.
+    pub(crate) fn save(&mut self, number: u8, pipe: String, ctx: &egui::Context) {
+        let files = (self.path(Place::Number(number))).zip(self.path(Place::Backup));
+        let Some((path, backup)) = files.filter(|_| !self.is_saving()) else {
             return;
         };
         let (answer, saved) = mpsc::channel();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = answer.send(ask_to_save(&pipe, &path));
+            let _ = answer.send(ask_to_save(&pipe, &path, &backup));
             ctx.request_repaint();
         });
-        (self.last, self.saving) = (place, Some((place, saved)));
+        (self.last, self.saving) = (number, Some(saved));
     }
 
     /// What came of the state that was being written, once.
-    pub(crate) fn poll(&mut self) -> Option<Result<usize, String>> {
-        let (place, saved) = self.saving.as_ref()?;
-        let outcome = match saved.try_recv() {
-            Ok(outcome) => outcome.map(|()| *place),
+    pub(crate) fn poll(&mut self) -> Option<Result<(), String>> {
+        let outcome = match self.saving.as_ref()?.try_recv() {
+            Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(String::from("no answer")),
         };
@@ -297,14 +360,14 @@ impl GameStates {
 }
 
 /// Writes the request into the control pipe and waits for the answer, which takes seconds.
-fn ask_to_save(pipe: &str, path: &Path) -> Result<(), String> {
-    let path = path
-        .to_str()
+fn ask_to_save(pipe: &str, path: &Path, backup: &Path) -> Result<(), String> {
+    let (path, backup) = (path.to_str())
+        .zip(backup.to_str())
         .ok_or("the folder has a name that is not text")?;
     let mut stream = (OpenOptions::new().read(true).write(true))
         .open(pipe)
         .map_err(|err| err.to_string())?;
-    let request = save_state_request_line(1, path) + "\n";
+    let request = save_state_request_line(1, path, Some(backup)) + "\n";
     (stream.write_all(request.as_bytes()))
         .and_then(|()| stream.flush())
         .map_err(|err| err.to_string())?;
@@ -323,19 +386,35 @@ mod tests {
         let folder = root.join("0400486024DEC000");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("3.vrstate"), b"state").unwrap();
-        let mut states = GameStates::of(&root, "0400486024DEC000");
-        let taken: Vec<bool> = (0..PLACES).map(|p| states.made(p).is_some()).collect();
+        let mut states = GameStates::of(&root, "0400486024DEC000", 3);
+        let taken = |states: &GameStates| -> Vec<(Place, bool)> {
+            (states.places().map(|(place, made)| (place, made.is_some()))).collect()
+        };
+        let [one, two, three] = [1, 2, 3].map(Place::Number);
+        let only_three = [(one, false), (two, false), (three, true)];
+        assert_eq!(taken(&states), [&only_three[..], &[(Place::Backup, false)]].concat());
         // The keys go on with the newest one.
-        let (last, newest) = (states.last(), states.newest());
-        let (empty, there) = (states.load(0), states.load(2));
-        fs::remove_dir_all(&root).unwrap();
-        assert_eq!(taken, [false, false, true, false, false]);
-        assert!(newest.is_some());
-        assert_eq!(newest, states.made(2));
+        assert_eq!(states.last(), 3);
+        assert!(states.newest().is_some());
         assert_eq!(GameStates::default().newest(), None);
-        assert_eq!(last, 2);
-        assert_eq!((empty, there), (None, Some(folder.join("3.vrstate"))));
-        assert_eq!(states.load(2), None, "the file is gone");
+        assert_eq!(states.load(one), None);
+        assert_eq!(states.load(three), Some(folder.join("3.vrstate")));
+
+        // With fewer places the keys take the last one, and the state comes back with the place.
+        states.set_places(2);
+        assert_eq!((states.last(), states.newest()), (2, None));
+        states.set_places(3);
+        assert!(taken(&states).contains(&(three, true)));
+
+        // The backup is loaded, but the keys do not go on with it.
+        fs::rename(folder.join("3.vrstate"), folder.join("backup.vrstate")).unwrap();
+        let mut states = GameStates::of(&root, "0400486024DEC000", 3);
+        assert_eq!((states.last(), states.newest()), (1, None));
+        assert_eq!(taken(&states).last(), Some(&(Place::Backup, true)));
+        assert_eq!(states.load(Place::Backup), Some(folder.join("backup.vrstate")));
+        assert_eq!(states.last(), 1);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(states.load(Place::Backup), None, "the file is gone");
     }
 
     #[test]
@@ -399,7 +478,7 @@ mod tests {
         let mut states = GameStates::default();
         let now = Instant::now();
         let (_answer, saved) = mpsc::channel();
-        states.saving = Some((1, saved));
+        states.saving = Some(saved);
         let mut shown = |step| {
             states.follow(step, GameNow::Shown, now);
             states.progress().map(StateProgress::text)
@@ -420,15 +499,15 @@ mod tests {
     #[test]
     fn loading_waits_for_the_file_that_is_being_written() {
         let mut states = GameStates::default();
-        assert!(states.can_load_now(2));
+        assert!(states.can_load_now(Place::Number(2)));
         assert_eq!(states.take_next(), None);
         let (answer, saved) = mpsc::channel();
-        states.saving = Some((1, saved));
-        assert!(!states.can_load_now(1));
+        states.saving = Some(saved);
+        assert!(!states.can_load_now(Place::Backup));
         assert_eq!(states.take_next(), None);
         answer.send(Ok(())).unwrap();
-        assert_eq!(states.poll(), Some(Ok(1)));
-        assert_eq!(states.take_next(), Some(1));
+        assert_eq!(states.poll(), Some(Ok(())));
+        assert_eq!(states.take_next(), Some(Place::Backup));
         assert_eq!(states.take_next(), None);
     }
 }

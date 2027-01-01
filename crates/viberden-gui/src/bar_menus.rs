@@ -15,7 +15,7 @@ use crate::settings_ui::{
     aspect_ratio_label, first_overlay_palette_default, gamepad_layout_label, gamepad_slot_label,
     overlay_palette_choices, sync_linked_layers, ui_palette_choices,
 };
-use crate::states::{GameStates, PLACES, StateCommand};
+use crate::states::{GameStates, Place, StateCommand};
 
 /// Between two columns of a menu. A separator there would stretch the menu to the whole window.
 const COLUMN_GAP: f32 = 14.0;
@@ -307,15 +307,19 @@ pub(crate) fn states_menu(
     menu(ui, button, "states", true, |ui| {
         heading(ui, "Estados salvos");
         egui::Grid::new("state_places").show(ui, |ui| {
-            for place in 0..PLACES {
-                let made = states.made(place);
+            for (place, made) in states.places() {
                 let when = made.map_or_else(|| String::from("vazia"), ago);
                 let mut picked = None;
-                ui.label(format!("Posição {}", place.saturating_add(1)));
+                let label = ui.label(place.name());
                 ui.weak(when);
-                let save = ui.add_enabled(!states.is_saving(), egui::Button::new("Salvar"));
-                if save.clicked() {
-                    picked = Some(StateCommand::Save(place));
+                if let Place::Number(number) = place {
+                    let save = ui.add_enabled(!states.is_saving(), egui::Button::new("Salvar"));
+                    if save.clicked() {
+                        picked = Some(StateCommand::Save(number));
+                    }
+                } else {
+                    label.on_hover_text("O que estava na posição antes do último Salvar");
+                    ui.label("");
                 }
                 let load = ui.add_enabled(made.is_some(), egui::Button::new("Carregar"));
                 if load.clicked() {
@@ -328,7 +332,7 @@ pub(crate) fn states_menu(
                 }
             }
         });
-        let last = states.last().saturating_add(1);
+        let last = states.last();
         heading(ui, &format!("F5 salva e F9 carrega a posição {last}"));
     });
 }
@@ -600,6 +604,31 @@ mod tests {
             LiveCommand::OpenControls,
         ];
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn the_backup_is_loaded_but_not_saved_into() {
+        let root = std::env::temp_dir().join(format!("viberden-menu-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("game")).unwrap();
+        std::fs::write(root.join("game/backup.vrstate"), b"state").unwrap();
+        let states = GameStates::of(&root, "game", 2);
+        std::fs::remove_dir_all(&root).unwrap();
+        let mut out = Vec::new();
+        let mut screen = Screen::new();
+        let mut menus = |ui: &Ui, button: &Response| states_menu(ui, button, &states, &mut out);
+        screen.frame(Vec::new(), &mut menus);
+        screen.click("Abrir", &mut menus);
+        let count = |text: &str| screen.texts.iter().filter(|(t, _)| t == text).count();
+        assert_eq!((count("Salvar"), count("Carregar")), (2, 3));
+        assert!(screen.shows("Posição 2") && !screen.shows("Posição 3"));
+        assert!(screen.shows("F5 salva e F9 carrega a posição 1"));
+        screen.click("Salvar", &mut menus);
+        // Only the last line has something to load.
+        screen.click("Abrir", &mut menus);
+        screen.texts.reverse();
+        screen.click("Carregar", &mut menus);
+        let expected = [StateCommand::Save(1), StateCommand::Load(Place::Backup)];
+        assert_eq!(out, expected.map(LiveCommand::State));
     }
 
     #[test]

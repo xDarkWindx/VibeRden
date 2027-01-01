@@ -23,7 +23,7 @@ use viberden_control::wire::{
 };
 use viberden_gpu_vk::{RdcCapture, RdcCaptureState};
 
-use crate::save_state::SaveStates;
+use crate::save_state::{SaveStates, StatePlace};
 
 /// Maximum queued input commands buffered by the control server before rejecting with `queue_full`.
 const MAX_PENDING_INPUTS: usize = 256;
@@ -319,9 +319,13 @@ fn dispatch_screenshot(
 
 /// Answers when the file is complete. The caller gave up the lock of the control state, so the
 /// other commands go on meanwhile.
-fn dispatch_save_state(id: Option<u64>, live: &LiveControlMetrics, path: &str) -> WireResponse {
+fn dispatch_save_state(
+    id: Option<u64>,
+    live: &LiveControlMetrics,
+    place: StatePlace,
+) -> WireResponse {
     let (answer, saved) = std::sync::mpsc::sync_channel(1);
-    let asked = live.states.save(std::path::PathBuf::from(path), answer);
+    let asked = live.states.save(place, answer);
     // The game stood still: the run is no longer a measurement.
     live.benchmark_valid.store(false, Ordering::Release);
     let ended = |_| Err(String::from("the session ended before the save state"));
@@ -512,10 +516,14 @@ pub(crate) fn dispatch_wire_request(
         }
         WireCommand::CaptureRdc => dispatch_capture_rdc(id, &guard.live),
         WireCommand::Screenshot => dispatch_screenshot(id, guard),
-        WireCommand::SaveState { path } => {
+        WireCommand::SaveState { path, backup } => {
             let live = Arc::clone(&guard.live);
             drop(guard);
-            dispatch_save_state(id, &live, &path)
+            let place = StatePlace {
+                path: path.into(),
+                backup: backup.map(Into::into),
+            };
+            dispatch_save_state(id, &live, place)
         }
         WireCommand::Quit => {
             guard.quit_requested.store(true, Ordering::Release);

@@ -122,6 +122,24 @@ impl Drop for Teller {
     }
 }
 
+/// Where a state goes.
+#[derive(Debug, Clone)]
+pub(crate) struct StatePlace {
+    pub(crate) path: PathBuf,
+    /// Where the state goes that is at `path` until then, if it is to be kept.
+    pub(crate) backup: Option<PathBuf>,
+}
+
+impl StatePlace {
+    /// Takes in the complete file `written`.
+    fn take(&self, written: &Path) -> std::io::Result<()> {
+        if let Some(backup) = self.backup.as_ref().filter(|_| self.path.exists()) {
+            fs::rename(&self.path, backup)?;
+        }
+        fs::rename(written, &self.path)
+    }
+}
+
 /// What was written, for the log.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SavedState {
@@ -205,11 +223,11 @@ impl StateSession {
         Arc::clone(&self.cuts)
     }
 
-    /// Asks for a save state in `path`. The answer comes when the file is complete, and the game goes
+    /// Asks for a save state in `place`. The answer comes when the file is complete, and the game goes
     /// on some time before that. The thread that writes the file is left in `writer`.
     fn request(
         &self,
-        path: PathBuf,
+        place: StatePlace,
         answer: SyncSender<Result<SavedState, String>>,
         writer: Arc<Mutex<Option<JoinHandle<()>>>>,
     ) -> Result<(), String> {
@@ -217,7 +235,7 @@ impl StateSession {
         self.cuts
             .ask(Box::new(move |cut| {
                 let begun = (cut.map_err(FileError::from))
-                    .and_then(|cut| session.write(cut, path, answer.clone()));
+                    .and_then(|cut| session.write(cut, place, answer.clone()));
                 match begun {
                     Ok(thread) => *lock(&writer) = Some(thread),
                     Err(err) => {
@@ -246,7 +264,7 @@ impl StateSession {
     fn write(
         &self,
         cut: &mut dyn GuestCut,
-        path: PathBuf,
+        place: StatePlace,
         answer: SyncSender<Result<SavedState, String>>,
     ) -> Result<JoinHandle<()>, FileError> {
         let started = Instant::now();
@@ -281,7 +299,7 @@ impl StateSession {
         let writer = thread::Builder::new()
             .name(String::from("viberden-state-file"))
             .spawn(move || {
-                let written = write_file(&path, &info, &state, &packed, &teller.0, |goes_on| {
+                let written = write_file(&place, &info, &state, &packed, &teller.0, |goes_on| {
                     known_code.runs(goes_on.checked_add(WATCHED).unwrap_or(goes_on))
                 });
                 // Whoever still packs learns from this that there is no use in it.
@@ -314,17 +332,17 @@ const ANOTHER: &str = "another save state is being made";
 /// Writes the file from what comes in `packed` and returns its length, how many blocks of code
 /// `code_since` the game went on it brings, and how long the game stood still. The state that is there stays until the new one is complete.
 fn write_file(
-    path: &Path,
+    place: &StatePlace,
     info: &StateInfo,
     state: &[u8],
     packed: &Receiver<Result<Packed, FileError>>,
     count: &BlockCount,
     code_since: impl FnOnce(Instant) -> Vec<Vec<u64>>,
 ) -> Result<(u64, usize, u128), FileError> {
-    if let Some(folder) = path.parent() {
+    if let Some(folder) = place.path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let unfinished = path.with_extension("part");
+    let unfinished = place.path.with_extension("part");
     let write = || -> Result<(u64, usize, u128), FileError> {
         let out = BufWriter::with_capacity(BLOCK_BYTES, File::create(&unfinished)?);
         let mut file = StateFileWriter::new(out, info)?;
@@ -348,7 +366,7 @@ fn write_file(
         file.sync_all()?;
         let file_bytes = file.metadata()?.len();
         drop(file);
-        fs::rename(&unfinished, path)?;
+        place.take(&unfinished)?;
         Ok((file_bytes, runs.iter().map(Vec::len).sum(), still_ms))
     };
     let written = write();
@@ -433,10 +451,10 @@ impl SaveStates {
         OpenForStates(self)
     }
 
-    /// Writes the running session into `path`, see [`StateSession::request`].
+    /// Writes the running session into `place`, see [`StateSession::request`].
     pub(crate) fn save(
         &self,
-        path: PathBuf,
+        place: StatePlace,
         answer: SyncSender<Result<SavedState, String>>,
     ) -> Result<(), String> {
         if (lock(&self.writer).as_ref()).is_some_and(|writer| !writer.is_finished()) {
@@ -445,7 +463,7 @@ impl SaveStates {
         let session = lock(&self.running).clone();
         session
             .ok_or("this session cannot be saved: it needs a 64-bit game with `cpu_threading=multicore`")?
-            .request(path, answer, Arc::clone(&self.writer))
+            .request(place, answer, Arc::clone(&self.writer))
     }
 }
 
@@ -696,8 +714,12 @@ mod tests {
         }
         drop(tx);
         let count = BlockCount::default();
+        let place = StatePlace {
+            path: path.to_owned(),
+            backup: Some(path.with_file_name("backup.vrstate")),
+        };
         let (bytes, code_blocks, still_ms) =
-            write_file(path, &info(), b"the state", &packed, &count, |_| vec![vec![1, u64::MAX]])?;
+            write_file(&place, &info(), b"the state", &packed, &count, |_| vec![vec![1, u64::MAX]])?;
         assert_eq!((code_blocks, still_ms), (2, 3));
         assert_eq!(count.done.into_inner(), 18);
         let code = KnownCode::default();
@@ -731,6 +753,16 @@ mod tests {
         assert!(!path.exists() && !path.with_extension("part").exists());
         let bytes = file_of(&path, &before, true).unwrap();
         assert_eq!(bytes, fs::metadata(&path).unwrap().len());
+
+        // The state that was there becomes the backup, but only for one that is complete.
+        let backup = folder.join("backup.vrstate");
+        assert!(!backup.exists(), "nothing was there before the first one");
+        let first = fs::read(&path).unwrap();
+        assert!(file_of(&path, &after, false).is_err());
+        assert!(!backup.exists() && fs::read(&path).unwrap() == first);
+        file_of(&path, &after, true).unwrap();
+        assert!(fs::read(&backup).unwrap() == first && fs::read(&path).unwrap() != first);
+        fs::rename(&backup, &path).unwrap();
 
         let state = StateToLoad::open(&path).unwrap();
         assert_eq!(state.file.info.title, 7);

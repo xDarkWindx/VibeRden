@@ -1140,6 +1140,14 @@ fn render_appearance_section(
             });
             ui.end_row();
 
+            ui.label("Posições de Save State por jogo:");
+            let places = egui::DragValue::new(&mut settings.state_places)
+                .range(1..=viberden_theme::MAX_STATE_PLACES);
+            let note = "Além do backup, que guarda o que o último Salvar substituiu. Com menos \
+                        posições, os estados das outras continuam no disco.";
+            actions.save_settings |= ui.add(places).on_hover_text(note).changed();
+            ui.end_row();
+
             ui.label("Pasta de Temas Extras:");
             ui.horizontal(|ui| {
                 let text = settings.custom_themes_dir.as_deref().unwrap_or("(nenhuma)");

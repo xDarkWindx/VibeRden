@@ -268,10 +268,11 @@ buffer, descritor ou shader.
   saves pós-EULA/menu e **1 screenshot de referência por cena-chave** de cada jogo, para revalidar
   regressões de imagem e FPS em segundos sem depender de "rodou a 60 FPS = imagem certa" (falta
   de fundo, iluminação ou cena 3D só aparece comparando contra referência real).
-- **Save states (architecture §9.2):** na GUI, menu do jogo ou `F5` (salva) e `F9` (carrega), em cinco posições por título.
+- **Save states (architecture §9.2):** na GUI, menu do jogo ou `F5` (salva) e `F9` (carrega), em três posições por título
+  (de 1 a 9, em Ajustes > Aparência). O que um salvar substitui vira o backup, que só se carrega.
   O progresso aparece na barra de baixo; em tela cheia, no canto escolhido em Ajustes > Aparência, onde também se desliga.
   Pela linha de comando, `viberden-cli run <jogo> --load-state <arquivo.vrstate>`; no pipe de controle, o comando
-  `save_state` com `path`. Servem para chegar a uma cena de teste em segundos, mas não para medir FPS contra uma partida
+  `save_state` com `path` e, para guardar o anterior, `backup`. Servem para chegar a uma cena de teste em segundos, mas não para medir FPS contra uma partida
   normal. Conferir no log `[SaveState] loaded: … not_the_same=none`; a primeira carga depois de trocar de build é mais
   lenta, porque o driver ainda não conhece os pipelines. O arquivo tem a RAM do jogo: fica fora do git.
 - **Políticas formais:** uma única entrada `VIBERDEN_POLICY=nome=modo,...` (além de perfis por

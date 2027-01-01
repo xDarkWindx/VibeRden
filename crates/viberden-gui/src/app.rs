@@ -41,7 +41,7 @@ use crate::settings_ui::{
 use crate::skin::{Skin, style_from_sheet};
 use crate::standard_view::{RunningInput, StandardCommand, show_running_view, show_standard_view};
 use crate::state_bar::show_state_card;
-use crate::states::{GameNow, GameStates, StateCommand};
+use crate::states::{GameNow, GameStates, Place, StateCommand};
 use crate::themed_view::{
     ThemedCommand, ThemedInput, ThemedState, drag_window, draws_close_button, resize_by_edges,
     show_running_bar, show_themed_view, themed_layout, toggle_maximized, window_buttons,
@@ -607,8 +607,7 @@ impl VibeRdenApp {
                     self.states.starts_from_one(self.runner.is_stopping());
                 }
                 None => {
-                    let place = place.saturating_add(1);
-                    self.status_banner = Some(format!("Não há estado na posição {place}"));
+                    self.status_banner = Some(format!("{}: não há estado", place.name()));
                 }
             },
         }
@@ -632,7 +631,7 @@ impl VibeRdenApp {
             ctx.request_repaint_after(STATE_REPAINT);
         }
         match self.states.poll() {
-            Some(Ok(_)) => self.look_for_states(),
+            Some(Ok(())) => self.look_for_states(),
             Some(Err(err)) => self.status_banner = Some(format!("O estado não foi salvo: {err}")),
             None => {}
         }
@@ -648,7 +647,7 @@ impl VibeRdenApp {
         let command = if pressed(egui::Key::F5) {
             StateCommand::Save(self.states.last())
         } else if pressed(egui::Key::F9) {
-            StateCommand::Load(self.states.last())
+            StateCommand::Load(Place::Number(self.states.last()))
         } else {
             return;
         };
@@ -750,11 +749,16 @@ impl VibeRdenApp {
         self.scan_packages(ctx);
     }
 
+    fn states_of(&self, key: &str) -> GameStates {
+        GameStates::of(&self.user_dirs.state_dir(), key, self.settings.state_places)
+    }
+
     /// Finds out which games can go on from a save state, for their menus.
     fn look_for_states(&mut self) {
         let root = self.user_dirs.state_dir();
         for game in &mut self.games {
-            game.last_state = GameStates::of(&root, &play_key(game)).newest();
+            let states = GameStates::of(&root, &play_key(game), self.settings.state_places);
+            game.last_state = states.newest();
         }
     }
 
@@ -823,8 +827,8 @@ impl VibeRdenApp {
         self.last_uploaded_image = None;
         self.game_props = GamePropsWindow::default();
         if from_state {
-            let mut states = GameStates::of(&self.user_dirs.state_dir(), &play_key(&game));
-            let Some(state) = states.load(states.last()) else {
+            let mut states = self.states_of(&play_key(&game));
+            let Some(state) = states.load(Place::Number(states.last())) else {
                 self.status_banner = Some(String::from("Não há estado salvo deste jogo"));
                 self.look_for_states();
                 return;
@@ -1286,7 +1290,7 @@ impl VibeRdenApp {
 
     /// What was just launched, for its play time and its save states.
     fn play(&mut self, key: String) {
-        self.states = GameStates::of(&self.user_dirs.state_dir(), &key);
+        self.states = self.states_of(&key);
         self.playing = Some(key);
     }
 
@@ -1516,6 +1520,8 @@ impl eframe::App for VibeRdenApp {
             self.compiled_keys.sync(&self.settings.key_bindings);
         }
         if cfg_act.save_settings {
+            self.states.set_places(self.settings.state_places);
+            self.look_for_states();
             self.persist_settings();
         }
         if cfg_act.reload_themes {

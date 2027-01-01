@@ -45,6 +45,7 @@ pub use settings::{
     GamepadLayout, GamepadSlot, GuiCpuBackend, GuiLogLevel, GuiSettings, KeyAction, LOG_GROUP_CPU,
     LOG_GROUP_FS, LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS, LibrarySort,
     LibraryViewMode, MAX_GAMEPAD_DEADZONE_PCT, MAX_LOG_WINDOW_SECS, MAX_SETTINGS_BYTES,
+    MAX_STATE_PLACES,
     MIN_GAMEPAD_DEADZONE_PCT, MIN_LOG_WINDOW_SECS, SettingsError, default_key_bindings,
     is_memory_layout_compatible, is_memory_layout_compatible_choice,
 };

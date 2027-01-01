@@ -2387,7 +2387,8 @@ Um save state permite continuar com entradas novas. Não altera `.vrtrace` v1.
   máquina, compartilhado ou mudado no lugar. O arquivo leva o desenho de cada tipo, e só o que mudou de forma recusa
   a carga, com o nome do tipo.
 - **Arquivo (`VRSTATE`, versão 2):** blocos de 1 MiB em LZ4, com índice e soma no fim. Oito threads compactam. O jogo
-  anda de novo assim que a RAM está compactada, e outra thread termina o disco.
+  anda de novo assim que a RAM está compactada, e outra thread termina o disco. Só um arquivo completo toma o lugar do
+  anterior, que antes disso é renomeado para `backup.vrstate` (`StatePlace::take`).
 - **Carga:** abre uma sessão nova do mesmo título, versão e memória, e troca o processo antes da primeira instrução. Depois
   guarda a sessão de novo e compara com o arquivo: `[SaveState] loaded: … not_the_same=none` no log é a prova, e um campo
   diferente aparece pelo nome.

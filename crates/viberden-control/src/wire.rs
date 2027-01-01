@@ -93,7 +93,7 @@ pub static WIRE_METHODS: &[WireMethodSpec] = &[
     },
     WireMethodSpec {
         name: "save_state",
-        summary: "Write the running session into the file `path`; answers when it is complete",
+        summary: "Write the running session into the file `path`, and what was there into `backup` if that is given; answers when it is complete",
         requires_running: true,
         mutates_guest: false,
     },
@@ -174,6 +174,8 @@ pub enum WireCommand {
     SaveState {
         /// Where the file goes, on the machine that runs the session.
         path: String,
+        /// Where the file goes that is at `path` until then, if it is to be kept.
+        backup: Option<String>,
     },
     /// Reject or restore listed 64-bit shader hashes.
     RejectShaders {
@@ -309,11 +311,15 @@ pub fn encode_response_line(resp: &WireResponse) -> String {
     out
 }
 
-/// The line that asks for a save state in `path`.
+/// The line that asks for a save state in `path`. The one that is there becomes `backup`.
 #[must_use]
-pub fn save_state_request_line(id: u64, path: &str) -> String {
+pub fn save_state_request_line(id: u64, path: &str, backup: Option<&str>) -> String {
     let mut out = format!("{{\"id\":{id},\"method\":\"save_state\",\"params\":{{\"path\":");
     push_json_string(&mut out, path);
+    if let Some(backup) = backup {
+        out.push_str(",\"backup\":");
+        push_json_string(&mut out, backup);
+    }
     out.push_str("}}");
     out
 }
@@ -432,12 +438,20 @@ fn decode_command(
         "resume" => Ok(WireCommand::Resume),
         "reset" => Ok(WireCommand::Reset),
         "capture_rdc" => Ok(WireCommand::CaptureRdc),
-        "save_state" => match find_field(params, "path") {
-            Some(JsonValue::Str(path)) if !path.is_empty() => {
-                Ok(WireCommand::SaveState { path: path.clone() })
+        "save_state" => {
+            let backup = match find_field(params, "backup") {
+                None => None,
+                Some(JsonValue::Str(backup)) if !backup.is_empty() => Some(backup.clone()),
+                Some(_) => return Err(invalid("`save_state` takes text as `backup`")),
+            };
+            match find_field(params, "path") {
+                Some(JsonValue::Str(path)) if !path.is_empty() => Ok(WireCommand::SaveState {
+                    path: path.clone(),
+                    backup,
+                }),
+                _ => Err(invalid("`save_state` requires text `path`")),
             }
-            _ => Err(invalid("`save_state` requires text `path`")),
-        },
+        }
         "quit" => Ok(WireCommand::Quit),
         "schema" => Ok(WireCommand::Schema),
         other => Err(ControlError::UnknownCommand(String::from(other))),
@@ -1483,15 +1497,25 @@ mod tests {
     #[test]
     fn a_save_state_is_asked_for_and_answered() {
         let path = r#"D:\jogos\Zelda "x"\1.vrstate"#;
-        let line = save_state_request_line(7, path);
-        let request = decode_request_line(&line, ControlLimits::default()).unwrap();
-        assert_eq!(request.id, Some(7));
-        assert_eq!(
-            request.command,
-            WireCommand::SaveState {
-                path: path.to_owned()
-            }
-        );
+        for backup in [None, Some(r#"D:\jogos\Zelda "x"\backup.vrstate"#)] {
+            let line = save_state_request_line(7, path, backup);
+            let request = decode_request_line(&line, ControlLimits::default()).unwrap();
+            assert_eq!(request.id, Some(7));
+            assert_eq!(
+                request.command,
+                WireCommand::SaveState {
+                    path: path.to_owned(),
+                    backup: backup.map(str::to_owned),
+                }
+            );
+        }
+        // A backup that is asked for wrongly is not left out without a word.
+        for backup in ["1", "\"\"", "null"] {
+            let line = format!(
+                r#"{{"id":7,"method":"save_state","params":{{"path":"a","backup":{backup}}}}}"#
+            );
+            assert!(decode_request_line(&line, ControlLimits::default()).is_err());
+        }
         let done = encode_response_line(&WireResponse::Ok {
             id: Some(7),
             result_json: String::from("{\"file_bytes\":1}"),

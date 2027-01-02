@@ -1680,9 +1680,11 @@ impl Maxwell3dVkSession {
                 transient.ib = Some((buf, offset));
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_vb_ns, t_vb);
-            self.perf
-                .wk_vb_bytes
-                .fetch_add(vb_ib_bytes, Ordering::Relaxed);
+            if vb_ib_bytes != 0 {
+                self.perf
+                    .wk_vb_bytes
+                    .fetch_add(vb_ib_bytes, Ordering::Relaxed);
+            }
             let set0_uses_transient_tex = !scratch.non_persistent_bound_keys.is_empty()
                 && p.tex2d_bindings.iter().any(|spec| {
                     scratch

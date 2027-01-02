@@ -420,14 +420,19 @@ pub(super) enum ResolvedResidentSsbo {
 
 const MAX_INLINE_BUF_RANGES: usize = 8;
 const MAX_OVERFLOW_BUF_RANGES: usize = 1024;
+const UNSORTED_TAIL_COMPACT_THRESHOLD: usize = 128;
 
 /// Compact per-`vk::Buffer` touched byte-range set (up to 8 inline sorted merged spans, spilling
-/// into a pooled sorted `Vec` up to 1024 spans before conservatively overflowing to `whole = true`)
-/// for zero-alloc upload-reordering dependency tracking.
+/// into a pooled `Vec` with O(1) append + lazy sort/merge compaction up to 1024 merged spans before
+/// conservatively overflowing to `whole = true`) for zero-alloc upload-reordering dependency
+/// tracking.
 #[derive(Default)]
 struct BufRangeEntry {
     whole: bool,
     len: u8,
+    /// Number of sorted, merged prefix spans in `overflow` (`0..sorted_len`); elements in
+    /// `sorted_len..v.len()` are unsorted O(1)-appended spans compacted lazily.
+    sorted_len: u16,
     spans: [(u64, u64); MAX_INLINE_BUF_RANGES],
     overflow: Option<Vec<(u64, u64)>>,
 }
@@ -436,11 +441,42 @@ impl BufRangeEntry {
     #[inline]
     fn mark_whole(&mut self, pool: &mut Vec<Vec<(u64, u64)>>) {
         self.whole = true;
+        self.sorted_len = 0;
         if let Some(mut v) = self.overflow.take() {
             v.clear();
             if pool.len() < 32 {
                 pool.push(v);
             }
+        }
+    }
+
+    #[cold]
+    fn compact_overflow(&mut self, pool: &mut Vec<Vec<(u64, u64)>>) {
+        let Some(ref mut v) = self.overflow else {
+            return;
+        };
+        if v.len() <= 1 {
+            self.sorted_len = v.len() as u16;
+            return;
+        }
+        v.sort_unstable_by_key(|&(s, _)| s);
+        let mut w = 0usize;
+        for r in 1..v.len() {
+            let (rs, re) = v[r];
+            if rs <= v[w].1 {
+                if re > v[w].1 {
+                    v[w].1 = re;
+                }
+            } else {
+                w += 1;
+                v[w] = (rs, re);
+            }
+        }
+        v.truncate(w + 1);
+        if v.len() > MAX_OVERFLOW_BUF_RANGES {
+            self.mark_whole(pool);
+        } else {
+            self.sorted_len = v.len() as u16;
         }
     }
 
@@ -450,9 +486,29 @@ impl BufRangeEntry {
             return;
         }
         if let Some(ref mut v) = self.overflow {
-            Self::mark_range_vec(v, start, end);
-            if v.len() > MAX_OVERFLOW_BUF_RANGES {
-                self.mark_whole(pool);
+            let v_len = v.len();
+            if let Some(&mut (ref mut ls, ref mut le)) = v.last_mut()
+                && start <= *le
+                && end >= *ls
+            {
+                if start < *ls {
+                    *ls = start;
+                    // Extending the last sorted element leftward could break sorted order against
+                    // its predecessor, so pull it into the unsorted tail.
+                    if v_len == usize::from(self.sorted_len) {
+                        self.sorted_len = self.sorted_len.saturating_sub(1);
+                    }
+                }
+                if end > *le {
+                    *le = end;
+                }
+                return;
+            }
+            v.push((start, end));
+            if v.len().saturating_sub(usize::from(self.sorted_len))
+                >= UNSORTED_TAIL_COMPACT_THRESHOLD
+            {
+                self.compact_overflow(pool);
             }
             return;
         }
@@ -521,54 +577,17 @@ impl BufRangeEntry {
             }
         }
         if spilled {
-            let mut v = pool.pop().unwrap_or_else(|| Vec::with_capacity(32));
+            let mut v = pool.pop().unwrap_or_else(|| Vec::with_capacity(64));
             v.clear();
             v.extend_from_slice(&self.spans[..n]);
-            Self::mark_range_vec(&mut v, start, end);
+            v.push((start, end));
+            self.sorted_len = n as u16;
             self.overflow = Some(v);
             self.len = 0;
             return;
         }
         self.spans = out;
         self.len = out_n as u8;
-    }
-
-    fn mark_range_vec(v: &mut Vec<(u64, u64)>, start: u64, end: u64) {
-        if let Some(&mut (ls, ref mut le)) = v.last_mut() {
-            if start >= ls && start <= *le {
-                if end > *le {
-                    *le = end;
-                }
-                return;
-            }
-            if start > *le {
-                v.push((start, end));
-                return;
-            }
-        } else {
-            v.push((start, end));
-            return;
-        }
-        let first = v.partition_point(|&(_, e)| e < start);
-        let mut last = first;
-        let mut merged_s = start;
-        let mut merged_e = end;
-        while let Some(&(s, e)) = v.get(last) {
-            if s > merged_e {
-                break;
-            }
-            merged_s = merged_s.min(s);
-            merged_e = merged_e.max(e);
-            last += 1;
-        }
-        if first == last {
-            v.insert(first, (merged_s, merged_e));
-        } else {
-            v[first] = (merged_s, merged_e);
-            if last > first + 1 {
-                v.drain(first + 1..last);
-            }
-        }
     }
 
     #[inline]
@@ -580,8 +599,21 @@ impl BufRangeEntry {
             return true;
         }
         if let Some(ref v) = self.overflow {
-            let idx = v.partition_point(|&(_, e)| e <= start);
-            return v.get(idx).is_some_and(|&(s, _)| s < end);
+            if start == 0 && end == u64::MAX {
+                return !v.is_empty();
+            }
+            let sorted_n = usize::from(self.sorted_len).min(v.len());
+            let sorted = &v[..sorted_n];
+            let idx = sorted.partition_point(|&(_, e)| e <= start);
+            if sorted.get(idx).is_some_and(|&(s, _)| s < end) {
+                return true;
+            }
+            for &(s, e) in &v[sorted_n..] {
+                if s < end && e > start {
+                    return true;
+                }
+            }
+            return false;
         }
         for &(s, e) in &self.spans[..usize::from(self.len)] {
             if e <= start {
@@ -590,6 +622,27 @@ impl BufRangeEntry {
             return s < end;
         }
         false
+    }
+
+    #[inline]
+    fn overlaps_mut(
+        &mut self,
+        start: u64,
+        end: u64,
+        pool: &mut Vec<Vec<(u64, u64)>>,
+    ) -> bool {
+        if start >= end {
+            return false;
+        }
+        if self.whole {
+            return true;
+        }
+        if let Some(ref v) = self.overflow
+            && v.len() > usize::from(self.sorted_len)
+        {
+            self.compact_overflow(pool);
+        }
+        self.overlaps(start, end)
     }
 }
 
@@ -602,7 +655,8 @@ pub(super) struct BatchBufUsage {
     /// sibling buffers in the same draw.
     l0: [(u64, u64, u64); 8],
     l0_next: u8,
-    by_buf: FxHashMap<u64, BufRangeEntry>,
+    by_buf: FxHashMap<u64, u32>,
+    entries: Vec<BufRangeEntry>,
     vec_pool: Vec<Vec<(u64, u64)>>,
 }
 
@@ -611,8 +665,8 @@ impl BatchBufUsage {
     pub(super) fn clear(&mut self) {
         self.l0 = [(0, 0, 0); 8];
         self.l0_next = 0;
-        if !self.by_buf.is_empty() {
-            for (_, mut entry) in self.by_buf.drain() {
+        if !self.entries.is_empty() {
+            for mut entry in self.entries.drain(..) {
                 if let Some(mut v) = entry.overflow.take() {
                     v.clear();
                     if self.vec_pool.len() < 32 {
@@ -620,7 +674,19 @@ impl BatchBufUsage {
                     }
                 }
             }
+            self.by_buf.clear();
         }
+    }
+
+    #[inline]
+    fn get_or_alloc_entry(&mut self, raw: u64) -> u32 {
+        if let Some(&idx) = self.by_buf.get(&raw) {
+            return idx;
+        }
+        let idx = self.entries.len() as u32;
+        self.entries.push(BufRangeEntry::default());
+        self.by_buf.insert(raw, idx);
+        idx
     }
 
     #[inline]
@@ -643,16 +709,19 @@ impl BatchBufUsage {
                     return s == 0 && e == u64::MAX;
                 }
                 match_idx = Some(i);
+                break;
             }
         }
-        let entry = self.by_buf.entry(raw).or_default();
+        let idx = self.get_or_alloc_entry(raw);
+        let entry = &mut self.entries[idx as usize];
         entry.mark_range(start, end, &mut self.vec_pool);
+        let is_whole = entry.whole;
         let slot_idx = match_idx.unwrap_or_else(|| {
-            let idx = usize::from(self.l0_next) & 7;
+            let i = usize::from(self.l0_next) & 7;
             self.l0_next = self.l0_next.wrapping_add(1);
-            idx
+            i
         });
-        if entry.whole {
+        if is_whole {
             self.l0[slot_idx] = (raw, 0, u64::MAX);
             true
         } else {
@@ -670,6 +739,36 @@ impl BatchBufUsage {
         }
     }
 
+    /// Marks `[start, end)` on `buf` and returns `(is_whole, entry_idx)` so callers caching
+    /// per-batch buffer handles can follow up via O(1) [`Self::mark_range_by_idx`].
+    #[inline]
+    pub(super) fn mark_range_check_whole_with_idx(
+        &mut self,
+        buf: vk::Buffer,
+        start: u64,
+        end: u64,
+    ) -> (bool, u32) {
+        let raw = vk::Handle::as_raw(buf);
+        let idx = self.get_or_alloc_entry(raw);
+        if start >= end {
+            return (self.entries[idx as usize].whole, idx);
+        }
+        let entry = &mut self.entries[idx as usize];
+        entry.mark_range(start, end, &mut self.vec_pool);
+        (entry.whole, idx)
+    }
+
+    /// Direct O(1) range mark bypassing both `l0` scan and `FxHashMap` lookup via a batch-scoped
+    /// `entry_idx` returned by [`Self::mark_range_check_whole_with_idx`].
+    #[inline]
+    pub(super) fn mark_range_by_idx(&mut self, idx: u32, start: u64, end: u64) -> Option<bool> {
+        let entry = self.entries.get_mut(idx as usize)?;
+        if start < end {
+            entry.mark_range(start, end, &mut self.vec_pool);
+        }
+        Some(entry.whole)
+    }
+
     #[inline]
     pub(super) fn overlaps(&self, buf: vk::Buffer, start: u64, end: u64) -> bool {
         if self.by_buf.is_empty() || start >= end {
@@ -677,7 +776,22 @@ impl BatchBufUsage {
         }
         self.by_buf
             .get(&vk::Handle::as_raw(buf))
+            .and_then(|&idx| self.entries.get(idx as usize))
             .is_some_and(|e| e.overlaps(start, end))
+    }
+
+    /// Overlap check that lazily sorts and compacts any unsorted append tail before binary search.
+    #[inline]
+    pub(super) fn overlaps_mut(&mut self, buf: vk::Buffer, start: u64, end: u64) -> bool {
+        if self.by_buf.is_empty() || start >= end {
+            return false;
+        }
+        let Some(&idx) = self.by_buf.get(&vk::Handle::as_raw(buf)) else {
+            return false;
+        };
+        self.entries
+            .get_mut(idx as usize)
+            .is_some_and(|e| e.overlaps_mut(start, end, &mut self.vec_pool))
     }
 }
 
@@ -692,6 +806,7 @@ struct GeomBatchMemoSlot {
     marked_end: u64,
     cap: u64,
     buf: vk::Buffer,
+    usage_idx: u32,
 }
 
 impl GeomBatchMemoSlot {
@@ -702,6 +817,7 @@ impl GeomBatchMemoSlot {
         marked_end: 0,
         cap: 0,
         buf: vk::Buffer::null(),
+        usage_idx: u32::MAX,
     };
 }
 
@@ -1505,7 +1621,18 @@ impl ResidentSsboBuffers {
                 return Some((slot.buf, offset, bind_sz));
             }
             let buf = slot.buf;
-            let whole = self.main_buf_usage.mark_range_check_whole(buf, offset, end);
+            let whole = if let Some(w) =
+                self.main_buf_usage
+                    .mark_range_by_idx(slot.usage_idx, offset, end)
+            {
+                w
+            } else {
+                let (w, new_idx) = self
+                    .main_buf_usage
+                    .mark_range_check_whole_with_idx(buf, offset, end);
+                slot.usage_idx = new_idx;
+                w
+            };
             if whole {
                 slot.marked_start = 0;
                 slot.marked_end = u64::MAX;
@@ -1535,7 +1662,9 @@ impl ResidentSsboBuffers {
             self.geom_buf_cache.put(content_id, vk_buf, cap);
             (vk_buf, cap)
         };
-        let whole = self.main_buf_usage.mark_range_check_whole(vk_buf, offset, end);
+        let (whole, usage_idx) = self
+            .main_buf_usage
+            .mark_range_check_whole_with_idx(vk_buf, offset, end);
         let (marked_start, marked_end) = if whole { (0, u64::MAX) } else { (offset, end) };
         if let Some(slot) = self.geom_batch_memo.slots.get_mut(slot_idx) {
             *slot = GeomBatchMemoSlot {
@@ -1545,6 +1674,7 @@ impl ResidentSsboBuffers {
                 marked_end,
                 cap,
                 buf: vk_buf,
+                usage_idx,
             };
         }
         let bind_sz = cap
@@ -2248,7 +2378,7 @@ impl Maxwell3dVkSession {
             // ending the active Vulkan render pass or emitting mid-pass full-pipeline barriers.
             for c in copies.drain(..) {
                 let end = c.dst_off.saturating_add(c.size);
-                if self.resident_ssbos.main_buf_usage.overlaps(c.dst_buf, c.dst_off, end) {
+                if self.resident_ssbos.main_buf_usage.overlaps_mut(c.dst_buf, c.dst_off, end) {
                     self.resident_ssbos.main_buf_usage.mark_range(c.dst_buf, c.dst_off, end);
                     self.resident_ssbos.main_buf_writes.mark_range(c.dst_buf, c.dst_off, end);
                     in_order.push(c);
@@ -2329,7 +2459,7 @@ impl Maxwell3dVkSession {
         let mut first_unordered = 0usize;
         let mut needs_prior_barrier = false;
         for c in copies {
-            if upload_usage.overlaps(c.dst_buf, c.dst_off, c.dst_off.saturating_add(c.size)) {
+            if upload_usage.overlaps_mut(c.dst_buf, c.dst_off, c.dst_off.saturating_add(c.size)) {
                 needs_prior_barrier = true;
                 break;
             }

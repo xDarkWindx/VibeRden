@@ -1657,21 +1657,21 @@ impl GeomBufferCache {
                         } else {
                             entry.volatile_strikes = entry.volatile_strikes.saturating_add(1);
                             let mut promote_to_hot: Vec<PageIndex> = Vec::new();
-                            if hot_cooldown {
+                            let hot_rem =
+                                GEOM_MAX_HOT_PAGES_PER_ENTRY.saturating_sub(entry.hot_pages.len());
+                            if hot_cooldown && hot_rem > 0 {
                                 for &pg in &dirty_pages {
                                     let strikes = entry.rearm_strikes.entry(pg).or_insert(0);
                                     *strikes = strikes.saturating_add(1);
-                                    if *strikes >= GEOM_HOT_PAGE_STRIKE_THRESHOLD {
+                                    if *strikes >= GEOM_HOT_PAGE_STRIKE_THRESHOLD
+                                        && promote_to_hot.len() < hot_rem
+                                    {
                                         promote_to_hot.push(pg);
                                     }
                                 }
                             }
-                            let would_exceed_hot_cap =
-                                entry.hot_pages.len().saturating_add(promote_to_hot.len())
-                                    > GEOM_MAX_HOT_PAGES_PER_ENTRY;
-                            if (entry.byte_len <= GEOM_VOLATILE_MAX_BYTES
-                                && entry.volatile_strikes >= GEOM_VOLATILE_STRIKE_LIMIT)
-                                || would_exceed_hot_cap
+                            if entry.byte_len <= GEOM_VOLATILE_MAX_BYTES
+                                && entry.volatile_strikes >= GEOM_VOLATILE_STRIKE_LIMIT
                             {
                                 evict_volatile = true;
                             } else {

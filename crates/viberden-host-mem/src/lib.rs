@@ -44,7 +44,8 @@ pub use fastmem::{NATIVE_GUEST_END, NATIVE_GUEST_START};
 pub use host_info::{
     HighResTimerGuard, HostSystemInfo, PhysicalCoreTopology, SessionPriorityGuard,
     enable_current_thread_high_qos, pin_current_thread_to_mask, probe_host_system_info,
-    probe_physical_core_topology, select_physical_core_masks,
+    probe_physical_core_topology, raise_current_thread_priority_above_normal,
+    select_physical_core_masks,
 };
 pub use host_memory::{
     HostMemory, HostMemoryAccessGuard, ImageProducerMark, ImageProducerTrim, PROTECT_SITE_COUNT,

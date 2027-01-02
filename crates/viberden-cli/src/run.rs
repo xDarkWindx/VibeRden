@@ -115,7 +115,7 @@ use viberden_host_mem::{
     HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, ImageProducerMark, ImageProducerTrim,
     LandOutcome, LandRequest, PendingIcacheOp, PhysicalCoreTopology, ProducerLander,
     VaBackingUpdate, pin_current_thread_to_mask, probe_host_page_size,
-    probe_physical_core_topology,
+    probe_physical_core_topology, raise_current_thread_priority_above_normal,
 };
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
@@ -2765,17 +2765,19 @@ struct CliBusScratch {
     /// - `ca_not_owed_epoch = (surf_gen, ssbo_pages_gen)` validates surface+SSBO not-owed
     ///   (decoupled from per-draw `image_writes.write_gen()`, checked lock-free via `iw_quick_snap`).
     /// - `ca_clean_epoch = (ca_not_owed_gen, global_non_inline_write_epoch)` validates full Clean.
-    /// 1024 slots × 32 B = 32 KiB direct-mapped table keyed by `FoundConstants::id`.
+    /// 512 slots × 32 B = 16 KiB direct-mapped table keyed by `FoundConstants::id`, fronted by a
+    /// 16-slot per-position L0 (`ca_last_draw`, 512 B) so repeated per-scene CBs hit in L1D.
     ca_not_owed_epoch: (u64, u64),
     ca_not_owed_gen: u32,
     ca_clean_epoch: (u32, u64),
     ca_clean_gen: u32,
-    ca_verified: Box<[(u64, u64, u64, u32, u32); 1024]>,
-    /// 1024-slot (16 KiB) L1 direct-mapped 4 KiB physical page table of `(phys_page, ca_not_owed_gen)`
+    ca_last_draw: [(u64, u64, u64, u32); 16],
+    ca_verified: Box<[(u64, u64, u64, u32, u32); 512]>,
+    /// 512-slot (8 KiB) L1 direct-mapped 4 KiB physical page table of `(phys_page, ca_not_owed_gen)`
     /// verified disjoint from both dirty surfaces and non-report dirty SSBOs so fresh dynamic
     /// `FoundConstants` IDs hitting already-verified constant-buffer pages (up to 64 KiB) stay in
-    /// the O(1) fast loop.
-    ca_phys_not_owed: Box<[(u64, u32); 1024]>,
+    /// the O(1) fast loop while `ca_verified + ca_phys_not_owed` (24 KiB) stays inside 32 KiB L1D.
+    ca_phys_not_owed: Box<[(u64, u32); 512]>,
     /// Local batch accumulator for `record_gpu_cond_cpu_fast` (flushed every 64 hits and on `Drop`).
     local_cond_cpu_fast: u32,
     /// Persistent 256-slot direct-mapped 4 KiB VA->PA + clean-epoch page cache for
@@ -2883,8 +2885,9 @@ impl Default for CliBusScratch {
             ca_not_owed_gen: 1,
             ca_clean_epoch: (0, u64::MAX),
             ca_clean_gen: 1,
-            ca_verified: Box::new([(0, 0, 0, 0, 0); 1024]),
-            ca_phys_not_owed: Box::new([(0, 0); 1024]),
+            ca_last_draw: [(0, 0, 0, 0); 16],
+            ca_verified: Box::new([(0, 0, 0, 0, 0); 512]),
+            ca_phys_not_owed: Box::new([(0, 0); 512]),
             local_cond_cpu_fast: 0,
             front_page_tlb: Box::new([(0, 0, 0, u64::MAX, u64::MAX, u64::MAX, u64::MAX); 256]),
             report_clean_page_tlb: Box::new(
@@ -8065,6 +8068,7 @@ impl CliMaxwellGpuBackend {
         let mask = placement.vk_worker;
         sink_3d.set_worker_thread_init(Arc::new(move || {
             let _ = pin_current_thread_to_mask(mask);
+            let _ = raise_current_thread_priority_above_normal();
         }));
         if placement.vk_drop != 0 {
             let drop_mask = placement.vk_drop;
@@ -8933,6 +8937,7 @@ impl AsyncGpuPullerBackend {
             .name(String::from("viberden-gpu-puller"))
             .spawn(move || {
                 let _ = pin_current_thread_to_mask(placement.gpu_back);
+                let _ = raise_current_thread_priority_above_normal();
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let mut persistent_guards = Vec::with_capacity(puller_hosts.len());
                 for host in &puller_hosts {
@@ -13192,6 +13197,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 } else {
                     s.ca_verified.fill((0, 0, 0, 0, 0));
                     s.ca_phys_not_owed.fill((0, 0));
+                    s.ca_last_draw.fill((0, 0, 0, 0));
                     s.ca_not_owed_gen = 1;
                     s.ca_clean_gen = 1;
                     s.ca_clean_epoch = (0, u64::MAX);
@@ -13207,6 +13213,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 } else {
                     s.ca_verified.fill((0, 0, 0, 0, 0));
                     s.ca_phys_not_owed.fill((0, 0));
+                    s.ca_last_draw.fill((0, 0, 0, 0));
                     s.ca_not_owed_gen = 1;
                     s.ca_clean_gen = 1;
                     s.ca_clean_epoch = (1, global_ni);
@@ -13248,10 +13255,18 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 if rep_iw_clear {
                     let mut slot = 0usize;
                     if id != 0 {
-                        slot = (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                        if i < 16 && s.ca_last_draw[i] == (id, f.phys, f.writes, ca_clean_gen) {
+                            out[i] = ConstantsAheadCheck::Clean;
+                            fast_clean_mask |= 1_u32 << i;
+                            continue;
+                        }
+                        slot = (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
                         let e = s.ca_verified[slot];
                         if e.0 == id && e.1 == f.phys && e.2 == f.writes {
                             if e.4 == ca_clean_gen {
+                                if i < 16 {
+                                    s.ca_last_draw[i] = (id, f.phys, f.writes, ca_clean_gen);
+                                }
                                 out[i] = ConstantsAheadCheck::Clean;
                                 fast_clean_mask |= 1_u32 << i;
                                 continue;
@@ -13275,6 +13290,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                                     });
                                 if clean {
                                     s.ca_verified[slot].4 = ca_clean_gen;
+                                    if i < 16 {
+                                        s.ca_last_draw[i] = (id, f.phys, f.writes, ca_clean_gen);
+                                    }
                                     out[i] = ConstantsAheadCheck::Clean;
                                     fast_clean_mask |= 1_u32 << i;
                                     continue;
@@ -13293,12 +13311,12 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         let p0 = f.phys >> 12;
                         let p1 = end_pa.saturating_sub(1) >> 12;
                         if p0 == p1 {
-                            s.ca_phys_not_owed[(p0 as usize) & 1023] == (p0, ca_not_owed_gen)
+                            s.ca_phys_not_owed[(p0 as usize) & 511] == (p0, ca_not_owed_gen)
                         } else if p1.saturating_sub(p0) <= 15 {
                             let mut ok = true;
                             let mut pg = p0;
                             while pg <= p1 {
-                                if s.ca_phys_not_owed[(pg as usize) & 1023] != (pg, ca_not_owed_gen)
+                                if s.ca_phys_not_owed[(pg as usize) & 511] != (pg, ca_not_owed_gen)
                                 {
                                     ok = false;
                                     break;
@@ -13331,6 +13349,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                             if id != 0 {
                                 s.ca_verified[slot] =
                                     (id, f.phys, f.writes, ca_not_owed_gen, ca_clean_gen);
+                                if i < 16 {
+                                    s.ca_last_draw[i] = (id, f.phys, f.writes, ca_clean_gen);
+                                }
                             }
                             out[i] = ConstantsAheadCheck::Clean;
                             fast_clean_mask |= 1_u32 << i;
@@ -13576,7 +13597,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 if whole_page_ssbo_clear {
                     let mut pg = p0;
                     while pg <= p1 {
-                        s.ca_phys_not_owed[(pg as usize) & 1023] = (pg, ca_not_owed_gen);
+                        s.ca_phys_not_owed[(pg as usize) & 511] = (pg, ca_not_owed_gen);
                         pg = pg.saturating_add(1);
                     }
                 }
@@ -13631,8 +13652,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     && f.id != 0
                     && let Some(ref mut s) = scratch
                 {
-                    let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                    let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
                     s.ca_verified[slot] = (f.id, phys, writes, ca_not_owed_gen, ca_clean_gen);
+                    if i < 16 {
+                        s.ca_last_draw[i] = (f.id, phys, writes, ca_clean_gen);
+                    }
                 }
                 out[i] = ConstantsAheadCheck::Clean;
                 continue;
@@ -13653,8 +13677,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         && f.id != 0
                         && let Some(ref mut s) = scratch
                     {
-                        let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                        let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
                         s.ca_verified[slot] = (f.id, phys, writes, ca_not_owed_gen, ca_clean_gen);
+                        if i < 16 {
+                            s.ca_last_draw[i] = (f.id, phys, writes, ca_clean_gen);
+                        }
                     }
                     out[i] = ConstantsAheadCheck::Clean;
                     continue;
@@ -13664,7 +13691,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 && f.id != 0
                 && let Some(ref mut s) = scratch
             {
-                let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
                 s.ca_verified[slot] = (f.id, phys, writes, ca_not_owed_gen, 0);
             }
             let bulk_gen = scratch.as_ref().map_or(0, |s| s.inline_bulk_gen);
@@ -14720,6 +14747,7 @@ impl AsyncGpuPipelineBackend {
                 .name(String::from("viberden-gpu-image"))
                 .spawn(move || {
                     let _ = pin_current_thread_to_mask(img_mask);
+                    let _ = raise_current_thread_priority_above_normal();
                     let _gpu_stage_guard = GpuStageThreadGuard::enter();
                     let _img_stage_guard = ImageStageThreadGuard::enter();
                     let _front_disconnect = BackProgressDisconnectGuard {
@@ -15718,6 +15746,7 @@ impl AsyncGpuPipelineBackend {
                 .name(String::from("viberden-gpu-back"))
                 .spawn(move || {
                     let _ = pin_current_thread_to_mask(data_mask);
+                    let _ = raise_current_thread_priority_above_normal();
                     let _gpu_stage_guard = GpuStageThreadGuard::enter();
                     let _data_disconnect_guard = BackProgressDisconnectGuard {
                         progress: Arc::clone(&back_data_consumed),
@@ -17199,6 +17228,7 @@ impl AsyncGpuPipelineBackend {
             .name(String::from("viberden-gpu-front"))
             .spawn(move || {
                 let _ = pin_current_thread_to_mask(placement.gpu_front);
+                let _ = raise_current_thread_priority_above_normal();
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let back_tx_guard = FrontBackTxShutdownGuard { back_tx };
                 let mut persistent_guards = Vec::with_capacity(front_hosts.len());

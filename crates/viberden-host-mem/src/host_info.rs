@@ -885,6 +885,32 @@ pub fn probe_physical_core_topology() -> PhysicalCoreTopology {
     }
 }
 
+/// Raises the calling thread's OS scheduling priority one notch above normal
+/// (`THREAD_PRIORITY_ABOVE_NORMAL` on Windows) so dedicated GPU pipeline threads are not
+/// preempted by background OS or driver maintenance work mid-frame. Safe no-op on non-Windows.
+#[must_use]
+pub fn raise_current_thread_priority_above_normal() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+        }
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the calling thread and
+        // `THREAD_PRIORITY_ABOVE_NORMAL` (1) is a standard Win32 priority level.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Pins the calling thread to `mask` (intersected with the process affinity mask by Windows) and
 /// opts the thread into Windows High QoS (`ThreadPowerThrottling`) so unfocused/hidden windows do
 /// not throttle hot emulator threads.

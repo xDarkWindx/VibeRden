@@ -31,7 +31,8 @@ use crate::cheats::CheatEngine;
 use crate::cut::{CutDesk, CutRequest, GuestCut, StateTarget};
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{
-    IPC_BUFFER_SIZE, IpcBridge, PhysicalMemoryWriter, execute_step3_unlocked, precopy_ipc_unlocked,
+    AsyncGpuWaitPrep, IPC_BUFFER_SIZE, IpcBridge, PhysicalMemoryWriter, execute_step3_unlocked,
+    precopy_ipc_unlocked,
 };
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::known_code::{AheadOfGame, KnownCode};
@@ -449,6 +450,10 @@ struct FastYieldState {
     sched_gen: AtomicU64,
     next_wake_tick: AtomicU64,
     slow_gate: AtomicBool,
+    /// Tracks `sched.has_active_loans()` separately from `slow_gate` so core loans only gate
+    /// lock-free `SleepThread` yields and never disable lock-free sync/processor-id SVCs on
+    /// non-lent cores.
+    has_active_loans: AtomicBool,
     ready_queue_empty: AtomicBool,
     /// Bitmask of cores with `running_thread(core).is_some()`, used by idle short-sleep spinners
     /// so cross-core mutex/arbiter SVCs on other cores do not spuriously wake the spinner into the
@@ -470,6 +475,10 @@ struct FastYieldState {
     /// Single-spinner claim for sub-250 us guest timer deadlines (`u64::MAX` = unclaimed),
     /// ensuring at most one idle core (or the timer thread) spins for an imminent wakeup.
     short_sleep_spinner_tick: AtomicU64,
+    /// Single-waiter guard for unlocked async GPU syncpoint waits so only one idle core blocks on
+    /// `SyncpointNotify` while other idle cores stay parked on `CoreWakes` (preventing a
+    /// thundering herd onto the global kernel mutex when `SyncpointNotify` signals).
+    async_gpu_waiter_active: AtomicBool,
     fast_yield_hits: AtomicU64,
     fast_core_num_hits: AtomicU64,
     fast_wait_addr_hits: AtomicU64,
@@ -484,6 +493,7 @@ impl FastYieldState {
             sched_gen: AtomicU64::new(1),
             next_wake_tick: AtomicU64::new(u64::MAX),
             slow_gate: AtomicBool::new(true),
+            has_active_loans: AtomicBool::new(false),
             ready_queue_empty: AtomicBool::new(false),
             running_cores_mask: AtomicU64::new(0),
             core_sched_gen: std::array::from_fn(|_| PaddedAtomicU64(AtomicU64::new(1))),
@@ -494,6 +504,7 @@ impl FastYieldState {
             force_resync_condvar: AtomicBool::new(true),
             synced_condvar_gen: AtomicU64::new(u64::MAX),
             short_sleep_spinner_tick: AtomicU64::new(u64::MAX),
+            async_gpu_waiter_active: AtomicBool::new(false),
             fast_yield_hits: AtomicU64::new(0),
             fast_core_num_hits: AtomicU64::new(0),
             fast_wait_addr_hits: AtomicU64::new(0),
@@ -540,6 +551,7 @@ impl FastYieldState {
     #[inline]
     fn can_bypass_empty_yield(&self, now_tick: u64) -> bool {
         !self.slow_gate.load(Ordering::Acquire)
+            && !self.has_active_loans.load(Ordering::Acquire)
             && self.ready_queue_empty.load(Ordering::Acquire)
             && now_tick < self.next_wake_tick.load(Ordering::Acquire)
     }
@@ -570,6 +582,7 @@ impl FastYieldState {
     #[inline]
     fn can_bypass_yield(&self, now_tick: u64, saved_gen: u64) -> bool {
         !self.slow_gate.load(Ordering::Acquire)
+            && !self.has_active_loans.load(Ordering::Acquire)
             && self.sched_gen.load(Ordering::Acquire) == saved_gen
             && now_tick < self.next_wake_tick.load(Ordering::Acquire)
     }
@@ -577,6 +590,7 @@ impl FastYieldState {
     #[inline]
     fn can_bypass_yield_core(&self, core_idx: usize, now_tick: u64, saved_core_gen: u64) -> bool {
         !self.slow_gate.load(Ordering::Acquire)
+            && !self.has_active_loans.load(Ordering::Acquire)
             && self
                 .core_sched_gen
                 .get(core_idx)
@@ -983,8 +997,13 @@ where
             || self.stop_reason.is_some()
             || self.fatal_error.is_some()
             || self.max_steps.is_some()
-            || self.in_guest.any_pending_changes()
-            || sched.has_active_loans();
+            || self.in_guest.any_pending_changes();
+        let active_loans = sched.has_active_loans();
+        if fast_yield.has_active_loans.load(Ordering::Relaxed) != active_loans {
+            fast_yield
+                .has_active_loans
+                .store(active_loans, Ordering::Release);
+        }
         let count = usize::from(self.core_count).min(usize::from(MAX_CORES));
         let mut running_mask = 0_u64;
         for c in 0..count {
@@ -2149,7 +2168,18 @@ fn run_core_worker<C, E, P, I, H>(
                     last_noop_yield = None;
                     // Core has no runnable thread. If ALL cores are idle, advance timers / wait GPU.
                     if st.in_guest.is_empty() && !st.any_core_runnable() {
-                        if handle_all_cores_idle(&mut st, clock, interrupts) {
+                        let (next_st, progressed) = handle_all_cores_idle(
+                            shared,
+                            &lock_metrics.other,
+                            st,
+                            fast_yield,
+                            wakes,
+                            &mut pending_wakes,
+                            clock,
+                            interrupts,
+                        );
+                        st = next_st;
+                        if progressed {
                             pending_wakes |= wakes.collect(&mut st);
                             continue;
                         }
@@ -3414,13 +3444,121 @@ fn run_core_worker<C, E, P, I, H>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncGpuWaitOutcome {
+    /// Syncpoint generation advanced or the designated waiter finished its wait slice and wants
+    /// to re-check runnable threads / periodic events.
+    Progressed,
+    /// Another idle core is already waiting on `SyncpointNotify`; this core should park on
+    /// `CoreWakes` without declaring deadlock.
+    Delegated,
+    /// No async GPU submit is in flight.
+    NoGpuInFlight,
+}
+
+/// Waits briefly for async GPU progress while dropping the global kernel mutex across the
+/// condvar wait so `viberden-timer` and other cores never block behind an idle GPU sleep.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "re-acquires the shared mutex with metrics, wakes, clock, and fast_yield sync"
+)]
+fn wait_async_gpu_unlocked<'a, P, I, H>(
+    shared: &'a Mutex<SharedMultiCoreState<P, I, H>>,
+    bucket: &LockBucketAtomics,
+    mut st: MutexGuard<'a, SharedMultiCoreState<P, I, H>>,
+    fast_yield: &FastYieldState,
+    wakes: &CoreWakes,
+    pending_wakes: &mut u64,
+    clock: &SharedGuestClock,
+    timeout: Duration,
+) -> (MutexGuard<'a, SharedMultiCoreState<P, I, H>>, AsyncGpuWaitOutcome)
+where
+    P: MappingPublisher,
+    I: IpcBridge,
+    H: GuestMemoryAccess,
+{
+    let cur_tick = st.kernel.system_tick();
+    let prep = {
+        let state = &mut *st;
+        state.ipc.prepare_unlocked_async_gpu_wait(
+            cur_tick,
+            &mut state.kernel,
+            &mut state.hle_mem,
+        )
+    };
+    match prep {
+        AsyncGpuWaitPrep::Progressed => (st, AsyncGpuWaitOutcome::Progressed),
+        AsyncGpuWaitPrep::NoGpuInFlight => (st, AsyncGpuWaitOutcome::NoGpuInFlight),
+        AsyncGpuWaitPrep::Unsupported => {
+            let ok = {
+                let state = &mut *st;
+                state.ipc.wait_for_async_gpu_progress(
+                    cur_tick,
+                    &mut state.kernel,
+                    &mut state.hle_mem,
+                    timeout,
+                )
+            };
+            (
+                st,
+                if ok {
+                    AsyncGpuWaitOutcome::Progressed
+                } else {
+                    AsyncGpuWaitOutcome::NoGpuInFlight
+                },
+            )
+        }
+        AsyncGpuWaitPrep::WaitUnlocked(handle) => {
+            if fast_yield
+                .async_gpu_waiter_active
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return (st, AsyncGpuWaitOutcome::Delegated);
+            }
+            st.sync_fast_yield(fast_yield);
+            drop(st);
+            let mask = std::mem::take(pending_wakes);
+            if mask != 0 {
+                wakes.notify_mask(mask);
+            }
+            let _ = handle.wait(timeout);
+            fast_yield
+                .async_gpu_waiter_active
+                .store(false, Ordering::Release);
+            let mut st = lock_shared_measured(shared, bucket);
+            let fresh_tick = clock.now_ticks();
+            {
+                let state = &mut *st;
+                let _ = state.kernel.set_system_tick(fresh_tick);
+                state.ipc.finish_unlocked_async_gpu_wait(
+                    fresh_tick,
+                    &mut state.kernel,
+                    &mut state.hle_mem,
+                );
+            }
+            (st, AsyncGpuWaitOutcome::Progressed)
+        }
+    }
+}
+
 /// Real-time paced idle handler (`speed_limit_percent` active): never teleports `CNTPCT_EL0`
 /// past `VSync` / `DequeueBuffer` / `SleepThread` deadlines.
-fn handle_paced_all_cores_idle<P, I, H>(
-    st: &mut SharedMultiCoreState<P, I, H>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards shared mutex context to wait_async_gpu_unlocked"
+)]
+fn handle_paced_all_cores_idle<'a, P, I, H>(
+    shared: &'a Mutex<SharedMultiCoreState<P, I, H>>,
+    bucket: &LockBucketAtomics,
+    mut st: MutexGuard<'a, SharedMultiCoreState<P, I, H>>,
+    fast_yield: &FastYieldState,
+    wakes: &CoreWakes,
+    pending_wakes: &mut u64,
+    clock: &SharedGuestClock,
     blocked_threads: usize,
     interrupts: &[CpuInterruptHandle],
-) -> bool
+) -> (MutexGuard<'a, SharedMultiCoreState<P, I, H>>, bool)
 where
     P: MappingPublisher,
     I: IpcBridge,
@@ -3428,12 +3566,17 @@ where
 {
     let cur_tick = st.kernel.system_tick();
     if st.ipc.has_pending_async_gpu_wait() || st.ipc.has_async_gpu_in_flight() {
-        return st.ipc.wait_for_async_gpu_progress(
-            cur_tick,
-            &mut st.kernel,
-            &mut st.hle_mem,
+        let (st, outcome) = wait_async_gpu_unlocked(
+            shared,
+            bucket,
+            st,
+            fast_yield,
+            wakes,
+            pending_wakes,
+            clock,
             Duration::from_millis(1),
         );
+        return (st, matches!(outcome, AsyncGpuWaitOutcome::Progressed));
     }
     let has_kernel_wake = st.kernel.next_wake_tick().is_some();
     let has_periodic_wake = st
@@ -3441,31 +3584,48 @@ where
         .next_periodic_event_tick(cur_tick)
         .is_some_and(|t| t > cur_tick);
     if has_kernel_wake || has_periodic_wake {
-        return false;
+        return (st, false);
     }
-    if st.ipc.wait_for_async_gpu_progress(
-        cur_tick,
-        &mut st.kernel,
-        &mut st.hle_mem,
+    let outcome;
+    (st, outcome) = wait_async_gpu_unlocked(
+        shared,
+        bucket,
+        st,
+        fast_yield,
+        wakes,
+        pending_wakes,
+        clock,
         Duration::from_millis(2),
-    ) {
-        return true;
+    );
+    match outcome {
+        AsyncGpuWaitOutcome::Progressed => return (st, true),
+        AsyncGpuWaitOutcome::Delegated => return (st, false),
+        AsyncGpuWaitOutcome::NoGpuInFlight => {}
     }
     if st.any_core_runnable() {
-        return true;
+        return (st, true);
     }
     let _ = st.ipc.gaps_mut().mark_last_causal();
     st.set_stop(StopReason::Deadlock { blocked_threads }, interrupts);
-    false
+    (st, false)
 }
 
 /// Runs coordinated idle advancement when ALL virtual cores are idle (none is `in_guest`).
-/// Returns `true` if any core became runnable or GPU work made progress and callers should retry.
-fn handle_all_cores_idle<P, I, H>(
-    st: &mut SharedMultiCoreState<P, I, H>,
+/// Returns `(st, true)` if any core became runnable or GPU work made progress and callers should retry.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards shared mutex context to wait_async_gpu_unlocked"
+)]
+fn handle_all_cores_idle<'a, P, I, H>(
+    shared: &'a Mutex<SharedMultiCoreState<P, I, H>>,
+    bucket: &LockBucketAtomics,
+    mut st: MutexGuard<'a, SharedMultiCoreState<P, I, H>>,
+    fast_yield: &FastYieldState,
+    wakes: &CoreWakes,
+    pending_wakes: &mut u64,
     clock: &SharedGuestClock,
     interrupts: &[CpuInterruptHandle],
-) -> bool
+) -> (MutexGuard<'a, SharedMultiCoreState<P, I, H>>, bool)
 where
     P: MappingPublisher,
     I: IpcBridge,
@@ -3474,20 +3634,34 @@ where
     let blocked_threads = st.count_blocked_threads();
     if blocked_threads == 0 {
         st.set_stop(StopReason::AllThreadsExited, interrupts);
-        return false;
+        return (st, false);
     }
 
     let now_tick = clock.now_ticks();
     let _ = st.kernel.set_system_tick(now_tick);
-    st.ipc.advance_periodic_events(now_tick, &mut st.kernel);
-    st.ipc
-        .poll_async_gpu_progress(now_tick, &mut st.kernel, &mut st.hle_mem);
+    {
+        let state = &mut *st;
+        state.ipc.advance_periodic_events(now_tick, &mut state.kernel);
+        state
+            .ipc
+            .poll_async_gpu_progress(now_tick, &mut state.kernel, &mut state.hle_mem);
+    }
     if st.any_core_runnable() {
-        return true;
+        return (st, true);
     }
 
     if clock.is_real_time_paced() {
-        return handle_paced_all_cores_idle(st, blocked_threads, interrupts);
+        return handle_paced_all_cores_idle(
+            shared,
+            bucket,
+            st,
+            fast_yield,
+            wakes,
+            pending_wakes,
+            clock,
+            blocked_threads,
+            interrupts,
+        );
     }
 
     let cntfrq = u64::from(st.kernel.platform().cntfrq_hz);
@@ -3502,24 +3676,33 @@ where
         {
             let _ = clock.jump_to(pw);
             let _ = st.kernel.set_system_tick(pw);
-            st.ipc.advance_periodic_events(pw, &mut st.kernel);
-            st.ipc
-                .poll_async_gpu_progress(pw, &mut st.kernel, &mut st.hle_mem);
+            {
+                let state = &mut *st;
+                state.ipc.advance_periodic_events(pw, &mut state.kernel);
+                state
+                    .ipc
+                    .poll_async_gpu_progress(pw, &mut state.kernel, &mut state.hle_mem);
+            }
             if st.any_core_runnable() {
-                return true;
+                return (st, true);
             }
         }
-        let tick = st.kernel.system_tick();
-        if st.ipc.wait_for_async_gpu_progress(
-            tick,
-            &mut st.kernel,
-            &mut st.hle_mem,
+        let outcome;
+        (st, outcome) = wait_async_gpu_unlocked(
+            shared,
+            bucket,
+            st,
+            fast_yield,
+            wakes,
+            pending_wakes,
+            clock,
             Duration::from_millis(2),
-        ) {
-            return true;
+        );
+        if matches!(outcome, AsyncGpuWaitOutcome::Progressed) {
+            return (st, true);
         }
         // Still waiting on in-flight GPU work — do not falsely declare deadlock.
-        return false;
+        return (st, false);
     }
 
     if st.ipc.has_async_gpu_in_flight() {
@@ -3541,23 +3724,32 @@ where
         if let Some(deadline) = near_deadline {
             let _ = clock.jump_to(deadline);
             let _ = st.kernel.set_system_tick(deadline);
-            st.ipc.advance_periodic_events(deadline, &mut st.kernel);
-            st.ipc
-                .poll_async_gpu_progress(deadline, &mut st.kernel, &mut st.hle_mem);
+            {
+                let state = &mut *st;
+                state.ipc.advance_periodic_events(deadline, &mut state.kernel);
+                state
+                    .ipc
+                    .poll_async_gpu_progress(deadline, &mut state.kernel, &mut state.hle_mem);
+            }
             if st.any_core_runnable() {
-                return true;
+                return (st, true);
             }
         }
-        let tick = st.kernel.system_tick();
-        if st.ipc.wait_for_async_gpu_progress(
-            tick,
-            &mut st.kernel,
-            &mut st.hle_mem,
+        let outcome;
+        (st, outcome) = wait_async_gpu_unlocked(
+            shared,
+            bucket,
+            st,
+            fast_yield,
+            wakes,
+            pending_wakes,
+            clock,
             Duration::from_millis(2),
-        ) {
-            return true;
+        );
+        if matches!(outcome, AsyncGpuWaitOutcome::Progressed) {
+            return (st, true);
         }
-        return false;
+        return (st, false);
     }
 
     let cur_tick = st.kernel.system_tick();
@@ -3575,36 +3767,49 @@ where
     if let Some(deadline) = next_deadline {
         let _ = clock.jump_to(deadline);
         let _ = st.kernel.set_system_tick(deadline);
-        st.ipc.advance_periodic_events(deadline, &mut st.kernel);
+        {
+            let state = &mut *st;
+            state.ipc.advance_periodic_events(deadline, &mut state.kernel);
+        }
         if st.any_core_runnable() {
-            return true;
+            return (st, true);
         }
         if let Some(kw) = kernel_wake {
             let _ = clock.jump_to(kw);
             let _ = st.kernel.set_system_tick(kw);
-            st.ipc.advance_periodic_events(kw, &mut st.kernel);
+            {
+                let state = &mut *st;
+                state.ipc.advance_periodic_events(kw, &mut state.kernel);
+            }
             if st.any_core_runnable() {
-                return true;
+                return (st, true);
             }
         }
     }
 
-    let tick = st.kernel.system_tick();
-    if st.ipc.wait_for_async_gpu_progress(
-        tick,
-        &mut st.kernel,
-        &mut st.hle_mem,
+    let outcome;
+    (st, outcome) = wait_async_gpu_unlocked(
+        shared,
+        bucket,
+        st,
+        fast_yield,
+        wakes,
+        pending_wakes,
+        clock,
         Duration::from_millis(2),
-    ) {
-        return true;
+    );
+    match outcome {
+        AsyncGpuWaitOutcome::Progressed => return (st, true),
+        AsyncGpuWaitOutcome::Delegated => return (st, false),
+        AsyncGpuWaitOutcome::NoGpuInFlight => {}
     }
     if st.any_core_runnable() {
-        return true;
+        return (st, true);
     }
 
     let _ = st.ipc.gaps_mut().mark_last_causal();
     st.set_stop(StopReason::Deadlock { blocked_threads }, interrupts);
-    false
+    (st, false)
 }
 
 #[cfg(test)]

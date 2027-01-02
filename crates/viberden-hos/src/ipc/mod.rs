@@ -2114,6 +2114,26 @@ pub trait IpcBridge {
         false
     }
 
+    /// Prepares an unlocked wait handle for an in-flight async GPU submit so multi-core idle
+    /// loops can drop the global kernel mutex before blocking on the syncpoint condvar.
+    fn prepare_unlocked_async_gpu_wait(
+        &mut self,
+        _now_tick: u64,
+        _kernel: &mut KernelState,
+        _hle_mem: &mut dyn GuestMemoryAccess,
+    ) -> AsyncGpuWaitPrep {
+        AsyncGpuWaitPrep::Unsupported
+    }
+
+    /// Polls syncpoint waiters and periodic events after returning from [`AsyncGpuWaitHandle::wait`].
+    fn finish_unlocked_async_gpu_wait(
+        &mut self,
+        _now_tick: u64,
+        _kernel: &mut KernelState,
+        _hle_mem: &mut dyn GuestMemoryAccess,
+    ) {
+    }
+
     /// Has the services stop what they do beside the calls of the guest, or go on with it.
     fn stand_still(&self, _still: bool) {}
 
@@ -4833,6 +4853,43 @@ impl IpcBridge for IpcRouter {
         true
     }
 
+    fn prepare_unlocked_async_gpu_wait(
+        &mut self,
+        now_tick: u64,
+        kernel: &mut KernelState,
+        hle_mem: &mut dyn GuestMemoryAccess,
+    ) -> AsyncGpuWaitPrep {
+        let Some(notify) = self.nvdrv_syncpoint_notify.as_ref().map(Arc::clone) else {
+            return AsyncGpuWaitPrep::NoGpuInFlight;
+        };
+        let cur_gen = notify.generation();
+        if cur_gen != self.last_polled_syncpoint_gen {
+            self.last_polled_syncpoint_gen = cur_gen;
+            self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
+            return AsyncGpuWaitPrep::Progressed;
+        }
+        if !notify.has_in_flight() {
+            self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
+            return AsyncGpuWaitPrep::NoGpuInFlight;
+        }
+        AsyncGpuWaitPrep::WaitUnlocked(AsyncGpuWaitHandle {
+            notify,
+            syncpoint_gen: cur_gen,
+        })
+    }
+
+    fn finish_unlocked_async_gpu_wait(
+        &mut self,
+        now_tick: u64,
+        kernel: &mut KernelState,
+        hle_mem: &mut dyn GuestMemoryAccess,
+    ) {
+        if let Some(notify) = &self.nvdrv_syncpoint_notify {
+            self.last_polled_syncpoint_gen = notify.generation();
+        }
+        self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
+    }
+
     fn stand_still(&self, still: bool) {
         Self::stand_still(self, still);
     }
@@ -4848,6 +4905,43 @@ impl IpcBridge for IpcRouter {
     fn take_stop_request(&mut self) -> Option<SessionStopRequest> {
         self.pending_stop_request.take()
     }
+}
+
+/// Unlocked wait handle for an in-flight async GPU submit, allowing callers to drop the global
+/// multi-core kernel mutex before blocking on the syncpoint notification condvar.
+pub struct AsyncGpuWaitHandle {
+    notify: Arc<crate::services::nvdrv::SyncpointNotify>,
+    syncpoint_gen: u64,
+}
+
+impl std::fmt::Debug for AsyncGpuWaitHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncGpuWaitHandle")
+            .field("syncpoint_gen", &self.syncpoint_gen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncGpuWaitHandle {
+    /// Blocks until the async GPU syncpoint generation advances past the captured snapshot or
+    /// `timeout` expires. Returns `true` if the generation advanced.
+    pub fn wait(self, timeout: std::time::Duration) -> bool {
+        self.notify.wait_for_change(self.syncpoint_gen, Some(timeout))
+    }
+}
+
+/// Outcome of [`IpcBridge::prepare_unlocked_async_gpu_wait`].
+#[derive(Debug)]
+pub enum AsyncGpuWaitPrep {
+    /// New GPU syncpoint progress was already available and polled immediately into `kernel`.
+    Progressed,
+    /// Caller should drop the kernel mutex, wait on the handle, re-lock, and call
+    /// [`IpcBridge::finish_unlocked_async_gpu_wait`].
+    WaitUnlocked(AsyncGpuWaitHandle),
+    /// No async GPU submit is in flight.
+    NoGpuInFlight,
+    /// Bridge does not support unlocked waits; fall back to [`IpcBridge::wait_for_async_gpu_progress`].
+    Unsupported,
 }
 
 fn build_cmif_error_writeback(result: ResultCode, is_domain: bool) -> PreparedIpcWriteback {

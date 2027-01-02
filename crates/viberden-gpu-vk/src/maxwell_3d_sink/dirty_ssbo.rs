@@ -2861,7 +2861,7 @@ impl DirtySsboIndex {
             && start < self.phys_bbox_max.load(Ordering::Acquire)
             && self.phys_bbox_min.load(Ordering::Acquire) < start.saturating_add(len)
             && self.pa_bloom.may_overlap_range(start, len);
-        record_hit || self.in_flight.count() != 0
+        record_hit || self.in_flight.may_overlap_phys_lockfree(start, len)
     }
 
     /// Lock-free snapshot of `(has_records, has_in_flight, phys_bbox_min, phys_bbox_max)` hoisted
@@ -2883,10 +2883,18 @@ impl DirtySsboIndex {
 
     /// Lock-free physical bloom check for a range already confirmed to fall within
     /// `[phys_bbox_min, phys_bbox_max)`. A record that left the index since that was asked may still
-    /// be on its way to memory, so any landing counts.
+    /// be on its way to memory, so in-flight landings are checked via their lock-free bbox+bloom.
     #[inline]
     pub(super) fn pa_bloom_may_overlap_lockfree(&self, start: u64, len: u64) -> bool {
-        len > 0 && (self.pa_bloom.may_overlap_range(start, len) || self.in_flight.count() != 0)
+        len > 0
+            && (self.pa_bloom.may_overlap_range(start, len)
+                || self.in_flight.may_overlap_phys_lockfree(start, len))
+    }
+
+    /// Lock-free conservative physical overlap check against active in-flight landings only.
+    #[inline]
+    pub(super) fn in_flight_may_overlap_phys_lockfree(&self, start: u64, len: u64) -> bool {
+        self.in_flight.may_overlap_phys_lockfree(start, len)
     }
 
     pub(super) fn overlaps_record_pages(&self, phys_ranges: &[(u64, u64)]) -> bool {

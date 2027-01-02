@@ -680,6 +680,14 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.pa_bloom_may_overlap_lockfree(start, len)
     }
 
+    /// Lock-free conservative physical overlap check against active in-flight SSBO landings only.
+    #[inline]
+    #[must_use]
+    pub fn dirty_ssbo_in_flight_may_overlap_phys_lockfree(&self, start: u64, len: u64) -> bool {
+        self.dirty_ssbos
+            .in_flight_may_overlap_phys_lockfree(start, len)
+    }
+
     /// Times a thread waited for another thread to finish landing the bytes it needed.
     #[must_use]
     pub fn ssbo_land_waits(&self) -> u64 {

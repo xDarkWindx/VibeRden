@@ -6917,6 +6917,104 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         .then_some(value)
     }
 
+    /// Lock-free atomic `u32` compare-exchange on open guest RAM pages when `ungated_inline_writes`
+    /// and `write_log_discard` are active and no exclusive reservations exist.
+    ///
+    /// Avoids nesting `SessionCoherenceGate` under the HOS multicore kernel mutex during user-space
+    /// mutex/condvar/arbiter SVCs (`svcArbitrateLock`, `svcArbitrateUnlock`,
+    /// `svcWaitProcessWideKeyAtomic`, `svcSignalProcessWideKey`, `svcWaitForAddress`,
+    /// `svcSignalToAddress`) while preserving the exact `PageStampMirror::begin_write` / epoch
+    /// visibility protocol of [`Self::try_write_open_pages`].
+    #[inline]
+    fn try_atomic_compare_exchange_u32_open(
+        &self,
+        addr: GuestVAddr,
+        expected: u32,
+        desired: u32,
+        windows: &mut PageWindows,
+    ) -> Option<Result<u32, u32>> {
+        if !self.ungated_inline_writes.load(Ordering::Acquire)
+            || !self.write_log_discard.load(Ordering::Acquire)
+            || self.has_verified_reads
+            || !self.admission.is_accepting()
+        {
+            return None;
+        }
+        let offset = addr.get() & GUEST_PAGE_MASK;
+        let page = addr.get() / GUEST_PAGE_SIZE;
+        let window = match windows.get(page, self.translator.current_mapping_epoch()) {
+            Some(window) => window,
+            None => self.look_up_page(addr, page, windows)?,
+        };
+        if !window.perms.read || !window.perms.write {
+            return None;
+        }
+        let ram_page = window.paddr.page_index().get();
+        let next_ram_page = ram_page.checked_add(1)?;
+        let paddr = window.paddr.checked_add(ByteLen::new(offset))?;
+        // Until `writing` drops, the coherence gate must not be acquired; any thread that closes
+        // this page, changes mappings, or creates an exclusive reservation waits for `writing`.
+        let writing = self.page_stamp_mirror.begin_write();
+        if self.exclusive_monitor.has_active_reservations()
+            || self.translator.current_mapping_epoch() != window.epoch
+            || !writing.are_open(ram_page, next_ram_page)
+        {
+            return None;
+        }
+        if expected == desired {
+            let cas = self
+                .device_memory
+                .atomic_compare_exchange_u32(paddr, expected, desired)
+                .ok()?;
+            return Some(cas);
+        }
+        let Ok(epoch) = self.content_epochs.advance() else {
+            return None;
+        };
+        let region_count = self.region_write_epochs.len();
+        if region_count > 0 {
+            self.begun_ungated_ni_write_epoch
+                .fetch_add(1, Ordering::Release);
+        }
+        let cas = match self
+            .device_memory
+            .atomic_compare_exchange_u32(paddr, expected, desired)
+        {
+            Ok(cas) => cas,
+            Err(_) => {
+                if region_count > 0 {
+                    self.settled_ungated_ni_write_epoch
+                        .fetch_add(1, Ordering::Release);
+                }
+                return None;
+            }
+        };
+        if cas.is_ok() {
+            writing.publish(ram_page, next_ram_page, epoch);
+            if region_count > 0 {
+                let start = paddr.get();
+                let end = start.saturating_add(3);
+                self.bump_non_inline_fine_or_wide(start, end);
+                let region_idx =
+                    usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(usize::MAX);
+                if let Some(slot) = self.non_inline_region_write_epochs.get(region_idx) {
+                    slot.fetch_add(1, Ordering::Release);
+                }
+                if let Some(slot) = self.region_write_epochs.get(region_idx) {
+                    slot.fetch_add(1, Ordering::Release);
+                }
+            }
+            self.non_inline_write_epoch.fetch_add(1, Ordering::Release);
+            self.write_epoch.fetch_add(1, Ordering::Release);
+        }
+        if region_count > 0 {
+            self.settled_ungated_ni_write_epoch
+                .fetch_add(1, Ordering::Release);
+        }
+        drop(writing);
+        Some(cas)
+    }
+
     pub(crate) fn read_code_with_scratch(
         &self,
         addr: GuestVAddr,
@@ -8515,14 +8613,35 @@ impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
                 CoherenceFaultKind::UnknownWriter,
             ));
         }
+        if (addr.get() & 3) != 0 {
+            return Err(GuestAccessError::Alignment {
+                addr,
+                required_align: 4,
+            });
+        }
+        if addr.checked_add(ByteLen::new(4)).is_none() {
+            return Err(GuestAccessError::AddressOverflow {
+                addr,
+                len: ByteLen::new(4),
+            });
+        }
         let mut slot = self.slot.take().unwrap_or_default();
-        let res = self.host.atomic_compare_exchange_u32_with_scratch(
+        let res = if let Some(cas) = self.host.try_atomic_compare_exchange_u32_open(
             addr,
-            writer,
             expected,
             desired,
-            &mut slot.segment_scratch,
-        );
+            &mut slot.windows,
+        ) {
+            Ok(cas)
+        } else {
+            self.host.atomic_compare_exchange_u32_with_scratch(
+                addr,
+                writer,
+                expected,
+                desired,
+                &mut slot.segment_scratch,
+            )
+        };
         self.slot = Some(slot);
         res
     }
@@ -10116,5 +10235,83 @@ mod tests {
         host.commit_ssbo_producer_landing_bytes(img, &[(pa1, page_len)], &[], GpuFenceSeq::new(2))
             .unwrap();
         assert!(!host.validate_raw_physical_page_stamps(&fut2));
+    }
+
+    #[test]
+    fn atomic_compare_exchange_u32_uses_ungated_open_path_and_falls_back_when_closed() {
+        let host = host_without_gate();
+        let writer = GPU;
+        let mut guard = host.open_producer_view(writer).unwrap();
+        let va0 = GuestVAddr::new(0x100);
+        let va1 = GuestVAddr::new(GUEST_PAGE_SIZE + 0x100);
+
+        // Initial open-page CAS succeeds via ungated fast path even while `SessionCoherenceGate`
+        // is held on this thread (proving zero gate lock nesting) and advances write/page epochs.
+        let epoch_before = host.write_epoch.load(Ordering::Acquire);
+        let ni_before = host.non_inline_write_epoch();
+        let stamp_before = host.page_stamp_mirror.stamp(0).unwrap();
+        {
+            let _gate = host.lock_gate().unwrap();
+            assert_eq!(
+                guard.atomic_compare_exchange_u32(va0, writer, 0, 0x1234_5678),
+                Ok(Ok(0))
+            );
+            assert_eq!(guard.atomic_load_u32(va0), Ok(0x1234_5678));
+            assert!(host.write_epoch.load(Ordering::Acquire) > epoch_before);
+            assert!(host.non_inline_write_epoch() > ni_before);
+            assert!(host.page_stamp_mirror.stamp(0).unwrap() > stamp_before);
+
+            // CAS mismatch leaves memory and epochs untouched without taking the gate.
+            let epoch_mid = host.write_epoch.load(Ordering::Acquire);
+            assert_eq!(
+                guard.atomic_compare_exchange_u32(va0, writer, 0, 0x9999),
+                Ok(Err(0x1234_5678))
+            );
+            assert_eq!(host.write_epoch.load(Ordering::Acquire), epoch_mid);
+
+            // No-op CAS (`expected == desired`) succeeds without bumping write epochs.
+            assert_eq!(
+                guard.atomic_compare_exchange_u32(va0, writer, 0x1234_5678, 0x1234_5678),
+                Ok(Ok(0x1234_5678))
+            );
+            assert_eq!(host.write_epoch.load(Ordering::Acquire), epoch_mid);
+        }
+
+        // Armed RO page closes the page so CAS falls back to the gated path and invalidates watch.
+        let armed = host
+            .arm_ro_and_snapshot_physical_pages(&[(page(1), PAGE)])
+            .unwrap();
+        assert!(host.validate_physical_page_epochs(&armed));
+        assert_eq!(
+            guard.atomic_compare_exchange_u32(va1, writer, 0, 0xCAFE_BABE),
+            Ok(Ok(0))
+        );
+        assert_eq!(guard.atomic_load_u32(va1), Ok(0xCAFE_BABE));
+        assert!(!host.validate_physical_page_epochs(&armed));
+
+        // Exclusive reservation forces fallback to gated path which clears the reservation.
+        assert!(host.exclusive_monitor.mark_granule(0, GuestPAddr::new(0x100)));
+        assert!(host.exclusive_monitor.has_active_reservations());
+        assert_eq!(
+            guard.atomic_compare_exchange_u32(va0, writer, 0x1234_5678, 0xDEAD_BEEF),
+            Ok(Ok(0x1234_5678))
+        );
+        assert_eq!(host.exclusive_monitor.reservation_of(0), None);
+        assert_eq!(guard.atomic_load_u32(va0), Ok(0xDEAD_BEEF));
+
+        // Disabling `write_log_discard` falls back to gated path and records the write log entry.
+        host.set_write_log_discard(false);
+        assert_eq!(
+            guard.atomic_compare_exchange_u32(va0, writer, 0xDEAD_BEEF, 7),
+            Ok(Ok(0xDEAD_BEEF))
+        );
+        let mut drained = 0usize;
+        let _ = host
+            .drain_write_log(|_| {
+                drained += 1;
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(drained, 1);
     }
 }

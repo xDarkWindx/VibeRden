@@ -2080,6 +2080,32 @@ impl GuestMemoryAccess for CoreIpcMemoryView<'_> {
         let own_writer = self.guard.writer();
         self.guard.kernel_zero_range(addr, len, own_writer, kind)
     }
+
+    fn atomic_load_u32(
+        &mut self,
+        addr: GuestVAddr,
+    ) -> Result<u32, viberden_memory_model::GuestAccessError> {
+        self.guard.atomic_load_u32(addr)
+    }
+
+    fn atomic_load_u64(
+        &mut self,
+        addr: GuestVAddr,
+    ) -> Result<u64, viberden_memory_model::GuestAccessError> {
+        self.guard.atomic_load_u64(addr)
+    }
+
+    fn atomic_compare_exchange_u32(
+        &mut self,
+        addr: GuestVAddr,
+        _writer: WriterId,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, viberden_memory_model::GuestAccessError> {
+        let own_writer = self.guard.writer();
+        self.guard
+            .atomic_compare_exchange_u32(addr, own_writer, expected, desired)
+    }
 }
 
 #[cfg(any(feature = "dynarmic", guest_nce))]

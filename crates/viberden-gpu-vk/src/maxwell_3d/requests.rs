@@ -359,6 +359,9 @@ pub(crate) struct ResidentGraphicsStorageImageReq {
 pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) rts: &'a [Option<ResidentRtAttachmentReq>],
     pub(crate) zeta: Option<&'a ResidentZetaAttachmentReq>,
+    /// Monotonic ID of the immutable `CachedRtZetaReqs` (`0` when uncached), allowing the worker
+    /// to reuse resolved RT/ZETA handles and skip per-draw `packing_meta` comparisons inside a pass.
+    pub(crate) rt_zeta_memo_id: u64,
     /// Render area `(width, height)` used when both `rts` and `zeta` are absent (targetless draws).
     pub(crate) fallback_render_extent: (u32, u32),
     pub(crate) resident_textures: &'a [ResidentTexBinding],

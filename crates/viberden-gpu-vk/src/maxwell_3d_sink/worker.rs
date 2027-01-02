@@ -935,6 +935,7 @@ pub(super) struct LastDrawPreambleCache {
 /// Immutable resident RT + ZETA attachment requirements shared across consecutive draws hitting
 /// [`RtZetaMemo`], avoiding per-draw `ResidentSurfaceKey` and `empty_page_stamps()` `Arc` clones.
 pub(super) struct CachedRtZetaReqs {
+    pub(super) memo_id: u64,
     pub(super) rts: Vec<Option<ResidentRtAttachmentReq>>,
     pub(super) zeta: Option<ResidentZetaAttachmentReq>,
 }
@@ -3272,9 +3273,11 @@ impl WorkerState {
             .as_deref()
             .map(|p| &p.stream_attr_ends);
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
+        let rt_zeta_memo_id = req.cached_rt_zeta.as_deref().map_or(0, |c| c.memo_id);
         let draw_req = ResidentDrawRequest {
                 rts: req_rts,
                 zeta: req_zeta,
+                rt_zeta_memo_id,
                 fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
                 resident_textures: &req.resident_textures,
                 resident_tex_banks: [

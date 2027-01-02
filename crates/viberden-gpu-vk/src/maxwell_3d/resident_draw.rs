@@ -740,212 +740,264 @@ impl Maxwell3dVkSession {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
 
         // Single-pass O(1) resolution of RT, ZETA, and storage-image handles via `find_with_id`.
-        // Only when any target is missing (`makes_images == true`, < 0.05% of draws) do we build
-        // `protected_handles` and take the creation/eviction path.
-        let mut resolved_rts: [Option<ImageHandle>; MAX_COLOR_ATTACHMENTS] =
-            [None; MAX_COLOR_ATTACHMENTS];
-        let mut makes_images = false;
-        for (idx, opt_rt) in req.rts.iter().enumerate() {
-            if let Some(rt) = opt_rt {
+        // When consecutive draws share an immutable `CachedRtZetaReqs` (`rt_zeta_memo_id != 0`)
+        // with unchanged surface topology and no storage images / deferred leftovers, reuse the
+        // resolved handles directly without per-draw `find_with_id` or `packing_meta` comparisons.
+        let rt_handles = &mut scratch.rt_handles;
+        let rt_upload_bufs = &mut scratch.rt_upload_bufs;
+        let mut zeta_handle: Option<ImageHandle> = None;
+        let mut zeta_upload_bufs: Option<ZetaUpload> = None;
+        let rt_zeta_memo_fast = if req.rt_zeta_memo_id != 0
+            && req.resident_storage_images.is_empty()
+            && self.deferred_rests.is_empty()
+            && let Some((m_id, m_rev, m_rts, m_len, m_zeta)) = self.last_rt_zeta_memo
+            && m_id == req.rt_zeta_memo_id
+            && m_rev == self.resident_surfaces.topology_revision()
+        {
+            if let Some(heap) = &req.heap {
+                self.hold_heap_surfaces(heap);
+            }
+            if let Some(slice) = m_rts.get(..usize::from(m_len)) {
+                rt_handles.extend_from_slice(slice);
+            }
+            zeta_handle = m_zeta;
+            true
+        } else {
+            let mut resolved_rts: [Option<ImageHandle>; MAX_COLOR_ATTACHMENTS] =
+                [None; MAX_COLOR_ATTACHMENTS];
+            let mut makes_images = false;
+            for (idx, opt_rt) in req.rts.iter().enumerate() {
+                if let Some(rt) = opt_rt {
+                    let found = self
+                        .resident_surfaces
+                        .find_with_id(&rt.key, rt.handle, rt.image_id);
+                    if let Some(slot) = resolved_rts.get_mut(idx) {
+                        *slot = found;
+                    }
+                    if found.is_none() {
+                        makes_images = true;
+                    }
+                }
+            }
+            let resolved_zeta = req.zeta.and_then(|z| {
                 let found = self
                     .resident_surfaces
-                    .find_with_id(&rt.key, rt.handle, rt.image_id);
-                if let Some(slot) = resolved_rts.get_mut(idx) {
-                    *slot = found;
-                }
+                    .find_with_id(&z.key, z.handle, z.image_id);
                 if found.is_none() {
                     makes_images = true;
                 }
-            }
-        }
-        let resolved_zeta = req.zeta.and_then(|z| {
-            let found = self
-                .resident_surfaces
-                .find_with_id(&z.key, z.handle, z.image_id);
-            if found.is_none() {
-                makes_images = true;
-            }
-            found
-        });
-        if !makes_images && !req.resident_storage_images.is_empty() {
-            makes_images = req.resident_storage_images.iter().any(|rsi| {
-                self.resident_surfaces
-                    .find_with_id(&rsi.key, rsi.handle, None)
-                    .is_none()
+                found
             });
-        }
-        if makes_images {
+            if !makes_images && !req.resident_storage_images.is_empty() {
+                makes_images = req.resident_storage_images.iter().any(|rsi| {
+                    self.resident_surfaces
+                        .find_with_id(&rsi.key, rsi.handle, None)
+                        .is_none()
+                });
+            }
+            if makes_images {
+                let protected_handles = &mut scratch.protected_handles;
+                for (idx, opt_rt) in req.rts.iter().enumerate() {
+                    if let Some(rt) = opt_rt
+                        && let Some(h) = resolved_rts.get(idx).copied().flatten().or_else(|| {
+                            self.resident_surfaces
+                                .find_with_id(&rt.key, rt.handle, rt.image_id)
+                        })
+                    {
+                        protected_handles.push(h);
+                    }
+                }
+                if let Some(h) = resolved_zeta {
+                    protected_handles.push(h);
+                }
+                for rtex in req.all_resident_textures() {
+                    match &rtex.source {
+                        ResidentTexSource::Direct {
+                            handle,
+                            image_id,
+                            surface_key,
+                            ..
+                        }
+                        | ResidentTexSource::FeedbackCopy {
+                            handle,
+                            image_id,
+                            surface_key,
+                            ..
+                        } => {
+                            if let Some(h) = self
+                                .resident_surfaces
+                                .find_with_id(surface_key, *handle, *image_id)
+                            {
+                                protected_handles.push(h);
+                            }
+                        }
+                        ResidentTexSource::MipChainAssemble { mips, .. } => {
+                            for slice in mips.iter() {
+                                protected_handles.extend(slice.images_in(&self.resident_surfaces));
+                            }
+                        }
+                    }
+                }
+                for rsi in req.resident_storage_images {
+                    if let Some(h) = self
+                        .resident_surfaces
+                        .find_with_id(&rsi.key, rsi.handle, None)
+                    {
+                        protected_handles.push(h);
+                    }
+                }
+            }
             let protected_handles = &mut scratch.protected_handles;
+            if let Some(heap) = &req.heap {
+                self.hold_heap_surfaces(heap);
+            }
+
+            // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
             for (idx, opt_rt) in req.rts.iter().enumerate() {
-                if let Some(rt) = opt_rt
-                    && let Some(h) = resolved_rts.get(idx).copied().flatten().or_else(|| {
-                        self.resident_surfaces
-                            .find_with_id(&rt.key, rt.handle, rt.image_id)
-                    })
-                {
-                    protected_handles.push(h);
-                }
-            }
-            if let Some(h) = resolved_zeta {
-                protected_handles.push(h);
-            }
-            for rtex in req.all_resident_textures() {
-                match &rtex.source {
-                    ResidentTexSource::Direct {
-                        handle,
-                        image_id,
-                        surface_key,
-                        ..
-                    }
-                    | ResidentTexSource::FeedbackCopy {
-                        handle,
-                        image_id,
-                        surface_key,
-                        ..
-                    } => {
-                        if let Some(h) = self
-                            .resident_surfaces
-                            .find_with_id(surface_key, *handle, *image_id)
-                        {
-                            protected_handles.push(h);
-                        }
-                    }
-                    ResidentTexSource::MipChainAssemble { mips, .. } => {
-                        for slice in mips.iter() {
-                            protected_handles.extend(slice.images_in(&self.resident_surfaces));
-                        }
-                    }
-                }
-            }
-            for rsi in req.resident_storage_images {
-                if let Some(h) = self
-                    .resident_surfaces
-                    .find_with_id(&rsi.key, rsi.handle, None)
-                {
-                    protected_handles.push(h);
-                }
-            }
-        }
-        let protected_handles = &mut scratch.protected_handles;
-        if let Some(heap) = &req.heap {
-            self.hold_heap_surfaces(heap);
-        }
-
-        // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
-        let rt_handles = &mut scratch.rt_handles;
-        let rt_upload_bufs = &mut scratch.rt_upload_bufs;
-        for (idx, opt_rt) in req.rts.iter().enumerate() {
-            let Some(rt) = opt_rt else {
-                rt_handles.push(None);
-                rt_upload_bufs.push(None);
-                continue;
-            };
-            let resolved_h = resolved_rts.get(idx).copied().flatten();
-            let h = if !makes_images
-                && rt.initial_pixels.is_none()
-                && let Some(cand_h) = resolved_h
-                && (self.deferred_rests.is_empty()
-                    || !self
-                        .resident_surfaces
-                        .get_by_handle(cand_h)
-                        .is_some_and(|e| e.deferred_leftover))
-                && self
-                    .resident_surfaces
-                    .touch_and_sync_packing_meta(cand_h, &rt.packing_meta)
-            {
-                cand_h
-            } else {
-                let h_opt = self.ensure_resident_color_entry(
-                    resolved_h.or(rt.handle),
-                    &rt.key,
-                    rt.vk_format,
-                    rt.packing_meta.clone(),
-                    rt.initial_pixels.is_some(),
-                    false,
-                    protected_handles,
-                )?;
-                h_opt.ok_or_else(finished_err)?
-            };
-            rt_handles.push(Some(h));
-            if let Some(ref pixels) = rt.initial_pixels {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let len = u64::try_from(pixels.len())
-                    .map_err(|_| E::RecorderStateViolation("color_upload_size_mismatch"))?;
-                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
-                buf.write_host(ctx, pixels)?;
-                let vk_buf = buf.buffer;
-                transient.owned_buffers.push(buf);
-                rt_upload_bufs.push(Some((h, vk_buf, rt.key.width, rt.key.height)));
-            } else {
-                rt_upload_bufs.push(None);
-            }
-        }
-
-        let mut zeta_handle: Option<ImageHandle> = None;
-        let mut zeta_upload_bufs: Option<ZetaUpload> = None;
-        if let Some(z) = req.zeta {
-            let h = if !makes_images
-                && z.initial_depth.is_none()
-                && z.initial_stencil.is_none()
-                && let Some(cand_h) = resolved_zeta
-                && (self.deferred_rests.is_empty()
-                    || !self
-                        .resident_surfaces
-                        .get_by_handle(cand_h)
-                        .is_some_and(|e| e.deferred_leftover))
-                && self
-                    .resident_surfaces
-                    .touch_and_sync_packing_meta(cand_h, &z.packing_meta)
-            {
-                cand_h
-            } else {
-                let h_opt = self.ensure_resident_zeta_entry(
-                    resolved_zeta.or(z.handle),
-                    &z.key,
-                    z.depth_format,
-                    z.packing_meta.clone(),
-                    z.initial_depth.is_some() || z.initial_stencil.is_some(),
-                    false,
-                    protected_handles,
-                )?;
-                h_opt.ok_or_else(finished_err)?
-            };
-            zeta_handle = Some(h);
-            let d_buf = if let Some(ref bytes) = z.initial_depth {
-                let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
-                    && !self.device_limits.d24_unorm_s8_supported;
-                let host_bytes: std::borrow::Cow<'_, [u8]> = if emulated_d24 {
-                    std::borrow::Cow::Owned(encode_u24_le_to_f32_le(bytes))
-                } else {
-                    std::borrow::Cow::Borrowed(bytes.as_slice())
+                let Some(rt) = opt_rt else {
+                    rt_handles.push(None);
+                    rt_upload_bufs.push(None);
+                    continue;
                 };
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let len = u64::try_from(host_bytes.len())
-                    .map_err(|_| E::RecorderStateViolation("depth_upload_size_mismatch"))?;
-                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
-                buf.write_host(ctx, &host_bytes)?;
-                let vk_buf = buf.buffer;
-                transient.owned_buffers.push(buf);
-                Some(vk_buf)
-            } else {
-                None
-            };
-            let s_buf = if let Some(ref bytes) = z.initial_stencil {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let len = u64::try_from(bytes.len())
-                    .map_err(|_| E::RecorderStateViolation("stencil_upload_size_mismatch"))?;
-                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
-                buf.write_host(ctx, bytes)?;
-                let vk_buf = buf.buffer;
-                transient.owned_buffers.push(buf);
-                Some(vk_buf)
-            } else {
-                None
-            };
-            if d_buf.is_some() || s_buf.is_some() {
-                zeta_upload_bufs = Some((h, d_buf, s_buf, z.key.width, z.key.height));
+                let resolved_h = resolved_rts.get(idx).copied().flatten();
+                let h = if !makes_images
+                    && rt.initial_pixels.is_none()
+                    && let Some(cand_h) = resolved_h
+                    && (self.deferred_rests.is_empty()
+                        || !self
+                            .resident_surfaces
+                            .get_by_handle(cand_h)
+                            .is_some_and(|e| e.deferred_leftover))
+                    && self
+                        .resident_surfaces
+                        .touch_and_sync_packing_meta(cand_h, &rt.packing_meta)
+                {
+                    cand_h
+                } else {
+                    let h_opt = self.ensure_resident_color_entry(
+                        resolved_h.or(rt.handle),
+                        &rt.key,
+                        rt.vk_format,
+                        rt.packing_meta.clone(),
+                        rt.initial_pixels.is_some(),
+                        false,
+                        protected_handles,
+                    )?;
+                    h_opt.ok_or_else(finished_err)?
+                };
+                rt_handles.push(Some(h));
+                if let Some(ref pixels) = rt.initial_pixels {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let len = u64::try_from(pixels.len())
+                        .map_err(|_| E::RecorderStateViolation("color_upload_size_mismatch"))?;
+                    let buf =
+                        VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                    buf.write_host(ctx, pixels)?;
+                    let vk_buf = buf.buffer;
+                    transient.owned_buffers.push(buf);
+                    rt_upload_bufs.push(Some((h, vk_buf, rt.key.width, rt.key.height)));
+                } else {
+                    rt_upload_bufs.push(None);
+                }
             }
-        }
+
+            if let Some(z) = req.zeta {
+                let h = if !makes_images
+                    && z.initial_depth.is_none()
+                    && z.initial_stencil.is_none()
+                    && let Some(cand_h) = resolved_zeta
+                    && (self.deferred_rests.is_empty()
+                        || !self
+                            .resident_surfaces
+                            .get_by_handle(cand_h)
+                            .is_some_and(|e| e.deferred_leftover))
+                    && self
+                        .resident_surfaces
+                        .touch_and_sync_packing_meta(cand_h, &z.packing_meta)
+                {
+                    cand_h
+                } else {
+                    let h_opt = self.ensure_resident_zeta_entry(
+                        resolved_zeta.or(z.handle),
+                        &z.key,
+                        z.depth_format,
+                        z.packing_meta.clone(),
+                        z.initial_depth.is_some() || z.initial_stencil.is_some(),
+                        false,
+                        protected_handles,
+                    )?;
+                    h_opt.ok_or_else(finished_err)?
+                };
+                zeta_handle = Some(h);
+                let d_buf = if let Some(ref bytes) = z.initial_depth {
+                    let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
+                        && !self.device_limits.d24_unorm_s8_supported;
+                    let host_bytes: std::borrow::Cow<'_, [u8]> = if emulated_d24 {
+                        std::borrow::Cow::Owned(encode_u24_le_to_f32_le(bytes))
+                    } else {
+                        std::borrow::Cow::Borrowed(bytes.as_slice())
+                    };
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let len = u64::try_from(host_bytes.len())
+                        .map_err(|_| E::RecorderStateViolation("depth_upload_size_mismatch"))?;
+                    let buf =
+                        VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                    buf.write_host(ctx, &host_bytes)?;
+                    let vk_buf = buf.buffer;
+                    transient.owned_buffers.push(buf);
+                    Some(vk_buf)
+                } else {
+                    None
+                };
+                let s_buf = if let Some(ref bytes) = z.initial_stencil {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let len = u64::try_from(bytes.len())
+                        .map_err(|_| E::RecorderStateViolation("stencil_upload_size_mismatch"))?;
+                    let buf =
+                        VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                    buf.write_host(ctx, bytes)?;
+                    let vk_buf = buf.buffer;
+                    transient.owned_buffers.push(buf);
+                    Some(vk_buf)
+                } else {
+                    None
+                };
+                if d_buf.is_some() || s_buf.is_some() {
+                    zeta_upload_bufs = Some((h, d_buf, s_buf, z.key.width, z.key.height));
+                }
+            }
+            if req.rt_zeta_memo_id != 0
+                && !makes_images
+                && req.resident_storage_images.is_empty()
+                && self.deferred_rests.is_empty()
+                && rt_upload_bufs.iter().all(Option::is_none)
+                && zeta_upload_bufs.is_none()
+                && rt_handles.len() <= MAX_COLOR_ATTACHMENTS
+                && req
+                    .rts
+                    .iter()
+                    .flatten()
+                    .all(|rt| rt.region_write_epoch.is_none() && rt.page_stamps.is_empty())
+                && req
+                    .zeta
+                    .is_none_or(|z| z.region_write_epoch.is_none() && z.page_stamps.is_empty())
+                && let Ok(rt_len_u8) = u8::try_from(rt_handles.len())
+            {
+                let mut arr = [None; MAX_COLOR_ATTACHMENTS];
+                for (dst, &src) in arr.iter_mut().zip(rt_handles.iter()) {
+                    *dst = src;
+                }
+                self.last_rt_zeta_memo = Some((
+                    req.rt_zeta_memo_id,
+                    self.resident_surfaces.topology_revision(),
+                    arr,
+                    rt_len_u8,
+                    zeta_handle,
+                ));
+            }
+            false
+        };
+        let protected_handles = &mut scratch.protected_handles;
 
         // Prepare resident RT-as-texture and feedback-copy bindings before descriptor creation.
         let feedback_copies = &mut scratch.feedback_copies;
@@ -3070,34 +3122,44 @@ impl Maxwell3dVkSession {
         for (key, img) in pending_textures {
             self.insert_resident_texture(key, img, &mut transient.retired_textures);
         }
-        for (i, opt_rt) in req.rts.iter().enumerate() {
-            let Some(rt) = opt_rt else {
-                continue;
-            };
-            if rt.region_write_epoch.is_none() && rt.page_stamps.is_empty() {
-                continue;
+        if !rt_zeta_memo_fast {
+            for (i, opt_rt) in req.rts.iter().enumerate() {
+                let Some(rt) = opt_rt else {
+                    continue;
+                };
+                if rt.region_write_epoch.is_none() && rt.page_stamps.is_empty() {
+                    continue;
+                }
+                if let Some(h) = rt_handles.get(i).copied().flatten() {
+                    self.apply_coherence_with_rollback_by_handle(
+                        h,
+                        rt.region_write_epoch,
+                        &rt.page_stamps,
+                    );
+                } else {
+                    self.apply_coherence_with_rollback(
+                        &rt.key,
+                        rt.region_write_epoch,
+                        &rt.page_stamps,
+                    );
+                }
             }
-            if let Some(h) = rt_handles.get(i).copied().flatten() {
-                self.apply_coherence_with_rollback_by_handle(
-                    h,
-                    rt.region_write_epoch,
-                    &rt.page_stamps,
-                );
-            } else {
-                self.apply_coherence_with_rollback(&rt.key, rt.region_write_epoch, &rt.page_stamps);
-            }
-        }
-        if let Some(z) = req.zeta
-            && (z.region_write_epoch.is_some() || !z.page_stamps.is_empty())
-        {
-            if let Some(h) = zeta_handle {
-                self.apply_coherence_with_rollback_by_handle(
-                    h,
-                    z.region_write_epoch,
-                    &z.page_stamps,
-                );
-            } else {
-                self.apply_coherence_with_rollback(&z.key, z.region_write_epoch, &z.page_stamps);
+            if let Some(z) = req.zeta
+                && (z.region_write_epoch.is_some() || !z.page_stamps.is_empty())
+            {
+                if let Some(h) = zeta_handle {
+                    self.apply_coherence_with_rollback_by_handle(
+                        h,
+                        z.region_write_epoch,
+                        &z.page_stamps,
+                    );
+                } else {
+                    self.apply_coherence_with_rollback(
+                        &z.key,
+                        z.region_write_epoch,
+                        &z.page_stamps,
+                    );
+                }
             }
         }
         for (rsi, &h) in req.resident_storage_images.iter().zip(rsi_handles.iter()) {

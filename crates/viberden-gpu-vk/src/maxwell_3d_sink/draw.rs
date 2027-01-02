@@ -22,6 +22,7 @@ static TEX_ABS_OTHER: AtomicU64 = AtomicU64::new(0);
 static TEX_ABS_EVICTS: AtomicU64 = AtomicU64::new(0);
 static TEX_ABS_EVICT_CLEARS: AtomicU64 = AtomicU64::new(0);
 static TEX_ABS_INSERTED: AtomicU64 = AtomicU64::new(0);
+static NEXT_RT_ZETA_MEMO_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Returns `[strike1, texel_win, regions, ssbo_ovl, other, evicts, evict_clears, inserted]`.
 #[must_use]
@@ -4791,6 +4792,7 @@ impl ImageStage {
                     });
                     let hit_count = rt_hit_count.saturating_add(u64::from(memo_zeta.is_some()));
                     let cached_reqs = Arc::new(CachedRtZetaReqs {
+                        memo_id: NEXT_RT_ZETA_MEMO_ID.fetch_add(1, Ordering::Relaxed),
                         rts: memo_rts,
                         zeta: memo_zeta,
                     });

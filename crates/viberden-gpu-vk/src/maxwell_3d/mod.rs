@@ -828,6 +828,14 @@ pub struct Maxwell3dVkSession {
     mip_chain_cache: CopyCache<MipChainCacheKey, CachedMipChainImage>,
     mip_chain_l1: [Option<MipChainL1Hit>; MIP_CHAIN_L1_SLOTS],
     mip_chain_l1_next: usize,
+    /// Last resolved `CachedRtZetaReqs` memo `(memo_id, topology_revision, rt_handles, rt_len, zeta_handle)`.
+    last_rt_zeta_memo: Option<(
+        u64,
+        u64,
+        [Option<ImageHandle>; MAX_COLOR_ATTACHMENTS],
+        u8,
+        Option<ImageHandle>,
+    )>,
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
     cached_surface_snapshots: Option<(u64, SurfaceList)>,
@@ -1147,6 +1155,7 @@ impl Maxwell3dVkSession {
             mip_chain_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
             mip_chain_l1: std::array::from_fn(|_| None),
             mip_chain_l1_next: 0,
+            last_rt_zeta_memo: None,
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
             cached_surface_snapshots: None,

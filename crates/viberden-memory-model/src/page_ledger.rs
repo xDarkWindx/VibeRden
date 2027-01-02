@@ -3385,7 +3385,7 @@ impl PageLedger {
             }
             merge_u64_intervals(&mut cuts_scratch);
             let (updated, mut removed_page_intervals, discarded_bytes) =
-                trim_extents_by_cuts(old_extents.clone(), &cuts_scratch);
+                trim_extents_by_cuts(old_extents, &cuts_scratch);
             if discarded_bytes == 0 || removed_page_intervals.is_empty() {
                 continue;
             }
@@ -3625,7 +3625,7 @@ impl PageLedger {
             return None;
         }
         let (updated, mut removed_page_intervals, discarded_bytes) =
-            trim_extents_by_cuts(old_extents.clone(), &cuts);
+            trim_extents_by_cuts(old_extents, &cuts);
         if discarded_bytes == 0 || removed_page_intervals.is_empty() {
             return None;
         }
@@ -4781,7 +4781,7 @@ impl PageLedger {
         };
 
         let (updated, mut removed_page_intervals, discarded_bytes) =
-            trim_extents_by_cuts(extents, &cuts);
+            trim_extents_by_cuts(&extents, &cuts);
         if discarded_bytes == 0 {
             if !updated.is_empty() {
                 self.producer_extents.insert(owner, updated);
@@ -6718,7 +6718,7 @@ fn subtract_extent_range(
 /// remaining extents, the coalesced guest 4 KiB page intervals where the owner no longer holds any
 /// byte, and the total discarded byte count.
 fn trim_extents_by_cuts(
-    extents: Vec<ProducerExtent>,
+    extents: &[ProducerExtent],
     cuts: &[(u64, u64)],
 ) -> (Vec<ProducerExtent>, Vec<(u64, u64)>, u64) {
     let mut updated: Vec<ProducerExtent> = Vec::with_capacity(extents.len());
@@ -6726,7 +6726,7 @@ fn trim_extents_by_cuts(
     let mut discarded_bytes = 0_u64;
     let mut ci = 0usize;
 
-    for ext in extents {
+    for &ext in extents {
         let ext_start = ext.paddr.get();
         let ext_end = ext.end_paddr();
         while let Some(&(_, ce)) = cuts.get(ci) {
@@ -6780,29 +6780,47 @@ fn trim_extents_by_cuts(
     merge_u64_intervals(&mut candidate_pages);
     let mut removed_page_intervals: Vec<(u64, u64)> = Vec::with_capacity(candidate_pages.len());
     let mut rem_idx = 0usize;
+    let push_interval = |out: &mut Vec<(u64, u64)>, s: u64, e: u64| {
+        if s >= e {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.1 == s
+        {
+            last.1 = e;
+        } else {
+            out.push((s, e));
+        }
+    };
     for &(start, end) in &candidate_pages {
-        for idx in start..end {
-            let p_start = idx.saturating_mul(GUEST_PAGE_SIZE);
-            let p_end = p_start.saturating_add(GUEST_PAGE_SIZE);
-            while let Some(rem_ext) = updated.get(rem_idx) {
-                if rem_ext.end_paddr() <= p_start {
-                    rem_idx = rem_idx.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-            let still_has_extent = updated
-                .get(rem_idx)
-                .is_some_and(|rem_ext| rem_ext.paddr.get() < p_end);
-            if still_has_extent {
-                continue;
-            }
-            if let Some(last) = removed_page_intervals.last_mut()
-                && last.1 == idx
-            {
-                last.1 = idx.saturating_add(1);
+        let mut cur = start;
+        while let Some(rem_ext) = updated.get(rem_idx) {
+            if rem_ext.end_paddr().div_ceil(GUEST_PAGE_SIZE) <= cur {
+                rem_idx = rem_idx.saturating_add(1);
             } else {
-                removed_page_intervals.push((idx, idx.saturating_add(1)));
+                break;
+            }
+        }
+        while cur < end {
+            let Some(rem_ext) = updated.get(rem_idx) else {
+                push_interval(&mut removed_page_intervals, cur, end);
+                break;
+            };
+            let rem_ps = PageIndex::from_paddr(rem_ext.paddr).get();
+            if rem_ps >= end {
+                push_interval(&mut removed_page_intervals, cur, end);
+                break;
+            }
+            if cur < rem_ps {
+                push_interval(&mut removed_page_intervals, cur, rem_ps);
+                cur = rem_ps;
+            }
+            let rem_pe = rem_ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
+            cur = cur.max(rem_pe);
+            if rem_pe <= end {
+                rem_idx = rem_idx.saturating_add(1);
+            } else {
+                break;
             }
         }
     }

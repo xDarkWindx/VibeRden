@@ -171,6 +171,9 @@ pub(super) struct GeomEpochSnapshot {
     pub(super) has_dirty_ssbos: bool,
     dirty_va_min: u64,
     dirty_va_max: u64,
+    non_report_dirty_gen: u64,
+    report_va_min: u64,
+    report_va_max: u64,
 }
 
 impl GeomEpochSnapshot {
@@ -196,13 +199,17 @@ impl GeomEpochSnapshot {
         dirty_ssbos: &DirtySsboIndex,
     ) -> Self {
         let has_dirty_ssbos = dirty_ssbos.count.load(Ordering::Acquire) != 0;
-        let (dirty_va_min, dirty_va_max) = if has_dirty_ssbos {
-            let lo = dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
-            let hi = dirty_ssbos.va_bbox_max.load(Ordering::Acquire);
-            if lo < hi { (lo, hi) } else { (u64::MAX, 0) }
-        } else {
-            (u64::MAX, 0)
-        };
+        let (dirty_va_min, dirty_va_max, non_report_dirty_gen, report_va_min, report_va_max) =
+            if has_dirty_ssbos {
+                let lo = dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
+                let hi = dirty_ssbos.va_bbox_max.load(Ordering::Acquire);
+                let (nr_gen, rep_lo, rep_hi) =
+                    dirty_ssbos.non_report_dirty_pages_gen_and_report_va_bbox();
+                let (vmin, vmax) = if lo < hi { (lo, hi) } else { (u64::MAX, 0) };
+                (vmin, vmax, nr_gen, rep_lo, rep_hi)
+            } else {
+                (u64::MAX, 0, 0, u64::MAX, 0)
+            };
         Self {
             gmmu: ep.gmmu_eff,
             host: ep.host_eff,
@@ -212,6 +219,9 @@ impl GeomEpochSnapshot {
             has_dirty_ssbos,
             dirty_va_min,
             dirty_va_max,
+            non_report_dirty_gen,
+            report_va_min,
+            report_va_max,
         }
     }
 
@@ -225,6 +235,15 @@ impl GeomEpochSnapshot {
             && len > 0
             && va < self.dirty_va_max
             && va.saturating_add(len) > self.dirty_va_min
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "two register compares prove disjointness from ZPass report VA bbox"
+    )]
+    const fn may_overlap_report_va(self, va: u64, len: u64) -> bool {
+        len > 0 && va < self.report_va_max && va.saturating_add(len) > self.report_va_min
     }
 }
 
@@ -248,6 +267,7 @@ pub(super) struct VbBindMemo {
     hot_non_inline_write_epoch: u64,
     hot_inline_hit_gen: u64,
     hot_submit_seq: u64,
+    clean_dirty_gen: u64,
 }
 
 pub(super) struct IbBindMemo {
@@ -271,6 +291,7 @@ pub(super) struct IbBindMemo {
     hot_non_inline_write_epoch: u64,
     hot_inline_hit_gen: u64,
     hot_submit_seq: u64,
+    clean_dirty_gen: u64,
 }
 
 struct GeomHotPage {
@@ -838,8 +859,9 @@ impl GeomBufferCache {
         gpu_va: u64,
         len: u64,
         epochs: GeomEpochSnapshot,
+        require_clean: bool,
         bus: &dyn GpuMemoryBus,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(u64, u64, u64)> {
         let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
             return None;
         };
@@ -859,6 +881,18 @@ impl GeomBufferCache {
         {
             return None;
         }
+        if epochs.has_dirty_ssbos {
+            let proven_clean = memo.clean_dirty_gen != 0
+                && memo.clean_dirty_gen == epochs.non_report_dirty_gen
+                && !epochs.may_overlap_report_va(entry_base, memo.entry_len);
+            if require_clean {
+                if !proven_clean {
+                    return None;
+                }
+            } else if !proven_clean && !epochs.may_overlap_dirty_ssbo(entry_base, memo.entry_len) {
+                memo.clean_dirty_gen = epochs.non_report_dirty_gen;
+            }
+        }
         if !Self::check_vb_memo_coherent(
             &self.slab,
             memo,
@@ -871,8 +905,9 @@ impl GeomBufferCache {
             return None;
         }
         let cid = memo.content_id;
+        let avail = memo.entry_len.saturating_sub(rel_off);
         self.pin_draw_cid(cid);
-        Some((cid, rel_off))
+        Some((cid, rel_off, avail))
     }
 
     #[inline]
@@ -914,11 +949,20 @@ impl GeomBufferCache {
         if avail < min_len || (memo.unbounded_hit_cap && avail < UNBOUNDED_GEOM_MIN_HEADROOM) {
             return None;
         }
-        if has_dirty_ssbos
-            && epochs.may_overlap_dirty_ssbo(gpu_va, avail)
-            && self.dirty_ssbos.overlaps_va(gpu_va, avail)
-        {
-            return None;
+        if has_dirty_ssbos {
+            let proven_clean = memo.clean_dirty_gen != 0
+                && memo.clean_dirty_gen == epochs.non_report_dirty_gen
+                && !epochs.may_overlap_report_va(entry_base, memo.entry_len);
+            if !proven_clean {
+                if epochs.may_overlap_dirty_ssbo(gpu_va, avail)
+                    && self.dirty_ssbos.overlaps_va(gpu_va, avail)
+                {
+                    return None;
+                }
+                if !epochs.may_overlap_dirty_ssbo(entry_base, memo.entry_len) {
+                    memo.clean_dirty_gen = epochs.non_report_dirty_gen;
+                }
+            }
         }
         if !Self::check_vb_memo_coherent(
             &self.slab,
@@ -951,17 +995,12 @@ impl GeomBufferCache {
         restart: bool,
         epochs: GeomEpochSnapshot,
         has_dirty_ssbos: bool,
+        require_clean: bool,
         bus: &dyn GpuMemoryBus,
     ) -> Option<(u64, u64, Option<u32>)> {
         let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
             return None;
         };
-        if has_dirty_ssbos
-            && epochs.may_overlap_dirty_ssbo(gpu_va, clamped_len)
-            && self.dirty_ssbos.overlaps_va(gpu_va, clamped_len)
-        {
-            return None;
-        }
         let cur_submit_seq = self.submit_seq;
         let cur_inline_gen = self.hot_inline_hit_gen;
         let memo = self.ib_memo.as_mut()?;
@@ -973,6 +1012,24 @@ impl GeomBufferCache {
             || memo.host_epoch != epochs.host
         {
             return None;
+        }
+        if has_dirty_ssbos {
+            let proven_clean = memo.clean_dirty_gen != 0
+                && memo.clean_dirty_gen == epochs.non_report_dirty_gen
+                && !epochs.may_overlap_report_va(entry_base, memo.entry_len);
+            if !proven_clean {
+                if require_clean {
+                    return None;
+                }
+                if epochs.may_overlap_dirty_ssbo(gpu_va, clamped_len)
+                    && self.dirty_ssbos.overlaps_va(gpu_va, clamped_len)
+                {
+                    return None;
+                }
+                if !epochs.may_overlap_dirty_ssbo(entry_base, memo.entry_len) {
+                    memo.clean_dirty_gen = epochs.non_report_dirty_gen;
+                }
+            }
         }
         let exact_slice = memo.gpu_va == gpu_va
             && memo.start_byte == start_byte
@@ -1085,17 +1142,19 @@ impl GeomBufferCache {
         ib_memo_fmt: Option<u8>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<(u64, u64, MaxIndexScan)>, GpuExecError> {
-        self.try_get_resident_with_align(
-            gpu_va,
-            len,
-            4,
-            index_scan,
-            epochs,
-            has_dirty_ssbos,
-            vb_memo_slot,
-            ib_memo_fmt,
-            bus,
-        )
+        Ok(self
+            .try_get_resident_with_align(
+                gpu_va,
+                len,
+                4,
+                index_scan,
+                epochs,
+                has_dirty_ssbos,
+                vb_memo_slot,
+                ib_memo_fmt,
+                bus,
+            )?
+            .map(|(cid, rel_off, _avail, max_idx)| (cid, rel_off, max_idx)))
     }
 
     #[expect(
@@ -1121,7 +1180,7 @@ impl GeomBufferCache {
         vb_memo_slot: Option<usize>,
         ib_memo_fmt: Option<u8>,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<Option<(u64, u64, MaxIndexScan)>, GpuExecError> {
+    ) -> Result<Option<(u64, u64, u64, MaxIndexScan)>, GpuExecError> {
         if gpu_va == 0
             || len == 0
             || len > GEOM_CACHE_MAX_SINGLE_BYTES
@@ -1189,7 +1248,7 @@ impl GeomBufferCache {
         let mut mutated_entry = false;
         let mut need_rebuild_hot_bloom = false;
         let cur_inline_gen = self.hot_inline_hit_gen;
-        let mut hit_res: Option<(u64, u64, Option<Option<u32>>)> = None;
+        let mut hit_res: Option<(u64, u64, u64, Option<Option<u32>>)> = None;
         let mut memo_meta = None;
         if let Some(entry) = self.slab.get_mut(slab_idx).and_then(Option::as_mut) {
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
@@ -1813,7 +1872,12 @@ impl GeomBufferCache {
                         val
                     }
                 });
-                hit_res = Some((entry.content_id, rel_off, max_idx_opt));
+                hit_res = Some((
+                    entry.content_id,
+                    rel_off,
+                    entry_len_u64.saturating_sub(rel_off),
+                    max_idx_opt,
+                ));
                 if vb_memo_slot.is_some() || ib_memo_fmt.is_some() {
                     memo_meta = Some((
                         entry_len_u64,
@@ -1850,6 +1914,13 @@ impl GeomBufferCache {
                 hot_submit_seq,
             )) = memo_meta
             {
+                let clean_dirty_gen = if epochs.has_dirty_ssbos
+                    && !epochs.may_overlap_dirty_ssbo(entry_base, entry_len)
+                {
+                    epochs.non_report_dirty_gen
+                } else {
+                    0
+                };
                 if let Some(slot_idx) = vb_memo_slot {
                     let new_memo = VbBindMemo {
                         gpu_va,
@@ -1869,6 +1940,7 @@ impl GeomBufferCache {
                         hot_non_inline_write_epoch,
                         hot_inline_hit_gen,
                         hot_submit_seq,
+                        clean_dirty_gen,
                     };
                     if slot_idx == INDIRECT_IB_MEMO_SLOT {
                         self.indirect_ib_memo = Some(new_memo);
@@ -1877,7 +1949,7 @@ impl GeomBufferCache {
                     }
                 } else if let Some(format_bytes) = ib_memo_fmt
                     && let (Some((start_byte, slice_bytes, _, restart)), Some(max_idx)) =
-                        (index_scan, res.2)
+                        (index_scan, res.3)
                 {
                     self.ib_memo = Some(IbBindMemo {
                         gpu_va,
@@ -1900,6 +1972,7 @@ impl GeomBufferCache {
                         hot_non_inline_write_epoch,
                         hot_inline_hit_gen,
                         hot_submit_seq,
+                        clean_dirty_gen,
                     });
                 }
             }
@@ -1968,7 +2041,7 @@ impl GeomBufferCache {
         let Some((_entry_base, _slab_idx, avail)) = found else {
             return Ok(None);
         };
-        if let Some((cid, rel_off, _)) = self.try_get_resident_with_align(
+        if let Some((cid, rel_off, _, _)) = self.try_get_resident_with_align(
             gpu_va,
             avail,
             offset_align,
@@ -2775,6 +2848,16 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
             continue;
         }
         if allow_resident {
+            // Fast path: when `vb_memo[b]` already proved the whole resident geometry buffer
+            // disjoint from all dirty SSBOs at the current generation, skip both
+            // `try_bind_dirty_ssbo_as_vb_fast_memo` and `dirty_ssbos.overlaps_va`.
+            if let Some(b) = binding_usize
+                && let Some((cid, rel_off, _)) =
+                    geom_cache.try_get_vb_memo(b, stream_va, len, epochs, true, bus)
+            {
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                continue;
+            }
             let may_overlap_window = has_dirty_ssbos && epochs.may_overlap_dirty_ssbo(stream_va, len);
             let vb_hints = Some(epochs.vb_epoch_hints());
             if may_overlap_window
@@ -2805,15 +2888,16 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
             }
             if !may_overlap_dirty
                 && let Some(b) = binding_usize
-                && let Some((cid, rel_off)) =
-                    geom_cache.try_get_vb_memo(b, stream_va, len, epochs, bus)
+                && let Some((cid, rel_off, _)) =
+                    geom_cache.try_get_vb_memo(b, stream_va, len, epochs, false, bus)
             {
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;
             }
-            if let Some((cid, rel_off, _)) = geom_cache.try_get_resident(
+            if let Some((cid, rel_off, _, _)) = geom_cache.try_get_resident_with_align(
                 stream_va,
                 len,
+                4,
                 None,
                 epochs,
                 may_overlap_dirty,
@@ -3222,15 +3306,39 @@ pub(super) fn resolve_worker_draw_kind_cached(
             ));
         }
         if can_resident_ib && full_len > 0 {
+            if let Some((cid, rel_off, _)) = geom_cache.try_get_vb_memo(
+                INDIRECT_IB_MEMO_SLOT,
+                ib_va,
+                full_len,
+                epochs,
+                true,
+                bus,
+            ) && rel_off.is_multiple_of(elem_bytes)
+            {
+                return Ok((
+                    WorkerDrawKind::Indexed {
+                        indices: Vec::new(),
+                        index_type,
+                        index_count: ib.count,
+                        first_index: 0,
+                        vertex_offset: 0,
+                        indirect_slot: Some(slot),
+                    },
+                    Some((cid, rel_off, full_len)),
+                    None,
+                    u64::MAX,
+                ));
+            }
             let may_overlap_dirty_ib = has_dirty_ssbos
                 && epochs.may_overlap_dirty_ssbo(ib_va, full_len)
                 && geom_cache.dirty_ssbos.overlaps_va(ib_va, full_len);
             if !may_overlap_dirty_ib
-                && let Some((cid, rel_off)) = geom_cache.try_get_vb_memo(
+                && let Some((cid, rel_off, _)) = geom_cache.try_get_vb_memo(
                     INDIRECT_IB_MEMO_SLOT,
                     ib_va,
                     full_len,
                     epochs,
+                    false,
                     bus,
                 )
                 && rel_off.is_multiple_of(elem_bytes)
@@ -3273,7 +3381,7 @@ pub(super) fn resolve_worker_draw_kind_cached(
                     u64::MAX,
                 ));
             }
-            if let Some((cid, rel_off, _)) = geom_cache.try_get_resident_with_align(
+            if let Some((cid, rel_off, _, _)) = geom_cache.try_get_resident_with_align(
                 ib_va,
                 full_len,
                 elem_bytes,
@@ -3376,6 +3484,33 @@ pub(super) fn resolve_worker_draw_kind_cached(
         && ib.count > 0
         && needed <= clamped_len
     {
+        if let Some((cid, rel_off, max_idx)) = geom_cache.try_get_ib_memo(
+            ib.gpu_va.get(),
+            clamped_len,
+            start_byte,
+            slice_bytes,
+            ib.format_bytes,
+            restart,
+            epochs,
+            has_dirty_ssbos,
+            true,
+            bus,
+        ) {
+            let vertex_end = vertex_end_from_max(max_idx);
+            return Ok((
+                WorkerDrawKind::Indexed {
+                    indices: Vec::new(),
+                    index_type,
+                    index_count: ib.count,
+                    first_index: ib.first,
+                    vertex_offset: cmd.base_vertex,
+                    indirect_slot: None,
+                },
+                Some((cid, rel_off.saturating_add(start_byte), slice_bytes)),
+                Some(max_idx),
+                vertex_end,
+            ));
+        }
         let slice_va = ib.gpu_va.get().saturating_add(start_byte);
         let may_overlap_dirty_ib = has_dirty_ssbos
             && epochs.may_overlap_dirty_ssbo(slice_va, slice_bytes)
@@ -3432,6 +3567,7 @@ pub(super) fn resolve_worker_draw_kind_cached(
             restart,
             epochs,
             has_dirty_ssbos,
+            false,
             bus,
         ) {
             let vertex_end = vertex_end_from_max(max_idx);
@@ -4089,7 +4225,9 @@ mod geom_cache_tests {
             let _ = cache.take_pending_updates();
             // Clean hit resets `volatile_strikes`.
             assert_eq!(
-                cache.try_get_vb_memo(0, va + 0x100, 1024, ep, &bus),
+                cache
+                    .try_get_vb_memo(0, va + 0x100, 1024, ep, false, &bus)
+                    .map(|(c, o, _)| (c, o)),
                 Some((cid, 0x100))
             );
         }
@@ -4102,7 +4240,9 @@ mod geom_cache_tests {
         bus.global_ep = bus.global_ep.saturating_add(1);
         let ep_inline = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         assert_eq!(
-            cache.try_get_vb_memo(0, va + 0x100, 1024, ep_inline, &bus),
+            cache
+                .try_get_vb_memo(0, va + 0x100, 1024, ep_inline, false, &bus)
+                .map(|(c, o, _)| (c, o)),
             Some((cid, 0x100))
         );
         let hit_res = cache
@@ -4130,7 +4270,7 @@ mod geom_cache_tests {
         let ep_same_reg = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
         assert!(
             cache
-                .try_get_vb_memo(0, va + 0x100, 1024, ep_same_reg, &bus)
+                .try_get_vb_memo(0, va + 0x100, 1024, ep_same_reg, false, &bus)
                 .is_none()
         );
         let hit_after = cache

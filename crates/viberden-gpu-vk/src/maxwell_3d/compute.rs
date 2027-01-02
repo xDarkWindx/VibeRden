@@ -1193,14 +1193,17 @@ impl Maxwell3dVkSession {
                             if let Some((r_id, pos_abs, phys_off, pre_len)) = data.as_pre_staged() {
                                 let buf = self.ubo_ring.vk_buffer();
                                 if buf == vk::Buffer::null()
-                                    || r_id != self.ubo_ring.ring_id()
                                     || pre_len < 16
+                                    || !self.ubo_ring.note_reuse_prestaged(
+                                        r_id,
+                                        pos_abs,
+                                        u64::from(pre_len),
+                                    )
                                 {
                                     return Err(E::RecorderStateViolation(
                                         "stale_prestaged_compute_ubo_ring",
                                     ));
                                 }
-                                self.ubo_ring.note_reuse_back(pos_abs, u64::from(pre_len));
                                 ubo_descs.push((
                                     *binding,
                                     buf,

@@ -38,20 +38,28 @@ pub(crate) const UBO_RING_MASK: u64 = UBO_RING_BYTES - 1;
 /// Base physical byte offset of the `gpu-back` direct-mapped streaming UBO ring inside the single
 /// persistent UBO `VkBuffer` (`80 MiB`).
 pub(crate) const BACK_UBO_RING_BASE: u64 = STATIC_UBO_SLAB_BYTES + UBO_RING_BYTES;
-/// Size of the `gpu-back` direct-mapped streaming UBO ring (`32 MiB`, power of two).
-pub(crate) const BACK_UBO_RING_BYTES: u64 = 32 * 1024 * 1024;
-/// Bitmask converting an absolute `gpu-back` UBO ring offset into its ring-relative offset.
-pub(crate) const BACK_UBO_RING_MASK: u64 = BACK_UBO_RING_BYTES - 1;
+/// Size of the `gpu-back` direct-mapped streaming UBO ring (`16 MiB`, power of two).
+pub(crate) const BACK_UBO_RING_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum byte distance behind `head_abs` for reusing a `PreStaged` streaming UBO within a submit
-/// (`1/4` of the ring = `8 MiB`, leaving `24 MiB` of guaranteed non-overlapping streaming headroom
-/// once the consumer publishes `(min_live.min(last_consumed - window)) + BACK_UBO_RING_BYTES`).
+/// (`1/4` of the ring = `4 MiB`, leaving `12 MiB` of guaranteed non-overlapping streaming headroom).
 pub(crate) const BACK_UBO_REUSE_WINDOW: u64 = BACK_UBO_RING_BYTES / 4;
+/// Base physical byte offset of the `gpu-front` direct-mapped streaming UBO ring (`96 MiB`).
+pub(crate) const FRONT_UBO_RING_BASE: u64 = BACK_UBO_RING_BASE + BACK_UBO_RING_BYTES;
+/// Size of the `gpu-front` direct-mapped streaming UBO ring (`64 MiB`, power of two).
+pub(crate) const FRONT_UBO_RING_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum byte distance behind `head_abs` for reusing a `gpu-front` `PreStaged` streaming UBO
+/// within a submit (`1/4` of the ring = `16 MiB`, leaving `48 MiB` of guaranteed non-overlapping
+/// streaming headroom).
+pub(crate) const FRONT_UBO_REUSE_WINDOW: u64 = FRONT_UBO_RING_BYTES / 4;
+/// Bit flag distinguishing `gpu-front` ring IDs (`0x8001..=0xFFFF`) from `gpu-back` ring IDs
+/// (`1..=0x7FFF`) inside the 16-bit packed `ring_id` field of `PreStaged` UBOs.
+pub(crate) const FRONT_UBO_RING_ID_BIT: u16 = 1 << 15;
 /// Total size of the single persistent UBO `VkBuffer` (`16 MiB` static + `64 MiB` worker dynamic +
-/// `32 MiB` direct `gpu-back` streaming = `112 MiB`).
-pub(crate) const UBO_RING_TOTAL_BYTES: u64 = BACK_UBO_RING_BASE + BACK_UBO_RING_BYTES;
+/// `16 MiB` direct `gpu-back` + `64 MiB` direct `gpu-front` = `160 MiB`).
+pub(crate) const UBO_RING_TOTAL_BYTES: u64 = FRONT_UBO_RING_BASE + FRONT_UBO_RING_BYTES;
 
 #[derive(Clone, Copy)]
-struct BackUboRingLease {
+struct DirectUboRingLease {
     base_ptr: NonNull<u8>,
     align: u64,
     max_ubo_range: u32,
@@ -60,34 +68,64 @@ struct BackUboRingLease {
 
 // SAFETY: `base_ptr` points into persistently mapped `HOST_VISIBLE | HOST_COHERENT` Vulkan memory
 // owned by `Maxwell3dVkSession::ubo_ring`. Its lifetime is strictly bracketed by
-// `SharedBackUboRing::mapping` (`RwLock`): `gpu-back` only writes to `[base_ptr, +BACK_UBO_RING_BYTES)`
-// while holding a shared read guard, and `vk-maxwell3d` acquires the exclusive write guard and
-// clears `mapping` to `None` before unmapping or destroying the underlying `VkBufferEntry`.
-unsafe impl Send for BackUboRingLease {}
-// SAFETY: See `Send` invariant above; `gpu-back` is the sole writer to the `[BACK_UBO_RING_BASE,
-// UBO_RING_TOTAL_BYTES)` slice and advances `head_abs` monotonically within `safe_end_abs`.
-unsafe impl Sync for BackUboRingLease {}
+// `SharedDirectUboRing::mapping` (`RwLock`): the single producer (`gpu-back` or `gpu-front`) only
+// writes to its disjoint `[base_off, base_off + ring_bytes)` slice while holding a shared read
+// guard, and `vk-maxwell3d` acquires the exclusive write guard and clears `mapping` to `None`
+// before unmapping or destroying the underlying `VkBufferEntry`.
+unsafe impl Send for DirectUboRingLease {}
+// SAFETY: See `Send` invariant above; each `SharedDirectUboRing` instance has a single producer
+// writing a disjoint slice and advancing `head_abs` monotonically within `safe_end_abs`.
+unsafe impl Sync for DirectUboRingLease {}
 
-/// Shared single-producer (`gpu-back`) / single-consumer (`vk-maxwell3d`) control block for
-/// zero-copy direct streaming of changing UBOs into the persistent `UboRingBuffer`.
-pub(crate) struct SharedBackUboRing {
-    mapping: RwLock<Option<BackUboRingLease>>,
+/// Shared single-producer (`gpu-back` or `gpu-front`) / single-consumer (`vk-maxwell3d`) control
+/// block for zero-copy direct streaming of changing UBOs into a disjoint slice of the persistent
+/// `UboRingBuffer`.
+pub(crate) struct SharedDirectUboRing {
+    base_off: u64,
+    ring_bytes: u64,
+    ring_mask: u64,
+    reuse_window: u64,
+    id_bit: u16,
+    mapping: RwLock<Option<DirectUboRingLease>>,
     active_ring_id: AtomicU64,
     safe_end_abs: AtomicU64,
     head_abs: AtomicU64,
     next_ring_id: AtomicU64,
 }
 
-impl Default for SharedBackUboRing {
+pub(crate) type SharedBackUboRing = SharedDirectUboRing;
+
+impl Default for SharedDirectUboRing {
     fn default() -> Self {
-        Self::new()
+        Self::new_back()
     }
 }
 
-impl SharedBackUboRing {
+impl SharedDirectUboRing {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new_back() -> Self {
+        Self::with_layout(BACK_UBO_RING_BASE, BACK_UBO_RING_BYTES, BACK_UBO_REUSE_WINDOW, 0)
+    }
+
+    #[must_use]
+    pub(crate) fn new_front() -> Self {
+        Self::with_layout(
+            FRONT_UBO_RING_BASE,
+            FRONT_UBO_RING_BYTES,
+            FRONT_UBO_REUSE_WINDOW,
+            FRONT_UBO_RING_ID_BIT,
+        )
+    }
+
+    #[must_use]
+    fn with_layout(base_off: u64, ring_bytes: u64, reuse_window: u64, id_bit: u16) -> Self {
+        debug_assert!(ring_bytes.is_power_of_two());
         Self {
+            base_off,
+            ring_bytes,
+            ring_mask: ring_bytes.saturating_sub(1),
+            reuse_window,
+            id_bit,
             mapping: RwLock::new(None),
             active_ring_id: AtomicU64::new(0),
             safe_end_abs: AtomicU64::new(0),
@@ -96,19 +134,19 @@ impl SharedBackUboRing {
         }
     }
 
-    /// Publishes a live persistently mapped `UboRingBuffer` `[BACK_UBO_RING_BASE, +BACK_UBO_RING_BYTES)`
-    /// region for direct `gpu-back` writes. Returns the assigned non-zero `ring_id`.
+    /// Publishes a live persistently mapped `UboRingBuffer` `[base_off, base_off + ring_bytes)`
+    /// region for direct producer writes. Returns the assigned non-zero `ring_id`.
     pub(crate) fn publish(&self, mapped_base: NonNull<u8>, align: u64, max_ubo_range: u32) -> u16 {
         let mut guard = self.mapping.write().unwrap_or_else(PoisonError::into_inner);
         let raw_id = self.next_ring_id.fetch_add(1, Ordering::Relaxed);
-        let ring_id = ((raw_id % u64::from(u16::MAX)) as u16).max(1);
-        // SAFETY: `mapped_base` covers `UBO_RING_TOTAL_BYTES == BACK_UBO_RING_BASE + BACK_UBO_RING_BYTES`.
-        let back_ptr = unsafe { mapped_base.as_ptr().add(BACK_UBO_RING_BASE as usize) };
-        let base_ptr = NonNull::new(back_ptr).unwrap_or(mapped_base);
+        let seq = ((raw_id % u64::from(0x7FFF_u16)) as u16).max(1);
+        let ring_id = seq | self.id_bit;
+        // SAFETY: `mapped_base` covers `UBO_RING_TOTAL_BYTES >= self.base_off + self.ring_bytes`.
+        let slice_ptr = unsafe { mapped_base.as_ptr().add(self.base_off as usize) };
+        let base_ptr = NonNull::new(slice_ptr).unwrap_or(mapped_base);
         self.head_abs.store(0, Ordering::Relaxed);
-        self.safe_end_abs
-            .store(BACK_UBO_RING_BYTES, Ordering::Release);
-        *guard = Some(BackUboRingLease {
+        self.safe_end_abs.store(self.ring_bytes, Ordering::Release);
+        *guard = Some(DirectUboRingLease {
             base_ptr,
             align: align.max(1),
             max_ubo_range,
@@ -126,8 +164,8 @@ impl SharedBackUboRing {
         *guard = None;
     }
 
-    /// Advances the upper absolute byte bound `gpu-back` may safely write into without overlapping
-    /// any live `PreStaged` UBO in channels, `pending_cb`, or in-flight GPU batches.
+    /// Advances the upper absolute byte bound the producer may safely write into without
+    /// overlapping any live `PreStaged` UBO in channels, `pending_cb`, or in-flight GPU batches.
     #[inline]
     pub(crate) fn publish_safe_end(&self, safe_end_abs: u64) {
         self.safe_end_abs.store(safe_end_abs, Ordering::Release);
@@ -143,11 +181,11 @@ impl SharedBackUboRing {
                 .head_abs
                 .load(Ordering::Relaxed)
                 .saturating_sub(pos_abs)
-                <= BACK_UBO_REUSE_WINDOW
+                <= self.reuse_window
     }
 
-    /// Reserves an aligned `len_usize`-byte slot in the direct `gpu-back` ring and populates it
-    /// in place via `writer`. Returns `Some((ring_id, aligned_abs, phys_off_u32))` on success, or
+    /// Reserves an aligned `len_usize`-byte slot in this direct ring slice and populates it in
+    /// place via `writer`. Returns `Some((ring_id, aligned_abs, phys_off_u32))` on success, or
     /// `None` if no session is active, the ring lacks headroom, or `writer` returns `false`.
     #[inline]
     pub(crate) fn try_write_with<F>(
@@ -160,7 +198,7 @@ impl SharedBackUboRing {
     where
         F: FnOnce(&mut [u8]) -> bool,
     {
-        if len_usize == 0 || (len_usize as u64) > BACK_UBO_REUSE_WINDOW {
+        if len_usize == 0 || (len_usize as u64) > self.reuse_window {
             return None;
         }
         if self.active_ring_id.load(Ordering::Relaxed) == 0 {
@@ -178,11 +216,11 @@ impl SharedBackUboRing {
         }
         let head = self.head_abs.load(Ordering::Relaxed);
         let mut aligned_abs = align_up_u64(head, lease.align)?;
-        let mut ring_off = aligned_abs & BACK_UBO_RING_MASK;
-        if ring_off.checked_add(len_u64)? > BACK_UBO_RING_BYTES {
+        let mut ring_off = aligned_abs & self.ring_mask;
+        if ring_off.checked_add(len_u64)? > self.ring_bytes {
             aligned_abs = aligned_abs
                 .checked_sub(ring_off)?
-                .checked_add(BACK_UBO_RING_BYTES)?;
+                .checked_add(self.ring_bytes)?;
             ring_off = 0;
         }
         let end_abs = aligned_abs.checked_add(len_u64)?;
@@ -195,8 +233,8 @@ impl SharedBackUboRing {
                 return None;
             }
         }
-        // SAFETY: `guard` guarantees `lease.base_ptr` remains mapped for `BACK_UBO_RING_BYTES`,
-        // `ring_off + len_u64 <= BACK_UBO_RING_BYTES`, `gpu-back` is the sole writer, and
+        // SAFETY: `guard` guarantees `lease.base_ptr` remains mapped for `self.ring_bytes`,
+        // `ring_off + len_u64 <= self.ring_bytes`, this producer is the sole writer, and
         // `end_abs <= safe_end_abs` ensures no live channel/pending/GPU draw reads this range.
         let dst = unsafe {
             std::slice::from_raw_parts_mut(
@@ -208,7 +246,7 @@ impl SharedBackUboRing {
             return None;
         }
         self.head_abs.store(end_abs, Ordering::Relaxed);
-        let phys_off = u32::try_from(BACK_UBO_RING_BASE + ring_off).ok()?;
+        let phys_off = u32::try_from(self.base_off + ring_off).ok()?;
         Some((lease.ring_id, aligned_abs, phys_off))
     }
 }
@@ -269,7 +307,12 @@ pub(crate) struct UboRingBuffer {
     batch_back_min_ref_abs: Option<u64>,
     last_consumed_back_end_abs: u64,
     last_published_back_safe_end: u64,
-    shared_back: Option<Arc<SharedBackUboRing>>,
+    shared_back: Option<Arc<SharedDirectUboRing>>,
+    front_ring_id: u16,
+    batch_front_min_ref_abs: Option<u64>,
+    last_consumed_front_end_abs: u64,
+    last_published_front_safe_end: u64,
+    shared_front: Option<Arc<SharedDirectUboRing>>,
 }
 
 impl Default for UboRingBuffer {
@@ -294,43 +337,54 @@ impl UboRingBuffer {
             last_consumed_back_end_abs: 0,
             last_published_back_safe_end: 0,
             shared_back: None,
+            front_ring_id: 0,
+            batch_front_min_ref_abs: None,
+            last_consumed_front_end_abs: 0,
+            last_published_front_safe_end: 0,
+            shared_front: None,
         }
     }
 
-    /// Eagerly creates the persistent UBO ring buffer and publishes its `[BACK_UBO_RING_BASE,
-    /// UBO_RING_TOTAL_BYTES)` region to `shared` for direct zero-copy `gpu-back` streaming.
-    pub(crate) fn init_and_publish_back(
+    /// Eagerly creates the persistent UBO ring buffer and publishes its disjoint `gpu-back` and
+    /// `gpu-front` regions for direct zero-copy UBO streaming.
+    pub(crate) fn init_and_publish_direct(
         &mut self,
         ctx: &VkHeadlessContext,
         align: u64,
         max_ubo_range: u32,
-        shared: Arc<SharedBackUboRing>,
+        shared_back: Arc<SharedDirectUboRing>,
+        shared_front: Arc<SharedDirectUboRing>,
     ) {
         if self.buffer.is_none() {
             self.ensure_buffer(ctx);
         }
         if let Some(mapped_base) = self.buffer.as_ref().and_then(VkBufferEntry::mapped_ptr) {
-            let ring_id = shared.publish(mapped_base, align, max_ubo_range);
-            self.back_ring_id = ring_id;
+            let back_id = shared_back.publish(mapped_base, align, max_ubo_range);
+            self.back_ring_id = back_id;
             self.batch_back_min_ref_abs = None;
             self.last_consumed_back_end_abs = 0;
             self.last_published_back_safe_end = BACK_UBO_RING_BYTES;
-            self.shared_back = Some(shared);
+            self.shared_back = Some(shared_back);
+
+            let front_id = shared_front.publish(mapped_base, align, max_ubo_range);
+            self.front_ring_id = front_id;
+            self.batch_front_min_ref_abs = None;
+            self.last_consumed_front_end_abs = 0;
+            self.last_published_front_safe_end = FRONT_UBO_RING_BYTES;
+            self.shared_front = Some(shared_front);
         }
     }
 
-    /// Revokes the direct `gpu-back` mapped lease before session teardown.
-    pub(crate) fn revoke_back(&mut self) {
+    /// Revokes both direct mapped leases before `UboRingBuffer::destroy` unmaps the `VkBufferEntry`.
+    pub(crate) fn revoke_direct(&mut self) {
         self.back_ring_id = 0;
+        self.front_ring_id = 0;
         if let Some(shared) = self.shared_back.take() {
             shared.revoke();
         }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn ring_id(&self) -> u16 {
-        self.back_ring_id
+        if let Some(shared) = self.shared_front.take() {
+            shared.revoke();
+        }
     }
 
     #[inline]
@@ -346,14 +400,43 @@ impl UboRingBuffer {
     }
 
     #[inline]
-    pub(crate) fn note_reuse_back(&mut self, pos_abs: u64, len: u64) {
-        self.batch_back_min_ref_abs = Some(match self.batch_back_min_ref_abs {
-            Some(prev) => prev.min(pos_abs),
-            None => pos_abs,
-        });
-        let end = pos_abs.saturating_add(len);
-        if end > self.last_consumed_back_end_abs {
-            self.last_consumed_back_end_abs = end;
+    #[must_use]
+    pub(crate) const fn batch_front_min_ref_abs(&self) -> Option<u64> {
+        self.batch_front_min_ref_abs
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn last_consumed_front_end_abs(&self) -> u64 {
+        self.last_consumed_front_end_abs
+    }
+
+    /// Validates `r_id` against the active `gpu-back` or `gpu-front` direct ring and records the
+    /// batch watermark. Returns `false` if `r_id` belongs to a stale/revoked session.
+    #[inline]
+    pub(crate) fn note_reuse_prestaged(&mut self, r_id: u16, pos_abs: u64, len: u64) -> bool {
+        if r_id != 0 && r_id == self.back_ring_id {
+            self.batch_back_min_ref_abs = Some(match self.batch_back_min_ref_abs {
+                Some(prev) => prev.min(pos_abs),
+                None => pos_abs,
+            });
+            let end = pos_abs.saturating_add(len);
+            if end > self.last_consumed_back_end_abs {
+                self.last_consumed_back_end_abs = end;
+            }
+            true
+        } else if r_id != 0 && r_id == self.front_ring_id {
+            self.batch_front_min_ref_abs = Some(match self.batch_front_min_ref_abs {
+                Some(prev) => prev.min(pos_abs),
+                None => pos_abs,
+            });
+            let end = pos_abs.saturating_add(len);
+            if end > self.last_consumed_front_end_abs {
+                self.last_consumed_front_end_abs = end;
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -363,6 +446,16 @@ impl UboRingBuffer {
             && let Some(shared) = self.shared_back.as_ref()
         {
             self.last_published_back_safe_end = safe_end_abs;
+            shared.publish_safe_end(safe_end_abs);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn publish_front_safe_end(&mut self, safe_end_abs: u64) {
+        if safe_end_abs > self.last_published_front_safe_end
+            && let Some(shared) = self.shared_front.as_ref()
+        {
+            self.last_published_front_safe_end = safe_end_abs;
             shared.publish_safe_end(safe_end_abs);
         }
     }
@@ -437,11 +530,14 @@ impl UboRingBuffer {
     }
 
     #[inline]
-    pub(crate) fn take_batch_watermarks(&mut self) -> (Option<u64>, Option<u64>, Option<u64>) {
+    pub(crate) fn take_batch_watermarks(
+        &mut self,
+    ) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
         (
             self.batch_min_ref_abs.take(),
             self.batch_static_min_ref_abs.take(),
             self.batch_back_min_ref_abs.take(),
+            self.batch_front_min_ref_abs.take(),
         )
     }
 
@@ -605,7 +701,7 @@ impl UboRingBuffer {
     }
 
     pub(crate) fn destroy(mut self, ctx: &VkHeadlessContext) {
-        self.revoke_back();
+        self.revoke_direct();
         if let Some(buf) = self.buffer {
             buf.destroy(ctx);
         }

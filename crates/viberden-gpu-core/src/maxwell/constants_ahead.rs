@@ -39,6 +39,16 @@ pub enum ConstBytes {
     /// Bytes borrowed directly from a cached front-end [`FoundConstants`] snapshot with zero copy
     /// and zero extra refcount traffic between `GPUFront`, `GPUBack`, and `vk-worker`.
     Found(Arc<FoundConstants>),
+    /// Streaming constant buffer written directly by `gpu-front` into the persistent Vulkan UBO
+    /// ring (`packed_pos` packs `ring_id: u16` in bits 48..64 and `pos_abs: u48` in bits 0..48).
+    PreStaged {
+        /// Packed `(ring_id << 48) | pos_abs`.
+        packed_pos: u64,
+        /// Physical byte offset inside the single persistent UBO `VkBuffer`.
+        phys_off: u32,
+        /// Byte length of the staged UBO window.
+        len: u32,
+    },
 }
 
 impl ConstBytes {
@@ -50,6 +60,45 @@ impl ConstBytes {
         len: 0,
         data: [0; Self::INLINE],
     };
+
+    /// Constructs a direct-mapped pre-staged UBO reference.
+    #[inline]
+    #[must_use]
+    pub const fn pre_staged(ring_id: u16, pos_abs: u64, phys_off: u32, len: u32) -> Self {
+        let packed_pos = ((ring_id as u64) << 48) | (pos_abs & ((1_u64 << 48) - 1));
+        Self::PreStaged {
+            packed_pos,
+            phys_off,
+            len,
+        }
+    }
+
+    /// Unpacks `(ring_id, pos_abs, phys_off, len)` if this window was directly pre-staged into
+    /// the Vulkan UBO ring.
+    #[inline]
+    #[must_use]
+    pub const fn as_pre_staged(&self) -> Option<(u16, u64, u32, u32)> {
+        match *self {
+            Self::PreStaged {
+                packed_pos,
+                phys_off,
+                len,
+            } => Some((
+                (packed_pos >> 48) as u16,
+                packed_pos & ((1_u64 << 48) - 1),
+                phys_off,
+                len,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this window holds a direct GPU ring handle rather than CPU bytes.
+    #[inline]
+    #[must_use]
+    pub const fn is_pre_staged(&self) -> bool {
+        matches!(self, Self::PreStaged { .. })
+    }
 
     /// A copy of `slice`.
     #[inline]
@@ -73,6 +122,7 @@ impl ConstBytes {
             Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
             Self::Shared(arc) => arc.as_ref(),
             Self::Found(arc) => Self::as_slice_nested(&arc.bytes),
+            Self::PreStaged { .. } => &[],
         }
     }
 
@@ -83,6 +133,7 @@ impl ConstBytes {
             Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
             Self::Shared(arc) => arc.as_ref(),
             Self::Found(arc) => Self::as_slice_nested(&arc.bytes),
+            Self::PreStaged { .. } => &[],
         }
     }
 
@@ -94,6 +145,7 @@ impl ConstBytes {
             Self::Found(arc) => arc.bytes.as_slice_leaf(),
             Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
             Self::Shared(arc) => arc.as_ref(),
+            Self::PreStaged { .. } => &[],
         }
     }
 }
@@ -178,6 +230,12 @@ pub struct DrawConstantNeeds {
     pub windows: Vec<ConstantWindow>,
     /// [`ConstantWindow::lens`].
     pub is_zero_past_range: bool,
+    /// Bitmask over `windows[i]` (`i < 32`) that the CPU never reads for fixed SSBO/texture/image
+    /// handles, eligible for direct `gpu-front` UBO ring pre-staging.
+    pub gpu_only_mask: u32,
+    /// Bitmask over `windows[i]` (`i < 32`) whose stage uses bindless texture/image handles
+    /// (requiring `window.slot != bindless_texture_cb_slot` before pre-staging).
+    pub bindless_stage_mask: u32,
 }
 
 /// One window with its bytes, which are right for the draw as long as
@@ -259,6 +317,8 @@ pub struct ConstantsCounters {
     pub kept: AtomicU64,
     /// Those that it read from memory.
     pub read: AtomicU64,
+    /// Streaming GPU-only windows written directly into the persistent Vulkan UBO ring.
+    pub prestaged: AtomicU64,
     /// Draws whose shaders nobody had told the needs of.
     pub needs_unknown: AtomicU64,
     /// Windows without a buffer, or with one that is not in one piece.
@@ -304,10 +364,11 @@ impl std::fmt::Display for ConstantsCounters {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "looked={} kept={} read={} needs_unknown={} not_in_one_piece={} gpu_has_newer={} being_written={} order_unknown={} taken={} compared={} refused_needs={} refused_mapping={} refused_written={} refused_gpu={} wrong={} shadow=(no:{} full:{} part:{} ord:{} fb_pe:{} fb_ms:{} fb_oth:{})",
+            "looked={} kept={} read={} prestaged={} needs_unknown={} not_in_one_piece={} gpu_has_newer={} being_written={} order_unknown={} taken={} compared={} refused_needs={} refused_mapping={} refused_written={} refused_gpu={} wrong={} shadow=(no:{} full:{} part:{} ord:{} fb_pe:{} fb_ms:{} fb_oth:{})",
             self.looked.load(Ordering::Relaxed),
             self.kept.load(Ordering::Relaxed),
             self.read.load(Ordering::Relaxed),
+            self.prestaged.load(Ordering::Relaxed),
             self.needs_unknown.load(Ordering::Relaxed),
             self.not_in_one_piece.load(Ordering::Relaxed),
             self.gpu_has_newer.load(Ordering::Relaxed),
@@ -542,6 +603,18 @@ pub trait ConstantsMemory {
             0
         }
     }
+
+    /// Reserves a `src.len()`-byte slot in the direct-mapped `gpu-front` Vulkan UBO ring, copies
+    /// `src` into it, and returns `(ring_id, pos_abs, phys_off)` on success.
+    fn try_prestage_slice(&mut self, _src: &[u8]) -> Option<(u16, u64, u32)> {
+        None
+    }
+
+    /// Returns `true` iff a previously pre-staged `(ring_id, pos_abs)` slot is still within the
+    /// active session and safe reuse window.
+    fn prestage_is_live(&self, _ring_id: u16, _pos_abs: u64) -> bool {
+        false
+    }
 }
 
 /// Shift of the parts of memory that [`ConstantsMemory::writes_around`] counts.
@@ -567,8 +640,13 @@ struct KeptWindow {
     /// Consecutive cross-submit unarmed reads whose bytes were unchanged (`>= 8` triggers one-shot
     /// RO-arm hint to `gpu-back`).
     clean_rereads: u8,
+    /// Consecutive cross-submit reads whose bytes changed (`>= 2` graduates GPU-only windows to
+    /// zero-copy direct Vulkan UBO ring pre-staging).
+    consecutive_changes: u8,
     arm_requested: bool,
     pending_arm_ro: bool,
+    /// Active `(ring_id, pos_abs, phys_off)` when `handed_found` holds `ConstBytes::PreStaged`.
+    prestaged: Option<(u16, u64, u32)>,
     /// The bytes at this place of the stream, and zeros past those that are from memory.
     now: Vec<u8>,
     /// What the last draw got, with its number.
@@ -1477,6 +1555,7 @@ struct LastDraw {
     bound: Box<Bound>,
     bound_gen: u64,
     program_region: u64,
+    bindless_cb_slot: u32,
     programs: Option<u32>,
     /// Which copy each window had.
     copies: Vec<u32>,
@@ -1489,6 +1568,7 @@ struct LastDraw {
     l0_mapping: (u64, u64),
     l0_needs: Option<Arc<DrawConstantNeeds>>,
     l0_regions: [(u64, u64); 4],
+    l0_oldest_prestage: Option<(u16, u64)>,
     l0_found: Vec<Option<Arc<FoundConstants>>>,
 }
 
@@ -1498,6 +1578,7 @@ struct LocalFrontCounters {
     looked: u64,
     kept: u64,
     read: u64,
+    prestaged: u64,
     needs_unknown: u64,
     not_in_one_piece: u64,
     gpu_has_newer: u64,
@@ -1524,6 +1605,7 @@ impl LocalFrontCounters {
         add(&dst.looked, &mut self.looked);
         add(&dst.kept, &mut self.kept);
         add(&dst.read, &mut self.read);
+        add(&dst.prestaged, &mut self.prestaged);
         add(&dst.needs_unknown, &mut self.needs_unknown);
         add(&dst.not_in_one_piece, &mut self.not_in_one_piece);
         add(&dst.gpu_has_newer, &mut self.gpu_has_newer);
@@ -1730,6 +1812,7 @@ impl ConstantsTracker {
                 bound: Box::new([[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]),
                 bound_gen: 0,
                 program_region: 0,
+                bindless_cb_slot: 0,
                 programs: None,
                 copies: Vec::new(),
                 l0_bound_gen: 0,
@@ -1739,6 +1822,7 @@ impl ConstantsTracker {
                 l0_mapping: (0, 0),
                 l0_needs: None,
                 l0_regions: [(u64::MAX, 0); 4],
+                l0_oldest_prestage: None,
                 l0_found: Vec::new(),
             });
             let idx = self.draws.len().saturating_sub(1);
@@ -1752,6 +1836,10 @@ impl ConstantsTracker {
         if const_buffers_gen == 0 || draw.bound_gen != const_buffers_gen {
             *draw.bound = *base.state.const_buffers;
             draw.bound_gen = const_buffers_gen;
+            draw.l0_bound_gen = 0;
+        }
+        if draw.bindless_cb_slot != base.state.bindless_texture_cb_slot {
+            draw.bindless_cb_slot = base.state.bindless_texture_cb_slot;
             draw.l0_bound_gen = 0;
         }
         draw.program_region = base.state.program_region.get();
@@ -1985,18 +2073,20 @@ impl TrackerState {
                             if cur_off < usize::from(c_end)
                                 && usize::from(c_start) < cur_end
                                 && let Some(copy) = self.copies.get_mut(copy_idx as usize)
-                                && overlay(
+                            {
+                                if overlay(
                                     &mut copy.now,
                                     copy.phys,
                                     copy.key.read,
                                     cur_phys,
                                     cur_bytes,
-                                )
-                            {
-                                copy.changed = true;
-                                copy.clean_rereads = 0;
-                                copy.handed_found = None;
-                                self.overlay_gen = self.overlay_gen.wrapping_add(1).max(1);
+                                ) {
+                                    copy.changed = true;
+                                    copy.clean_rereads = 0;
+                                    copy.handed_found = None;
+                                    copy.prestaged = None;
+                                    self.overlay_gen = self.overlay_gen.wrapping_add(1).max(1);
+                                }
                             }
                         }
                     }
@@ -2054,12 +2144,14 @@ impl TrackerState {
                         if off < usize::from(c_end)
                             && usize::from(c_start) < part_end
                             && let Some(copy) = self.copies.get_mut(copy_idx as usize)
-                            && overlay(&mut copy.now, copy.phys, copy.key.read, phys, part)
                         {
-                            copy.changed = true;
-                            copy.clean_rereads = 0;
-                            copy.handed_found = None;
-                            self.overlay_gen = self.overlay_gen.wrapping_add(1).max(1);
+                            if overlay(&mut copy.now, copy.phys, copy.key.read, phys, part) {
+                                copy.changed = true;
+                                copy.clean_rereads = 0;
+                                copy.handed_found = None;
+                                copy.prestaged = None;
+                                self.overlay_gen = self.overlay_gen.wrapping_add(1).max(1);
+                            }
                         }
                     }
                 }
@@ -2142,6 +2234,9 @@ impl TrackerState {
             && draw.l0_mapping == ahead.mapping
             && draw.l0_found.len() == win_len
             && draw.l0_needs.as_ref().is_some_and(|n| Arc::ptr_eq(n, needs))
+            && draw
+                .l0_oldest_prestage
+                .is_none_or(|(r, p)| memory.prestage_is_live(r, p))
         {
             let regs_ok = draw
                 .l0_regions
@@ -2154,6 +2249,13 @@ impl TrackerState {
                 self.front_counters.kept = self.front_counters.kept.saturating_add(win_len as u64);
                 return;
             }
+        }
+        // Drop stale L0 `Arc<FoundConstants>` refs before `find()` so `Arc::get_mut` can reuse
+        // single-owner `PreStaged` `FoundConstants` allocations in place across submits.
+        if !draw.l0_found.is_empty() {
+            draw.l0_found.clear();
+            draw.l0_oldest_prestage = None;
+            draw.l0_bound_gen = 0;
         }
         if draw.copies.len() != win_len {
             draw.copies.resize(win_len, u32::MAX);
@@ -2169,9 +2271,22 @@ impl TrackerState {
         self.front_counters.looked = self.front_counters.looked.saturating_add(win_len as u64);
         let bound_ref = &*draw.bound;
         let zero_past = needs.is_zero_past_range;
+        let prestage_mode_on = shared.mode() == ConstantsAheadMode::On;
+        let gpu_only_mask = needs.gpu_only_mask;
+        let bindless_stage_mask = needs.bindless_stage_mask;
+        let bindless_cb_slot = draw.bindless_cb_slot;
         let mut can_cache_l0 = draw.bound_gen != 0 && win_len > 0;
         let mut l0_regions = [(u64::MAX, 0_u64); 4];
-        for (window, copy) in needs.windows.iter().zip(&mut draw.copies) {
+        let mut l0_oldest_prestage: Option<(u16, u64)> = None;
+        for (win_idx, (window, copy)) in needs.windows.iter().zip(&mut draw.copies).enumerate() {
+            let win_bit = u32::try_from(win_idx)
+                .ok()
+                .and_then(|i| 1_u32.checked_shl(i))
+                .unwrap_or(0);
+            let allow_prestage = prestage_mode_on
+                && (gpu_only_mask & win_bit) != 0
+                && ((bindless_stage_mask & win_bit) == 0
+                    || u32::from(window.slot) != bindless_cb_slot);
             let found = if let Some(b) = bound_ref
                 .get(usize::from(window.group))
                 .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
@@ -2187,6 +2302,7 @@ impl TrackerState {
                 self.find(
                     key,
                     copy,
+                    allow_prestage,
                     &mut last_region,
                     &mut cached_done,
                     shared,
@@ -2201,6 +2317,18 @@ impl TrackerState {
                 if let Some(ref f) = found
                     && !f.request_arm_ro
                 {
+                    if let Some((r_id, pos_abs, _, _)) = f.bytes.as_pre_staged() {
+                        l0_oldest_prestage = match l0_oldest_prestage {
+                            None => Some((r_id, pos_abs)),
+                            Some((prev_r, prev_p)) if prev_r == r_id => {
+                                Some((r_id, prev_p.min(pos_abs)))
+                            }
+                            Some(_) => {
+                                can_cache_l0 = false;
+                                None
+                            }
+                        };
+                    }
                     let reg = f.phys >> PART_SHIFT;
                     let mut placed = false;
                     for slot in &mut l0_regions {
@@ -2238,10 +2366,12 @@ impl TrackerState {
                 (dst, None) => *dst = None,
             }
             draw.l0_regions = l0_regions;
+            draw.l0_oldest_prestage = l0_oldest_prestage;
             draw.l0_found.clear();
             draw.l0_found.extend(ahead.found.iter().cloned());
         } else {
             draw.l0_bound_gen = 0;
+            draw.l0_oldest_prestage = None;
         }
     }
 
@@ -2255,6 +2385,7 @@ impl TrackerState {
         &mut self,
         key: WindowKey,
         at: &mut u32,
+        allow_prestage: bool,
         last_region: &mut (u64, Option<u64>, Option<u64>),
         cached_done: &mut Option<u64>,
         shared: &ConstantsShared,
@@ -2265,8 +2396,13 @@ impl TrackerState {
         if let Some(copy) = self.copies.get(*at as usize)
             && copy.key == key
         {
+            let prestaged_ok = match copy.prestaged {
+                None => true,
+                Some((r_id, pos_abs, _)) => allow_prestage && memory.prestage_is_live(r_id, pos_abs),
+            };
             if copy.submit == self.submit
                 && !copy.changed
+                && prestaged_ok
                 && let Some(ref arc) = copy.handed_found
             {
                 let reg = copy.phys >> PART_SHIFT;
@@ -2295,7 +2431,13 @@ impl TrackerState {
         }
         let copy = self.copies.get_mut(*at as usize)?;
         let same_submit = copy.submit == self.submit;
-        let can_reuse_across_submit = if same_submit {
+        let prestaged_ok = match copy.prestaged {
+            None => true,
+            Some((r_id, pos_abs, _)) => allow_prestage && memory.prestage_is_live(r_id, pos_abs),
+        };
+        let can_reuse_across_submit = if !prestaged_ok {
+            false
+        } else if same_submit {
             true
         } else if let Some(saved_armed) = copy.armed_reg_epoch
             && copy.unknown_inline_gen == self.unknown_inline_gen
@@ -2384,9 +2526,42 @@ impl TrackerState {
         if is_as_it_was {
             self.front_counters.kept = self.front_counters.kept.saturating_add(1);
         } else {
-            self.read(*at, last_region, cached_done, shared, memory)?;
+            self.read(*at, allow_prestage, last_region, cached_done, shared, memory)?;
         }
         let copy = self.copies.get_mut(*at as usize)?;
+        let ni_wide = copy.ni_wide_epoch;
+        let ni_fines = copy.ni_page_fines;
+        let ni_count = copy.ni_page_count;
+        if let Some((ring_id, pos_abs, phys_off)) = copy.prestaged {
+            let staged = ConstBytes::pre_staged(ring_id, pos_abs, phys_off, key.len);
+            if let Some(ref mut arc) = copy.handed_found
+                && let Some(inner) = Arc::get_mut(arc)
+            {
+                inner.writes = copy.writes;
+                inner.id = 0;
+                inner.ni_wide_epoch = ni_wide;
+                inner.ni_page_count = ni_count;
+                inner.request_arm_ro = false;
+                inner.ni_page_fines = ni_fines;
+                inner.bytes = staged;
+                return Some(Arc::clone(arc));
+            }
+            let arc = Arc::new(FoundConstants {
+                phys: copy.phys,
+                writes: copy.writes,
+                va: key.va,
+                id: 0,
+                read: key.read,
+                bytes_len: key.len,
+                ni_wide_epoch: ni_wide,
+                ni_page_count: ni_count,
+                request_arm_ro: false,
+                ni_page_fines: ni_fines,
+                bytes: staged,
+            });
+            copy.handed_found = Some(Arc::clone(&arc));
+            return Some(arc);
+        }
         let mut bytes_rebuilt = false;
         if copy.changed || copy.handed.is_none() {
             copy.changed = false;
@@ -2398,9 +2573,6 @@ impl TrackerState {
                 bytes_rebuilt = true;
             }
         }
-        let ni_wide = copy.ni_wide_epoch;
-        let ni_fines = copy.ni_page_fines;
-        let ni_count = copy.ni_page_count;
         if copy.pending_arm_ro {
             copy.pending_arm_ro = false;
             let (bytes, id) = copy.handed.as_ref()?;
@@ -2500,8 +2672,10 @@ impl TrackerState {
             ni_page_fines: [0; 16],
             ni_page_count: 0,
             clean_rereads: 0,
+            consecutive_changes: 0,
             arm_requested: false,
             pending_arm_ro: false,
+            prestaged: None,
             now: vec![0; usize::try_from(key.len).ok()?],
             handed: None,
             handed_found: None,
@@ -2527,9 +2701,14 @@ impl TrackerState {
     }
 
     /// Reads the bytes of a copy as they will be when the data stage is where the front is now.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reuses caller region/done caches and direct pre-staging eligibility flag"
+    )]
     fn read(
         &mut self,
         at: u32,
+        allow_prestage: bool,
         last_region: &mut (u64, Option<u64>, Option<u64>),
         cached_done: &mut Option<u64>,
         shared: &ConstantsShared,
@@ -2537,7 +2716,8 @@ impl TrackerState {
     ) -> Option<()> {
         let copy = self.copies.get_mut(at as usize)?;
         let (phys, len) = (copy.phys, u64::from(copy.key.read));
-        let was_diff_submit = copy.submit != self.submit && copy.handed.is_some();
+        let was_diff_submit =
+            copy.submit != self.submit && (copy.handed.is_some() || copy.prestaged.is_some());
         let stamp_state = memory.pages_stamp_state(phys, len);
         let armed_before = stamp_state == 2;
         let armed_reg_before = if armed_before {
@@ -2593,18 +2773,59 @@ impl TrackerState {
             }
         }
         let read = usize::try_from(copy.key.read).ok()?.min(copy.now.len());
-        let now = copy.now.get_mut(..read)?;
+        let full_len = usize::try_from(copy.key.len).ok()?;
+        let prestage_eligible = allow_prestage && full_len > ConstBytes::INLINE;
         match q {
             ShadowQuery::NoOverlap => {
                 self.front_counters.shadow_no_ovl =
                     self.front_counters.shadow_no_ovl.saturating_add(1);
-                if let Some(changed) = memory.read_constants_if_changed(phys, now) {
+                let changed = if let Some(c) =
+                    memory.read_constants_if_changed(phys, copy.now.get_mut(..read)?)
+                {
                     self.front_counters.read = self.front_counters.read.saturating_add(1);
-                    if changed {
-                        copy.changed = true;
-                        copy.clean_rereads = 0;
-                    } else if was_diff_submit && stamp_state == 1 && !copy.arm_requested && len > 0
+                    c
+                } else {
+                    self.scratch.resize(read, 0);
+                    if !memory.read_constants(phys, &mut self.scratch) {
+                        self.front_counters.not_in_one_piece =
+                            self.front_counters.not_in_one_piece.saturating_add(1);
+                        return None;
+                    }
+                    self.front_counters.read = self.front_counters.read.saturating_add(1);
+                    let now = copy.now.get_mut(..read)?;
+                    if *now != *self.scratch {
+                        now.copy_from_slice(&self.scratch);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    copy.clean_rereads = 0;
+                    if was_diff_submit {
+                        copy.consecutive_changes = copy.consecutive_changes.saturating_add(1);
+                    }
+                    if prestage_eligible
+                        && copy.consecutive_changes >= 2
+                        && let Some(staged) = memory.try_prestage_slice(&copy.now)
                     {
+                        copy.prestaged = Some(staged);
+                        copy.changed = false;
+                        self.front_counters.prestaged =
+                            self.front_counters.prestaged.saturating_add(1);
+                    } else {
+                        copy.prestaged = None;
+                        copy.changed = true;
+                    }
+                } else {
+                    copy.consecutive_changes = 0;
+                    if copy.prestaged.take().is_some() {
+                        // Demote back to normal `ConstBytes` so `UniformKeepCache` + RO-arming
+                        // take over while this window remains static.
+                        copy.changed = true;
+                        copy.handed_found = None;
+                    }
+                    if was_diff_submit && stamp_state == 1 && !copy.arm_requested && len > 0 {
                         copy.clean_rereads = copy.clean_rereads.saturating_add(1);
                         if copy.clean_rereads >= 64 {
                             copy.arm_requested = true;
@@ -2620,51 +2841,17 @@ impl TrackerState {
                             }
                         }
                     }
-                    copy.submit = self.submit;
-                    copy.writes = writes;
-                    copy.armed_reg_epoch = armed_reg_before.filter(|_| {
-                        memory.armed_around(phys) == armed_reg_before
-                            && memory.all_pages_armed_ro(phys, len)
-                    });
-                    copy.unknown_inline_gen = self.unknown_inline_gen;
-                    copy.ni_wide_epoch = ni_wide_epoch;
-                    copy.ni_page_fines = ni_page_fines;
-                    copy.ni_page_count = ni_page_count;
-                    return Some(());
-                }
-                self.scratch.resize(read, 0);
-                if !memory.read_constants(phys, &mut self.scratch) {
-                    self.front_counters.not_in_one_piece =
-                        self.front_counters.not_in_one_piece.saturating_add(1);
-                    return None;
-                }
-                self.front_counters.read = self.front_counters.read.saturating_add(1);
-                if *now != *self.scratch {
-                    now.copy_from_slice(&self.scratch);
-                    copy.changed = true;
-                    copy.clean_rereads = 0;
-                } else if was_diff_submit && stamp_state == 1 && !copy.arm_requested && len > 0 {
-                    copy.clean_rereads = copy.clean_rereads.saturating_add(1);
-                    if copy.clean_rereads >= 16 {
-                        copy.arm_requested = true;
-                        let p0 = phys >> PAGE_SHIFT;
-                        let p1 = phys.saturating_add(len.saturating_sub(1)) >> PAGE_SHIFT;
-                        if self.armed_pages_requested.len() < 16_384
-                            && (p0..=p1).any(|pg| !self.armed_pages_requested.contains_key(&pg))
-                        {
-                            for pg in p0..=p1 {
-                                self.armed_pages_requested.insert(pg, ());
-                            }
-                            copy.pending_arm_ro = true;
-                        }
-                    }
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
-                copy.armed_reg_epoch = armed_reg_before.filter(|_| {
-                    memory.armed_around(phys) == armed_reg_before
-                        && memory.all_pages_armed_ro(phys, len)
-                });
+                copy.armed_reg_epoch = if copy.prestaged.is_some() {
+                    None
+                } else {
+                    armed_reg_before.filter(|_| {
+                        memory.armed_around(phys) == armed_reg_before
+                            && memory.all_pages_armed_ro(phys, len)
+                    })
+                };
                 copy.unknown_inline_gen = self.unknown_inline_gen;
                 copy.ni_wide_epoch = ni_wide_epoch;
                 copy.ni_page_fines = ni_page_fines;
@@ -2675,16 +2862,42 @@ impl TrackerState {
                 self.front_counters.shadow_full =
                     self.front_counters.shadow_full.saturating_add(1);
                 self.front_counters.read = self.front_counters.read.saturating_add(1);
-                if self.pending.copy_full_shadow_into(phys, now) {
-                    copy.changed = true;
+                let shadow_changed =
+                    self.pending.copy_full_shadow_into(phys, copy.now.get_mut(..read)?);
+                if shadow_changed {
+                    copy.clean_rereads = 0;
+                    if was_diff_submit {
+                        copy.consecutive_changes = copy.consecutive_changes.saturating_add(1);
+                    }
+                    if prestage_eligible
+                        && copy.consecutive_changes >= 2
+                        && let Some(staged) = memory.try_prestage_slice(&copy.now)
+                    {
+                        copy.prestaged = Some(staged);
+                        copy.changed = false;
+                        self.front_counters.prestaged =
+                            self.front_counters.prestaged.saturating_add(1);
+                    } else {
+                        copy.prestaged = None;
+                        copy.changed = true;
+                    }
+                } else {
+                    copy.consecutive_changes = 0;
+                    if copy.prestaged.take().is_some() {
+                        copy.changed = true;
+                        copy.handed_found = None;
+                    }
                 }
-                copy.clean_rereads = 0;
                 copy.submit = self.submit;
                 copy.writes = writes;
-                copy.armed_reg_epoch = armed_reg_before.filter(|_| {
-                    memory.armed_around(phys) == armed_reg_before
-                        && memory.all_pages_armed_ro(phys, len)
-                });
+                copy.armed_reg_epoch = if copy.prestaged.is_some() {
+                    None
+                } else {
+                    armed_reg_before.filter(|_| {
+                        memory.armed_around(phys) == armed_reg_before
+                            && memory.all_pages_armed_ro(phys, len)
+                    })
+                };
                 copy.unknown_inline_gen = self.unknown_inline_gen;
                 copy.ni_wide_epoch = ni_wide_epoch;
                 copy.ni_page_fines = ni_page_fines;
@@ -2710,16 +2923,42 @@ impl TrackerState {
                     &mut self.scratch,
                 );
                 self.front_counters.read = self.front_counters.read.saturating_add(1);
+                let now = copy.now.get_mut(..read)?;
                 if *now != *self.scratch {
                     now.copy_from_slice(&self.scratch);
-                    copy.changed = true;
+                    copy.clean_rereads = 0;
+                    if was_diff_submit {
+                        copy.consecutive_changes = copy.consecutive_changes.saturating_add(1);
+                    }
+                    if prestage_eligible
+                        && copy.consecutive_changes >= 2
+                        && let Some(staged) = memory.try_prestage_slice(&copy.now)
+                    {
+                        copy.prestaged = Some(staged);
+                        copy.changed = false;
+                        self.front_counters.prestaged =
+                            self.front_counters.prestaged.saturating_add(1);
+                    } else {
+                        copy.prestaged = None;
+                        copy.changed = true;
+                    }
+                } else {
+                    copy.consecutive_changes = 0;
+                    if copy.prestaged.take().is_some() {
+                        copy.changed = true;
+                        copy.handed_found = None;
+                    }
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
-                copy.armed_reg_epoch = armed_reg_before.filter(|_| {
-                    memory.armed_around(phys) == armed_reg_before
-                        && memory.all_pages_armed_ro(phys, len)
-                });
+                copy.armed_reg_epoch = if copy.prestaged.is_some() {
+                    None
+                } else {
+                    armed_reg_before.filter(|_| {
+                        memory.armed_around(phys) == armed_reg_before
+                            && memory.all_pages_armed_ro(phys, len)
+                    })
+                };
                 copy.unknown_inline_gen = self.unknown_inline_gen;
                 copy.ni_wide_epoch = ni_wide_epoch;
                 copy.ni_page_fines = ni_page_fines;
@@ -2874,6 +3113,8 @@ mod tests {
             let needs = DrawConstantNeeds {
                 windows: vec![window],
                 is_zero_past_range: false,
+                gpu_only_mask: 0,
+                bindless_stage_mask: 0,
             };
             self.shared.tell_needs(0, needs);
         }

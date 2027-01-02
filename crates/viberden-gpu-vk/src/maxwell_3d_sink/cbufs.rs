@@ -4431,6 +4431,9 @@ fn fetch_stage_cbufs_cached(
             whole: is_dynamic,
             declared: declared_u32,
         };
+        let is_cpu_read = 1u32
+            .checked_shl(cbuf.binding)
+            .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
         let mut expected = None;
         if let Some(given) = given.as_deref_mut() {
             let bound = bound.map(|bound| (bound.address.get(), bound.size));
@@ -4452,7 +4455,21 @@ fn fetch_stage_cbufs_cached(
                     );
                 }
                 if given.verifies() {
-                    expected = Some(found);
+                    if !found.bytes.is_pre_staged() {
+                        expected = Some(found);
+                    }
+                } else if let Some((r_id, pos_abs, phys_off, pre_len)) =
+                    found.bytes.as_pre_staged()
+                {
+                    if !is_cpu_read {
+                        out.push((
+                            stage,
+                            cbuf.binding,
+                            CbufData::pre_staged(r_id, pos_abs, phys_off, pre_len),
+                        ));
+                        out_ids.push(0);
+                        continue;
+                    }
                 } else {
                     let id = found.id;
                     out.push((stage, cbuf.binding, CbufData::from_found(found)));
@@ -4491,9 +4508,6 @@ fn fetch_stage_cbufs_cached(
         let len_usize = usize::try_from(buf_bytes).map_err(too_long)?;
         let read_usize = usize::try_from(read_bytes).map_err(too_long)?;
         check_surface_limit(len_usize)?;
-        let is_cpu_read = 1u32
-            .checked_shl(cbuf.binding)
-            .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
         let ep = *epochs.get_or_insert_with(|| {
             CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos)
         });
@@ -4893,17 +4907,43 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
                     );
                     mutated_bus = true;
                 }
-                let id = found.id;
-                if let Some(found_arc) = opt_slot.take() {
-                    if status == ConstantsAheadCheck::EqualBytes {
-                        compared = compared.saturating_add(1);
-                    }
-                    taken_count = taken_count.saturating_add(1);
-                    cbuf_ids.push(id);
-                    cbufs.push((p.stage, u32::from(p.slot), CbufData::Found(found_arc, exp_len)));
-                    true
+                let cpu_mask = if usize::from(p.group) == BIND_GROUP_STAGE_VERTEX {
+                    vs_cpu_read_mask
                 } else {
-                    false
+                    fs_cpu_read_mask
+                };
+                let is_cpu_read = 1u32
+                    .checked_shl(u32::from(p.slot))
+                    .is_none_or(|bit| (cpu_mask & bit) != 0);
+                if let Some((r_id, pos_abs, phys_off, pre_len)) = found.bytes.as_pre_staged() {
+                    if !is_cpu_read && opt_slot.take().is_some() {
+                        if status == ConstantsAheadCheck::EqualBytes {
+                            compared = compared.saturating_add(1);
+                        }
+                        taken_count = taken_count.saturating_add(1);
+                        cbuf_ids.push(0);
+                        cbufs.push((
+                            p.stage,
+                            u32::from(p.slot),
+                            CbufData::pre_staged(r_id, pos_abs, phys_off, pre_len),
+                        ));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let id = found.id;
+                    if let Some(found_arc) = opt_slot.take() {
+                        if status == ConstantsAheadCheck::EqualBytes {
+                            compared = compared.saturating_add(1);
+                        }
+                        taken_count = taken_count.saturating_add(1);
+                        cbuf_ids.push(id);
+                        cbufs.push((p.stage, u32::from(p.slot), CbufData::Found(found_arc, exp_len)));
+                        true
+                    } else {
+                        false
+                    }
                 }
             } else {
                 false
@@ -5119,6 +5159,8 @@ pub(super) fn fetch_all_draw_cbufs_cached(
             let mut needs = DrawConstantNeeds {
                 windows: Vec::new(),
                 is_zero_past_range: cbuf_cache.zero_past_range,
+                gpu_only_mask: 0,
+                bindless_stage_mask: 0,
             };
             add_needs(&mut needs, BIND_GROUP_STAGE_VERTEX, &vs_tr.resources);
             if let Some(opt) = opt_stages {

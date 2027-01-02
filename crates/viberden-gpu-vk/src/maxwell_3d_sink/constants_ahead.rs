@@ -150,7 +150,7 @@ impl<'a> GivenConstants<'a> {
         let found = self.ahead.found.get_mut(at)?.take()?;
         let (va, size) = bound?;
         let (read, len) = window.lens(size, self.is_zero_past_range);
-        if (found.va, found.read) != (va, read) || Ok(found.bytes.len()) != usize::try_from(len) {
+        if (found.va, found.read) != (va, read) || found.bytes_len != len {
             return None;
         }
         if at < self.prechecked_len
@@ -194,6 +194,12 @@ impl<'a> GivenConstants<'a> {
         }
         let region = usize::try_from(found.phys >> 21).ok()?;
         if bus.physical_region_non_inline_write_epoch(region) != Some(found.writes) {
+            // Pre-staged windows have no CPU-side slice; reject cleanly so `gpu-back` rescues
+            // from guest DRAM without reading back write-combined Vulkan memory.
+            if found.bytes.is_pre_staged() {
+                self.refused_written = self.refused_written.saturating_add(1);
+                return None;
+            }
             // Somebody wrote to the memory around them. They are right if they are in memory.
             let bytes = found.bytes.get(..usize::try_from(len).ok()?)?;
             if bus.bytes_equal_physical(found.phys, bytes) != Some(true) {
@@ -255,11 +261,27 @@ pub(super) fn add_needs(
     group: usize,
     resources: &viberden_shader::ResourceInfo,
 ) {
+    let (cpu_fixed, uses_bindless) = super::cbufs::split_draw_stage_cpu_read_cbuf_mask(resources);
     for cbuf in &resources.cbufs {
         if !NativeRootTables::is_bank(cbuf.binding) {
+            let win_idx = needs.windows.len();
             needs
                 .windows
                 .push(window_of(group, cbuf, resources.dynamic_cbuf_mask));
+            if let Some(win_bit) = u32::try_from(win_idx)
+                .ok()
+                .and_then(|i| 1_u32.checked_shl(i))
+            {
+                let is_fixed_cpu = 1_u32
+                    .checked_shl(cbuf.binding)
+                    .is_none_or(|b| (cpu_fixed & b) != 0);
+                if !is_fixed_cpu {
+                    needs.gpu_only_mask |= win_bit;
+                    if uses_bindless {
+                        needs.bindless_stage_mask |= win_bit;
+                    }
+                }
+            }
         }
     }
 }
@@ -379,6 +401,8 @@ mod tests {
         let needs = DrawConstantNeeds {
             windows: windows.to_vec(),
             is_zero_past_range: false,
+            gpu_only_mask: 0,
+            bindless_stage_mask: 0,
         };
         ConstantsAhead {
             programs: 0,

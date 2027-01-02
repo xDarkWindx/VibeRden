@@ -395,6 +395,7 @@ pub struct VkMaxwell3dLandHandle {
     /// Whether a buffer makes what is left of old images go away instead of to guest memory
     /// (`image_to_buffer=forget`).
     pub(super) forgets_leftovers: bool,
+    pub(super) front_ubo_ring: Option<Arc<crate::upload_arena::SharedDirectUboRing>>,
 }
 
 /// Names the CPU as the one that wants the memory of an image, to read it.
@@ -418,6 +419,39 @@ pub type ResidentRearmFn<'a> =
     dyn FnMut(&[(u64, u64)]) -> (Vec<(PageIndex, ContentEpoch)>, Option<u64>) + 'a;
 
 impl VkMaxwell3dLandHandle {
+    /// Reserves an aligned `len_usize`-byte slot in the `gpu-front` direct-mapped Vulkan UBO ring
+    /// and populates it via `writer`. Returns `Some((ring_id, aligned_abs, phys_off_u32))` on
+    /// success, or `None` when no resident session is active, the ring lacks headroom, or `writer`
+    /// fails.
+    #[inline]
+    pub fn try_prestage_front_ubo_with<F>(
+        &self,
+        len_usize: usize,
+        local_ring_id: &mut u16,
+        local_safe_end: &mut u64,
+        writer: F,
+    ) -> Option<(u16, u64, u32)>
+    where
+        F: FnOnce(&mut [u8]) -> bool,
+    {
+        self.front_ubo_ring.as_ref()?.try_write_with(
+            len_usize,
+            local_ring_id,
+            local_safe_end,
+            writer,
+        )
+    }
+
+    /// O(1) lock-free check whether a `gpu-front` pre-staged UBO slot is still within the active
+    /// session and safe reuse window.
+    #[inline]
+    #[must_use]
+    pub fn front_ubo_is_live(&self, ring_id: u16, pos_abs: u64) -> bool {
+        self.front_ubo_ring
+            .as_ref()
+            .is_some_and(|r| r.is_live_for_reuse(ring_id, pos_abs))
+    }
+
     /// Attaches an asynchronous batched early-landing callback invoked by `VulkanWorker` when
     /// eager SSBO readbacks or `ZPass` reports retire.
     pub fn attach_early_ssbo_batch_lander(&self, cb: Arc<EarlySsboBatchLandCallback>) {

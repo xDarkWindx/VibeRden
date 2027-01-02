@@ -803,6 +803,7 @@ pub struct Maxwell3dVkSession {
     oldest_in_flight_ubo_ref_abs: Option<u64>,
     oldest_in_flight_ubo_static_ref_abs: Option<u64>,
     oldest_in_flight_ubo_back_ref_abs: Option<u64>,
+    oldest_in_flight_ubo_front_ref_abs: Option<u64>,
     free_cbs: Vec<vk::CommandBuffer>,
     free_desc_pools: Vec<vk::DescriptorPool>,
     free_persistent_desc_pools: Vec<vk::DescriptorPool>,
@@ -1122,6 +1123,7 @@ impl Maxwell3dVkSession {
             oldest_in_flight_ubo_ref_abs: None,
             oldest_in_flight_ubo_static_ref_abs: None,
             oldest_in_flight_ubo_back_ref_abs: None,
+            oldest_in_flight_ubo_front_ref_abs: None,
             free_cbs: Vec::new(),
             free_desc_pools: Vec::new(),
             free_persistent_desc_pools: Vec::new(),
@@ -1203,12 +1205,13 @@ impl Maxwell3dVkSession {
         self.resident_surfaces.set_shared_image_id(shared);
     }
 
-    /// Publishes the `[BACK_UBO_RING_BASE, UBO_RING_TOTAL_BYTES)` slice of the persistent
-    /// `UboRingBuffer` to `shared` so `gpu-back` streams dynamic UBOs directly into GPU-visible
-    /// memory without `Arc` staging or worker-side `memcpy`.
-    pub(crate) fn attach_back_ubo_ring(
+    /// Publishes disjoint slices of the persistent `UboRingBuffer` to `shared_back` (`gpu-back`)
+    /// and `shared_front` (`gpu-front`) so streaming UBOs write directly into GPU-visible memory
+    /// without `Arc` staging or worker-side `memcpy`.
+    pub(crate) fn attach_direct_ubo_rings(
         &mut self,
-        shared: Arc<crate::upload_arena::SharedBackUboRing>,
+        shared_back: Arc<crate::upload_arena::SharedDirectUboRing>,
+        shared_front: Arc<crate::upload_arena::SharedDirectUboRing>,
     ) {
         if let Some(ctx) = self.context.as_ref() {
             let align = self
@@ -1217,7 +1220,7 @@ impl Maxwell3dVkSession {
                 .max(u64::from(self.device_limits.effective_ssbo_offset_align()));
             let max_range = self.device_limits.max_uniform_buffer_range;
             self.ubo_ring
-                .init_and_publish_back(ctx, align, max_range, shared);
+                .init_and_publish_direct(ctx, align, max_range, shared_back, shared_front);
         }
     }
 
@@ -1450,7 +1453,7 @@ impl Maxwell3dVkSession {
     }
 
     fn destroy_child_handles(&mut self) -> WaitOutcome {
-        self.ubo_ring.revoke_back();
+        self.ubo_ring.revoke_direct();
         let deferred_vk_destroy = self.deferred_vk_destroy.take();
         self.shaders_ahead = None;
         let _ = self.flush_pending_batch();

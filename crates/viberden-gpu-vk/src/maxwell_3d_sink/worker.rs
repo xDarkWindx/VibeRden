@@ -1907,7 +1907,8 @@ pub(super) struct WorkerState {
     /// `DEVICE_LOCAL` heap bytes of the live device (`0` until the worker opens it); sizes the
     /// decoded-texture cache the same way the worker sizes its resident textures.
     pub(super) device_local_bytes: Arc<AtomicU64>,
-    pub(super) back_ubo_ring: Arc<crate::upload_arena::SharedBackUboRing>,
+    pub(super) back_ubo_ring: Arc<crate::upload_arena::SharedDirectUboRing>,
+    pub(super) front_ubo_ring: Arc<crate::upload_arena::SharedDirectUboRing>,
     pub(super) depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pub(super) pipelines_evicted: Arc<AtomicU64>,
     pub(super) pipeline_cache_loaded: Arc<AtomicU64>,
@@ -2590,6 +2591,7 @@ impl WorkerState {
             self.cpu_copies.drop_copies();
             if let Some(mut old) = self.session.take() {
                 self.back_ubo_ring.revoke();
+                self.front_ubo_ring.revoke();
                 self.session_dev = None;
                 *self
                     .urgent_early_land
@@ -2669,7 +2671,10 @@ impl WorkerState {
             session.set_perf_atomics(Arc::clone(&self.perf));
             session.set_shared_image_id(Arc::clone(&self.shared_next_image_id));
             if self.config.residency_mode == GpuResidencyMode::Resident {
-                session.attach_back_ubo_ring(Arc::clone(&self.back_ubo_ring));
+                session.attach_direct_ubo_rings(
+                    Arc::clone(&self.back_ubo_ring),
+                    Arc::clone(&self.front_ubo_ring),
+                );
             }
             session.set_deferred_vk_destroy(
                 self.drop_worker
@@ -3676,6 +3681,7 @@ impl WorkerState {
         let res = match self.session.take() {
             Some(session) => {
                 self.back_ubo_ring.revoke();
+                self.front_ubo_ring.revoke();
                 *self
                     .urgent_early_land
                     .session_alive
@@ -5597,6 +5603,7 @@ impl WorkerState {
         self.session_dev = None;
         if let Some(session) = self.session.take() {
             self.back_ubo_ring.revoke();
+            self.front_ubo_ring.revoke();
             *self
                 .urgent_early_land
                 .session_alive

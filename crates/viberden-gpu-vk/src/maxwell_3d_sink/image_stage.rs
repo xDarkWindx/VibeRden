@@ -233,7 +233,8 @@ pub(super) struct ImageStage {
     /// decoded-texture cache the same way the worker sizes its resident textures.
     pub(super) device_local_bytes: Arc<AtomicU64>,
     pub(super) last_device_local_bytes: u64,
-    pub(super) back_ubo_ring: Arc<crate::upload_arena::SharedBackUboRing>,
+    pub(super) back_ubo_ring: Arc<crate::upload_arena::SharedDirectUboRing>,
+    pub(super) front_ubo_ring: Arc<crate::upload_arena::SharedDirectUboRing>,
     pub(super) depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pub(super) last_vk_error: Option<String>,
     pub(super) worker_tx_shared: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
@@ -812,6 +813,7 @@ impl ImageStage {
             let worker_si_ext_fmts = Arc::clone(&self.storage_image_extended_formats_supported);
             let worker_device_local_bytes = Arc::clone(&self.device_local_bytes);
             let worker_back_ubo_ring = Arc::clone(&self.back_ubo_ring);
+            let worker_front_ubo_ring = Arc::clone(&self.front_ubo_ring);
             let worker_depth_fallback_logs = Arc::clone(&self.depth_fallback_logs);
             let worker_pipelines_evicted = Arc::clone(&self.pipelines_evicted);
             let worker_pcache_loaded = Arc::clone(&self.pipeline_cache_loaded);
@@ -873,6 +875,7 @@ impl ImageStage {
                         storage_image_extended_formats_supported: worker_si_ext_fmts,
                         device_local_bytes: worker_device_local_bytes,
                         back_ubo_ring: worker_back_ubo_ring,
+                        front_ubo_ring: worker_front_ubo_ring,
                         depth_fallback_logs: worker_depth_fallback_logs,
                         pipelines_evicted: worker_pipelines_evicted,
                         pipeline_cache_loaded: worker_pcache_loaded,

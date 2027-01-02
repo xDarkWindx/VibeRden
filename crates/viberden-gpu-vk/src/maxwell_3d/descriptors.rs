@@ -298,6 +298,7 @@ struct LastFastSet0Ubos {
     min_static_pos_abs: u64,
     clear_gen: u32,
     cbuf_count: u8,
+    all_ids_nonzero: bool,
     cbuf_ids: [u64; 16],
     cbuf_lens: [u32; 16],
     dyn_offsets: [u32; 16],
@@ -312,6 +313,7 @@ impl LastFastSet0Ubos {
         min_static_pos_abs: u64::MAX,
         clear_gen: 0,
         cbuf_count: 0,
+        all_ids_nonzero: false,
         cbuf_ids: [0; 16],
         cbuf_lens: [0; 16],
         dyn_offsets: [0; 16],
@@ -2911,7 +2913,7 @@ pub(super) fn prepare_descriptors(
                     && slot.is_within_reuse_windows(ring_head, static_head)
                 {
                     l0_partial_ok = true;
-                    if slot.cbuf_ids[..n_cbufs] == cbuf_ids[..n_cbufs] {
+                    if slot.all_ids_nonzero && slot.cbuf_ids[..n_cbufs] == cbuf_ids[..n_cbufs] {
                         let mut meta_match = true;
                         match cbufs {
                             CbufSlices::Owned(owned) => {
@@ -2993,12 +2995,11 @@ pub(super) fn prepare_descriptors(
                             data.as_pre_staged()
                         {
                             if ring_buf_cur != ring_buf
-                                || r_id != ring.ring_id()
                                 || upload_u64 > u64::from(pre_len)
+                                || !ring.note_reuse_prestaged(r_id, pos_abs, u64::from(pre_len))
                             {
                                 return Err(E::RecorderStateViolation("stale_prestaged_ubo_ring"));
                             }
-                            ring.note_reuse_back(pos_abs, u64::from(pre_len));
                             u64::from(phys_off)
                         } else if l0_partial_ok
                             && ring_buf_cur == ring_buf
@@ -3200,7 +3201,9 @@ pub(super) fn prepare_descriptors(
             }
             note_ubo_reuses(ring, min_dyn_reuse, min_static_reuse);
             if order_ok && all_ubos_persistent && ring_buf_cur == ring_buf {
-                if all_ids_nonzero
+                if n_cbufs > 0
+                    && n_cbufs <= 16
+                    && cbuf_ids.len() >= n_cbufs
                     && (min_dyn_reuse != u64::MAX || min_static_reuse != u64::MAX)
                     && usize::from(dyn_offset_count) == n_cbufs
                 {
@@ -3212,6 +3215,7 @@ pub(super) fn prepare_descriptors(
                     last.min_static_pos_abs = min_static_reuse;
                     last.clear_gen = cache.clear_gen();
                     last.cbuf_count = dyn_offset_count;
+                    last.all_ids_nonzero = all_ids_nonzero;
                     last.cbuf_ids[..n_cbufs].copy_from_slice(&cbuf_ids[..n_cbufs]);
                     last.cbuf_lens[..n_cbufs].copy_from_slice(&seen_lens[..n_cbufs]);
                     last.dyn_offsets[..n_cbufs]
@@ -3274,12 +3278,11 @@ pub(super) fn prepare_descriptors(
                         data.as_pre_staged()
                     {
                         if ring_buf == vk::Buffer::null()
-                            || r_id != ring.ring_id()
                             || upload_u64 > u64::from(pre_len)
+                            || !ring.note_reuse_prestaged(r_id, pos_abs, u64::from(pre_len))
                         {
                             return Err(E::RecorderStateViolation("stale_prestaged_ubo_ring"));
                         }
-                        ring.note_reuse_back(pos_abs, u64::from(pre_len));
                         (ring_buf, u64::from(phys_off))
                     } else if cbuf_id != 0
                         && ring_buf != vk::Buffer::null()
@@ -3633,12 +3636,11 @@ pub(super) fn prepare_descriptors(
                     .ok_or(E::RecorderStateViolation("missing_prestaged_ubo_ring"))?;
                 let ring_buf = ring.vk_buffer();
                 if ring_buf == vk::Buffer::null()
-                    || r_id != ring.ring_id()
                     || upload_u64 > u64::from(pre_len)
+                    || !ring.note_reuse_prestaged(r_id, pos_abs, u64::from(pre_len))
                 {
                     return Err(E::RecorderStateViolation("stale_prestaged_ubo_ring"));
                 }
-                ring.note_reuse_back(pos_abs, u64::from(pre_len));
                 if let Some((src_buf, src_off, patch_byte_off)) = patch_off
                     && let Some(copies) = ubo_gpu_copies.as_deref_mut()
                 {
@@ -3723,12 +3725,11 @@ pub(super) fn prepare_descriptors(
                         .ok_or(E::RecorderStateViolation("missing_prestaged_ubo_ring"))?;
                     let ring_buf = ring.vk_buffer();
                     if ring_buf == vk::Buffer::null()
-                        || r_id != ring.ring_id()
                         || upload_u64 > u64::from(pre_len)
+                        || !ring.note_reuse_prestaged(r_id, pos_abs, u64::from(pre_len))
                     {
                         return Err(E::RecorderStateViolation("stale_prestaged_ubo_ring"));
                     }
-                    ring.note_reuse_back(pos_abs, u64::from(pre_len));
                     (ring_buf, u64::from(phys_off))
                 } else {
                     let data = cbufs

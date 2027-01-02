@@ -357,7 +357,8 @@ impl VkMaxwell3dSink {
                 == PageRewatchMode::Learned,
             ..GeomBufferCache::default()
         };
-        let back_ubo_ring = Arc::new(crate::upload_arena::SharedBackUboRing::new());
+        let back_ubo_ring = Arc::new(crate::upload_arena::SharedDirectUboRing::new_back());
+        let front_ubo_ring = Arc::new(crate::upload_arena::SharedDirectUboRing::new_front());
         let cbuf_arc_pool: CbufArcPool =
             Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_CBUF_ARCS)));
         let cbuf_read_cache = CbufReadCache {
@@ -405,6 +406,8 @@ impl VkMaxwell3dSink {
             images_op_progress: Arc::clone(&images_op_progress),
             last_sent_image_op,
             forgets_leftovers: config.policies.image_to_buffer_mode() == ImageToBufferMode::Forget,
+            front_ubo_ring: (residency_mode == GpuResidencyMode::Resident)
+                .then(|| Arc::clone(&front_ubo_ring)),
         };
         let preamble_arc_pool =
             Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_PREAMBLE_ARCS)));
@@ -555,6 +558,7 @@ impl VkMaxwell3dSink {
             device_local_bytes: Arc::new(AtomicU64::new(0)),
             last_device_local_bytes: u64::MAX,
             back_ubo_ring,
+            front_ubo_ring,
             depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
             last_vk_error: None,
             worker_tx_shared,

@@ -2757,6 +2757,9 @@ struct CliBusScratch {
     undo_cov_op_seq: u64,
     undo_cov_ranges: [(u64, u64); 16],
     undo_cov_len: usize,
+    /// Thread-local cached `(ring_id, safe_end_abs)` for `gpu-front` direct UBO ring pre-staging.
+    front_ring_local_id: u16,
+    front_ring_local_safe_end: u64,
 }
 
 impl CliBusScratch {
@@ -2856,6 +2859,8 @@ impl Default for CliBusScratch {
             undo_cov_op_seq: u64::MAX,
             undo_cov_ranges: [(0, 0); 16],
             undo_cov_len: 0,
+            front_ring_local_id: 0,
+            front_ring_local_safe_end: 0,
         }
     }
 }
@@ -9518,6 +9523,24 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
             .is_some_and(|guard| guard.host().all_pages_armed_ro(phys, len))
     }
 
+    fn try_prestage_slice(&mut self, src: &[u8]) -> Option<(u16, u64, u32)> {
+        let handle = self.land_handle?;
+        handle.try_prestage_front_ubo_with(
+            src.len(),
+            &mut self.scratch.front_ring_local_id,
+            &mut self.scratch.front_ring_local_safe_end,
+            |dst| {
+                dst.copy_from_slice(src);
+                true
+            },
+        )
+    }
+
+    fn prestage_is_live(&self, ring_id: u16, pos_abs: u64) -> bool {
+        self.land_handle
+            .is_some_and(|h| h.front_ubo_is_live(ring_id, pos_abs))
+    }
+
     fn pages_stamp_state(&self, phys: u64, len: u64) -> u8 {
         self.guards
             .first()
@@ -13635,6 +13658,10 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 && s.verified_equal_cbufs[slot_idx] == (f.id, phys, ep, gens, bulk_gen)
             {
                 out[i] = ConstantsAheadCheck::EqualBytes;
+                continue;
+            }
+            if f.bytes.is_pre_staged() {
+                out[i] = ConstantsAheadCheck::Changed;
                 continue;
             }
             let bytes = usize::try_from(len).ok().and_then(|l| f.bytes.get(..l));

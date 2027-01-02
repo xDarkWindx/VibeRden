@@ -724,6 +724,7 @@ impl CoreWakes {
 }
 
 #[derive(Debug, Default)]
+#[repr(align(64))]
 struct LockBucketAtomics {
     acquires: AtomicU64,
     contended: AtomicU64,
@@ -3296,6 +3297,9 @@ fn run_core_worker<C, E, P, I, H>(
                             last_noop_yield = None;
                         }
                         // `SleepThread` has zero output registers: skip ~1 KiB `core.set_context`.
+                    } else if imm == u16::from(SvcId::SignalProcessWideKey.as_u8()) {
+                        // `SignalProcessWideKey` is void-returning (zero output registers):
+                        // skip ~1 KiB `core.set_context` round-trip.
                     } else {
                         pending_set_ctx = Some(ctx);
                     }

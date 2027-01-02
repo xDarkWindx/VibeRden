@@ -663,6 +663,266 @@ impl DeviceMemory {
         Ok(Some((diff_at.saturating_add(first_rel), data_off, data_len)))
     }
 
+    /// Batched variant of [`Self::diff_physical_into_shadow_packed`]: hoists the `atomic_slice`
+    /// lookup, AVX2 dispatch, and `vzeroupper` boundary out of the per-page loop while prefetching
+    /// two pages ahead directly from guest DRAM backing.
+    pub(crate) fn diff_physical_into_shadow_packed_batch<T, FPeek, FGet, FSet>(
+        &self,
+        items: &mut [T],
+        scratch_tail: &mut [u8; 4096],
+        out_data: &mut Vec<u8>,
+        mut peek_prefetch: FPeek,
+        mut get_pending: FGet,
+        mut set_outcome: FSet,
+    ) where
+        FPeek: FnMut(&T) -> Option<(GuestPAddr, &[u8])>,
+        FGet: FnMut(&mut T) -> Option<(GuestPAddr, &mut [u8])>,
+        FSet: FnMut(&mut T, Result<Option<(usize, u32, u32)>, HostMemoryError>),
+    {
+        if items.is_empty() {
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if has_avx2() {
+            // SAFETY: `has_avx2()` confirms CPU supports AVX2.
+            unsafe {
+                self.diff_physical_into_shadow_packed_batch_avx2(
+                    items,
+                    scratch_tail,
+                    out_data,
+                    peek_prefetch,
+                    get_pending,
+                    set_outcome,
+                );
+            }
+            return;
+        }
+        for i in 0..items.len() {
+            if let Some(next) = items.get(i.saturating_add(2))
+                && let Some((pa, sh)) = peek_prefetch(next)
+                && !sh.is_empty()
+            {
+                self.prefetch_physical_and_shadow(pa, sh);
+            }
+            let Some(item) = items.get_mut(i) else {
+                break;
+            };
+            let Some((paddr, shadow)) = get_pending(item) else {
+                continue;
+            };
+            let res = if shadow.is_empty() {
+                Ok(None)
+            } else {
+                self.diff_physical_into_shadow_packed(paddr, shadow, scratch_tail, out_data)
+            };
+            set_outcome(item, res);
+        }
+    }
+
+    /// AVX2-specialized inner batch loop for [`Self::diff_physical_into_shadow_packed_batch`].
+    ///
+    /// # Safety
+    /// - Caller must verify `has_avx2()` before calling.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn diff_physical_into_shadow_packed_batch_avx2<T, FPeek, FGet, FSet>(
+        &self,
+        items: &mut [T],
+        scratch_tail: &mut [u8; 4096],
+        out_data: &mut Vec<u8>,
+        mut peek_prefetch: FPeek,
+        mut get_pending: FGet,
+        mut set_outcome: FSet,
+    ) where
+        FPeek: FnMut(&T) -> Option<(GuestPAddr, &[u8])>,
+        FGet: FnMut(&mut T) -> Option<(GuestPAddr, &mut [u8])>,
+        FSet: FnMut(&mut T, Result<Option<(usize, u32, u32)>, HostMemoryError>),
+    {
+        let backing = self.atomic_slice();
+        let backing_len = backing.len();
+        let backing_ptr = backing.as_ptr();
+        for i in 0..items.len() {
+            if let Some(next) = items.get(i.saturating_add(2))
+                && let Some((pa, sh)) = peek_prefetch(next)
+                && !sh.is_empty()
+                && let Ok(p_start) = usize::try_from(pa.get())
+                && p_start.saturating_add(sh.len()) <= backing_len
+            {
+                // SAFETY: `_mm_prefetch` is non-faulting and `p_start + off < backing_len` /
+                // `off < sh.len()` are bounds-checked above.
+                unsafe {
+                    let src_ptr = backing_ptr.add(p_start).cast::<i8>();
+                    let sh_ptr = sh.as_ptr().cast::<i8>();
+                    core::arch::x86_64::_mm_prefetch(src_ptr, core::arch::x86_64::_MM_HINT_T0);
+                    core::arch::x86_64::_mm_prefetch(sh_ptr, core::arch::x86_64::_MM_HINT_T0);
+                    if sh.len() > 64 {
+                        core::arch::x86_64::_mm_prefetch(
+                            src_ptr.add(64),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                        core::arch::x86_64::_mm_prefetch(
+                            sh_ptr.add(64),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                    if sh.len() > 128 {
+                        core::arch::x86_64::_mm_prefetch(
+                            src_ptr.add(128),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                        core::arch::x86_64::_mm_prefetch(
+                            sh_ptr.add(128),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                    if sh.len() > 192 {
+                        core::arch::x86_64::_mm_prefetch(
+                            src_ptr.add(192),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                        core::arch::x86_64::_mm_prefetch(
+                            sh_ptr.add(192),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+            }
+            let Some(item) = items.get_mut(i) else {
+                break;
+            };
+            let Some((paddr, shadow)) = get_pending(item) else {
+                continue;
+            };
+            let byte_len = shadow.len();
+            if byte_len == 0 {
+                set_outcome(item, Ok(None));
+                continue;
+            }
+            let len = ByteLen::new(u64::try_from(byte_len).unwrap_or(u64::MAX));
+            if byte_len > scratch_tail.len() {
+                set_outcome(item, Err(HostMemoryError::PhysicalRangeOverflow { paddr, len }));
+                continue;
+            }
+            let Ok(start) = usize::try_from(paddr.get()) else {
+                set_outcome(item, Err(HostMemoryError::PhysicalRangeOverflow { paddr, len }));
+                continue;
+            };
+            let Some(end) = start.checked_add(byte_len) else {
+                set_outcome(item, Err(HostMemoryError::PhysicalRangeOverflow { paddr, len }));
+                continue;
+            };
+            if end > backing_len {
+                set_outcome(item, Err(HostMemoryError::PhysicalRangeOverflow { paddr, len }));
+                continue;
+            }
+            // SAFETY: `start + byte_len == end <= backing_len` and `shadow` is a disjoint live slice
+            // of length `byte_len`; CPU supports AVX2.
+            let src_ptr = unsafe { backing_ptr.add(start) };
+            let diff_at = if byte_len >= 32 {
+                // SAFETY: Validated above; AVX2 enabled on this function.
+                unsafe { atomic_first_diff_chunk_backing_avx2(src_ptr, shadow.as_ptr(), byte_len) }
+            } else {
+                // SAFETY: Validated above.
+                unsafe { atomic_first_diff_chunk_backing(src_ptr, shadow.as_ptr(), byte_len) }
+            };
+            if diff_at >= byte_len {
+                set_outcome(item, Ok(None));
+                continue;
+            }
+            let last_chunk_end = if byte_len.saturating_sub(diff_at) >= 32 {
+                // SAFETY: `diff_at < byte_len` and both pointers cover `byte_len` bytes; AVX2 enabled.
+                unsafe {
+                    atomic_last_diff_chunk_backing_avx2(
+                        src_ptr,
+                        shadow.as_ptr(),
+                        diff_at,
+                        byte_len,
+                    )
+                }
+            } else {
+                byte_len
+            };
+            if last_chunk_end <= diff_at {
+                set_outcome(item, Ok(None));
+                continue;
+            }
+            let window_len = last_chunk_end.saturating_sub(diff_at);
+            let Some(live_win) = scratch_tail.get_mut(..window_len) else {
+                set_outcome(item, Ok(None));
+                continue;
+            };
+            // SAFETY: `diff_at + window_len == last_chunk_end <= byte_len`, `src_ptr` and `live_win`
+            // are valid and disjoint; AVX2 enabled.
+            unsafe {
+                let from = src_ptr.add(diff_at);
+                atomic_copy_from_backing_avx2(from, live_win.as_mut_ptr(), window_len);
+            }
+            let Some(shadow_win) = shadow.get_mut(diff_at..last_chunk_end) else {
+                set_outcome(item, Ok(None));
+                continue;
+            };
+            const BLOCK: usize = 32;
+            let first_rel = {
+                let (old, new) = (
+                    shadow_win.as_chunks::<BLOCK>().0,
+                    live_win.as_chunks::<BLOCK>().0,
+                );
+                let equal = old.iter().zip(new).take_while(|(o, n)| o == n);
+                let start_off = equal.count().saturating_mul(BLOCK);
+                let mut rest = shadow_win.iter().zip(live_win.iter()).skip(start_off);
+                let Some(pos) = rest.position(|(o, n)| o != n) else {
+                    set_outcome(item, Ok(None));
+                    continue;
+                };
+                start_off.saturating_add(pos)
+            };
+            let last_rel = {
+                let (old, new) = (
+                    shadow_win.as_rchunks::<BLOCK>().1,
+                    live_win.as_rchunks::<BLOCK>().1,
+                );
+                let behind = old
+                    .iter()
+                    .rev()
+                    .zip(new.iter().rev())
+                    .take_while(|(o, n)| o == n)
+                    .count();
+                let end_off = window_len.saturating_sub(behind.saturating_mul(BLOCK));
+                let mut rest = shadow_win.iter().zip(live_win.iter()).take(end_off);
+                let Some(pos) = rest.rposition(|(o, n)| o != n) else {
+                    set_outcome(item, Ok(None));
+                    continue;
+                };
+                pos.saturating_add(1)
+            };
+            let Some(changed) = live_win.get(first_rel..last_rel) else {
+                set_outcome(item, Ok(None));
+                continue;
+            };
+            let Some(dst_shadow) = shadow_win.get_mut(first_rel..last_rel) else {
+                set_outcome(item, Ok(None));
+                continue;
+            };
+            dst_shadow.copy_from_slice(changed);
+            let Ok(data_off) = u32::try_from(out_data.len()) else {
+                set_outcome(item, Err(HostMemoryError::PhysicalRangeOverflow { paddr, len }));
+                continue;
+            };
+            let Ok(data_len) = u32::try_from(changed.len()) else {
+                set_outcome(item, Err(HostMemoryError::PhysicalRangeOverflow { paddr, len }));
+                continue;
+            };
+            if out_data.capacity() == 0 {
+                out_data.reserve(changed.len().max(4096));
+            }
+            out_data.extend_from_slice(changed);
+            set_outcome(
+                item,
+                Ok(Some((diff_at.saturating_add(first_rel), data_off, data_len))),
+            );
+        }
+    }
+
     /// Whether anything was written to these pages since the kernel cleared them last.
     pub(crate) fn was_written(&self, paddr: GuestPAddr, len: ByteLen) -> bool {
         let first = paddr.get().wrapping_shr(GUEST_PAGE_SHIFT);
@@ -2731,6 +2991,100 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn diff_physical_into_shadow_packed_batch_matches_single_page_behavior()
+    -> Result<(), HostMemoryError> {
+        let mem = test_device_memory(6)?;
+        let mut live_pages: Vec<Vec<u8>> = (0..5_usize)
+            .map(|p| {
+                (0..4096_usize)
+                    .map(|i| u8::try_from((i.wrapping_mul(17).wrapping_add(p * 13)) & 0xFF).unwrap_or(0))
+                    .collect()
+            })
+            .collect();
+        for (p, data) in live_pages.iter().enumerate() {
+            mem.write_physical(GuestPAddr::new((p as u64) * 4096), data)?;
+        }
+        let mut shadows = live_pages.clone();
+        // Page 0: unchanged.
+        // Page 1: single byte mutated in the middle.
+        live_pages[1][1337] ^= 0xFF;
+        mem.write_physical(GuestPAddr::new(4096), &live_pages[1])?;
+        // Page 2: marked non-pending (skipped before batch).
+        live_pages[2][10] ^= 0xAA;
+        mem.write_physical(GuestPAddr::new(2 * 4096), &live_pages[2])?;
+        // Page 3: mutated at both first and last byte.
+        live_pages[3][0] ^= 0x01;
+        live_pages[3][4095] ^= 0x80;
+        mem.write_physical(GuestPAddr::new(3 * 4096), &live_pages[3])?;
+        // Page 4: small sub-32B slice changed.
+        live_pages[4][5] ^= 0x3C;
+        mem.write_physical(GuestPAddr::new(4 * 4096), &live_pages[4])?;
+
+        struct Item<'a> {
+            pa: GuestPAddr,
+            shadow: &'a mut [u8],
+            pending: bool,
+            res: Option<Result<Option<(usize, u32, u32)>, HostMemoryError>>,
+        }
+        let (s0, rest) = shadows.split_first_mut().unwrap();
+        let (s1, rest) = rest.split_first_mut().unwrap();
+        let (s2, rest) = rest.split_first_mut().unwrap();
+        let (s3, rest) = rest.split_first_mut().unwrap();
+        let s4 = rest.first_mut().unwrap();
+        let mut oob_shadow = [0u8; 64];
+        let mut items = vec![
+            Item { pa: GuestPAddr::new(0), shadow: s0.as_mut_slice(), pending: true, res: None },
+            Item { pa: GuestPAddr::new(4096), shadow: s1.as_mut_slice(), pending: true, res: None },
+            Item { pa: GuestPAddr::new(2 * 4096), shadow: s2.as_mut_slice(), pending: false, res: None },
+            Item { pa: GuestPAddr::new(3 * 4096), shadow: s3.as_mut_slice(), pending: true, res: None },
+            Item { pa: GuestPAddr::new(4 * 4096), shadow: &mut s4[..19], pending: true, res: None },
+            Item { pa: GuestPAddr::new(6 * 4096), shadow: &mut oob_shadow, pending: true, res: None },
+        ];
+        let mut scratch = [0u8; 4096];
+        let mut out_data = Vec::new();
+        mem.diff_physical_into_shadow_packed_batch(
+            &mut items,
+            &mut scratch,
+            &mut out_data,
+            |it| it.pending.then_some((it.pa, &*it.shadow)),
+            |it| it.pending.then_some((it.pa, &mut *it.shadow)),
+            |it, r| it.res = Some(r),
+        );
+
+        assert!(matches!(items[0].res, Some(Ok(None))));
+        match items[1].res {
+            Some(Ok(Some((rel, off, len)))) => {
+                assert_eq!(rel, 1337);
+                assert_eq!(len, 1);
+                assert_eq!(&out_data[off as usize..(off + len) as usize], &[live_pages[1][1337]]);
+            }
+            ref other => panic!("expected page 1 changed at 1337, got {other:?}"),
+        }
+        assert!(items[2].res.is_none());
+        match items[3].res {
+            Some(Ok(Some((rel, off, len)))) => {
+                assert_eq!(rel, 0);
+                assert_eq!(len, 4096);
+                assert_eq!(&out_data[off as usize..(off + len) as usize], live_pages[3].as_slice());
+            }
+            ref other => panic!("expected page 3 full diff, got {other:?}"),
+        }
+        match items[4].res {
+            Some(Ok(Some((rel, off, len)))) => {
+                assert_eq!(rel, 5);
+                assert_eq!(len, 1);
+                assert_eq!(&out_data[off as usize..(off + len) as usize], &[live_pages[4][5]]);
+            }
+            ref other => panic!("expected sub-32B slice changed at 5, got {other:?}"),
+        }
+        assert!(matches!(items[5].res, Some(Err(HostMemoryError::PhysicalRangeOverflow { .. }))));
+        assert_eq!(items[1].shadow, live_pages[1].as_slice());
+        assert_eq!(items[3].shadow, live_pages[3].as_slice());
+        assert_eq!(items[4].shadow, &live_pages[4][..19]);
         Ok(())
     }
 }

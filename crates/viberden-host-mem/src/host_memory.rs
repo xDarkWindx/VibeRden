@@ -8339,6 +8339,35 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
             .diff_physical_into_shadow_packed(paddr, shadow, scratch_tail, out_data)
     }
 
+    /// Batched zero-allocation physical page diff hoisting `atomic_slice` lookup, AVX2 dispatch,
+    /// and `vzeroupper` boundaries out of the per-page loop (see
+    /// [`DeviceMemory::diff_physical_into_shadow_packed_batch`]).
+    #[inline]
+    pub fn diff_physical_into_shadow_packed_batch<I, FPeek, FGet, FSet>(
+        &self,
+        items: &mut [I],
+        scratch_tail: &mut [u8; 4096],
+        out_data: &mut Vec<u8>,
+        peek_prefetch: FPeek,
+        get_pending: FGet,
+        set_outcome: FSet,
+    ) where
+        FPeek: FnMut(&I) -> Option<(GuestPAddr, &[u8])>,
+        FGet: FnMut(&mut I) -> Option<(GuestPAddr, &mut [u8])>,
+        FSet: FnMut(&mut I, Result<Option<(usize, u32, u32)>, HostMemoryError>),
+    {
+        self.host
+            .device_memory
+            .diff_physical_into_shadow_packed_batch(
+                items,
+                scratch_tail,
+                out_data,
+                peek_prefetch,
+                get_pending,
+                set_outcome,
+            );
+    }
+
     /// Direct-physical GPU inline write with optional `CbEqualSkip` (see
     /// [`HostMemory::try_write_physical_gpu_inline`]).
     pub fn try_write_physical_gpu_inline<F: FnMut() -> bool>(

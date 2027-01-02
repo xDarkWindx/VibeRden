@@ -46,10 +46,10 @@ const UNIFORM_KEEP_WAYS: usize = 4;
 pub(super) const PIPE_SET0_MAX_WHOLE_UBOS: usize = 4;
 pub(super) const PIPE_SET0_MAX_SSBOS: usize = 8;
 pub(super) const PIPE_SET0_MAX_IMGS: usize = 8;
-const PIPE_SET0_CACHE_SLOTS: usize = 1024;
+const PIPE_SET0_CACHE_SLOTS: usize = 256;
 const PIPE_SET0_CACHE_MASK: usize = PIPE_SET0_CACHE_SLOTS - 1;
 const PIPE_SET0_CACHE_WAYS: usize = 4;
-const FAST_SET0_L0_SLOTS: usize = 1024;
+const FAST_SET0_L0_SLOTS: usize = 512;
 const FAST_SET0_L0_MASK: usize = FAST_SET0_L0_SLOTS - 1;
 const DESC_FAST_L1_SLOTS: usize = 16_384;
 const DESC_FAST_L1_MASK: usize = DESC_FAST_L1_SLOTS - 1;
@@ -249,46 +249,66 @@ fn note_ubo_reuses(ring: &mut UboRingBuffer, min_dyn: u64, min_static: u64) {
     }
 }
 
-/// 4-way per-layout fast descriptor-set cache entry inside [`DescPrepScratch`] for dynamic-UBO
-/// pipelines with `<= 4` `whole_buffer` UBOs, `<= 8` resident SSBOs, and `<= 8` sampled textures
-/// (avoids constructing `DescriptorBufferInfo`/`DescriptorImageInfo`, `DescSetCache::hash_infos`,
-/// and hash lookups).
+/// Hot metadata header (72 B, ~1 cache line) for the 4-way per-layout fast descriptor-set cache
+/// inside [`DescPrepScratch`]. Kept in SoA layout separate from [`PipeSet0ColdKeys`] so fast
+/// generation hits never touch the 512 B SSBO/image key arrays and MRU rotation never memcpys
+/// cold keys (256 × 4 × 72 B = 72 KiB fits comfortably inside L2 alongside `fast_set0_l0`).
 #[derive(Clone, Copy)]
-struct PipeSet0CacheEntry {
+struct PipeSet0HotEntry {
     set_layout_raw: u64,
     clear_gen: u64,
     ring_buf_raw: u64,
     tex_gen: u64,
     ssbo_gen: u64,
+    set: vk::DescriptorSet,
+    whole_ubo_ranges: [u32; PIPE_SET0_MAX_WHOLE_UBOS],
     whole_ubo_len: u8,
     ssbo_len: u8,
     img_len: u8,
-    whole_ubo_ranges: [u32; PIPE_SET0_MAX_WHOLE_UBOS],
-    ssbo_keys: [BufferKey; PIPE_SET0_MAX_SSBOS],
-    img_keys: [ImageKey; PIPE_SET0_MAX_IMGS],
-    set: vk::DescriptorSet,
+    cold_idx: u8,
 }
 
-impl PipeSet0CacheEntry {
+impl PipeSet0HotEntry {
+    const fn empty(cold_idx: u8) -> Self {
+        Self {
+            set_layout_raw: 0,
+            clear_gen: 0,
+            ring_buf_raw: 0,
+            tex_gen: 0,
+            ssbo_gen: 0,
+            set: vk::DescriptorSet::null(),
+            whole_ubo_ranges: [0; PIPE_SET0_MAX_WHOLE_UBOS],
+            whole_ubo_len: 0,
+            ssbo_len: 0,
+            img_len: 0,
+            cold_idx,
+        }
+    }
+
+    const EMPTY_WAYS: [Self; PIPE_SET0_CACHE_WAYS] = [
+        Self::empty(0),
+        Self::empty(1),
+        Self::empty(2),
+        Self::empty(3),
+    ];
+}
+
+#[derive(Clone, Copy)]
+struct PipeSet0ColdKeys {
+    ssbo_keys: [BufferKey; PIPE_SET0_MAX_SSBOS],
+    img_keys: [ImageKey; PIPE_SET0_MAX_IMGS],
+}
+
+impl PipeSet0ColdKeys {
     const EMPTY: Self = Self {
-        set_layout_raw: 0,
-        clear_gen: 0,
-        ring_buf_raw: 0,
-        tex_gen: 0,
-        ssbo_gen: 0,
-        whole_ubo_len: 0,
-        ssbo_len: 0,
-        img_len: 0,
-        whole_ubo_ranges: [0; PIPE_SET0_MAX_WHOLE_UBOS],
         ssbo_keys: [(0, 0, 0, 0); PIPE_SET0_MAX_SSBOS],
         img_keys: [(0, 0, 0, 0); PIPE_SET0_MAX_IMGS],
-        set: vk::DescriptorSet::null(),
     };
 }
 
 #[inline]
 const fn pipe_set0_slot(layout_raw: u64) -> usize {
-    ((layout_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize) & PIPE_SET0_CACHE_MASK
+    ((layout_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize) & PIPE_SET0_CACHE_MASK
 }
 
 #[derive(Clone, Copy)]
@@ -340,7 +360,8 @@ pub(super) struct DescPrepScratch {
     pub(super) texel_bufs: Vec<(u32, vk::BufferView)>,
     pub(super) dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
     fast_set0_l0: Box<[LastFastSet0Ubos]>,
-    pipe_set0_cache: Box<[[PipeSet0CacheEntry; PIPE_SET0_CACHE_WAYS]]>,
+    pipe_set0_hot: Box<[[PipeSet0HotEntry; PIPE_SET0_CACHE_WAYS]]>,
+    pipe_set0_cold: Box<[[PipeSet0ColdKeys; PIPE_SET0_CACHE_WAYS]]>,
 }
 
 impl Default for DescPrepScratch {
@@ -352,8 +373,10 @@ impl Default for DescPrepScratch {
             texel_bufs: Vec::new(),
             dyn_offsets: [0; MAX_DYNAMIC_UBOS],
             fast_set0_l0: vec![LastFastSet0Ubos::EMPTY; FAST_SET0_L0_SLOTS].into_boxed_slice(),
-            pipe_set0_cache: vec![
-                [PipeSet0CacheEntry::EMPTY; PIPE_SET0_CACHE_WAYS];
+            pipe_set0_hot: vec![PipeSet0HotEntry::EMPTY_WAYS; PIPE_SET0_CACHE_SLOTS]
+                .into_boxed_slice(),
+            pipe_set0_cold: vec![
+                [PipeSet0ColdKeys::EMPTY; PIPE_SET0_CACHE_WAYS];
                 PIPE_SET0_CACHE_SLOTS
             ]
             .into_boxed_slice(),
@@ -363,10 +386,11 @@ impl Default for DescPrepScratch {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "inserts a validated persistent set-0 handle into the 4-way per-layout MRU cache"
+    reason = "inserts a validated persistent set-0 handle into the 4-way per-layout SoA MRU cache"
 )]
 fn put_pipe_set0_cache(
-    cache: &mut [[PipeSet0CacheEntry; PIPE_SET0_CACHE_WAYS]],
+    hot_cache: &mut [[PipeSet0HotEntry; PIPE_SET0_CACHE_WAYS]],
+    cold_cache: &mut [[PipeSet0ColdKeys; PIPE_SET0_CACHE_WAYS]],
     pipe: &Maxwell3dVkPipeline,
     clear_gen: u64,
     ring_raw: u64,
@@ -401,30 +425,11 @@ fn put_pipe_set0_cache(
     }
     let layout_raw = vk::Handle::as_raw(pipe.descriptor_set_layout);
     let slot_idx = pipe_set0_slot(layout_raw);
-    let Some(ways) = cache.get_mut(slot_idx) else {
+    let (Some(ways), Some(cold_ways)) = (hot_cache.get_mut(slot_idx), cold_cache.get_mut(slot_idx))
+    else {
         return;
     };
-    let mut entry = PipeSet0CacheEntry {
-        set_layout_raw: layout_raw,
-        clear_gen,
-        ring_buf_raw: ring_raw,
-        tex_gen,
-        ssbo_gen,
-        whole_ubo_len: whole_ubo_len as u8,
-        ssbo_len: ssbo_infos.len() as u8,
-        img_len: image_infos.len() as u8,
-        whole_ubo_ranges,
-        ssbo_keys: [(0, 0, 0, 0); PIPE_SET0_MAX_SSBOS],
-        img_keys: [(0, 0, 0, 0); PIPE_SET0_MAX_IMGS],
-        set,
-    };
-    for (k, info) in entry.ssbo_keys.iter_mut().zip(ssbo_infos.iter()) {
-        *k = buffer_key(info);
-    }
-    for (k, info) in entry.img_keys.iter_mut().zip(image_infos.iter()) {
-        *k = image_key(info);
-    }
-    // Replace matching set or stale slot if present, then place at way 0 (MRU).
+    // Replace matching set or stale slot if present, reusing its fixed cold-key slot in place.
     let mut victim = PIPE_SET0_CACHE_WAYS - 1;
     for (i, w) in ways.iter().enumerate() {
         if w.set == set || w.set == vk::DescriptorSet::null() || w.clear_gen != clear_gen {
@@ -432,6 +437,28 @@ fn put_pipe_set0_cache(
             break;
         }
     }
+    let cold_idx = ways[victim].cold_idx;
+    if let Some(cold) = cold_ways.get_mut(usize::from(cold_idx)) {
+        for (k, info) in cold.ssbo_keys.iter_mut().zip(ssbo_infos.iter()) {
+            *k = buffer_key(info);
+        }
+        for (k, info) in cold.img_keys.iter_mut().zip(image_infos.iter()) {
+            *k = image_key(info);
+        }
+    }
+    let entry = PipeSet0HotEntry {
+        set_layout_raw: layout_raw,
+        clear_gen,
+        ring_buf_raw: ring_raw,
+        tex_gen,
+        ssbo_gen,
+        set,
+        whole_ubo_ranges,
+        whole_ubo_len: whole_ubo_len as u8,
+        ssbo_len: ssbo_infos.len() as u8,
+        img_len: image_infos.len() as u8,
+        cold_idx,
+    };
     if victim > 0 {
         ways[..=victim].rotate_right(1);
     }
@@ -2751,7 +2778,7 @@ pub(super) fn prepare_descriptors(
                 }
                 let layout_raw = vk::Handle::as_raw(pipe.descriptor_set_layout);
                 let slot_idx = pipe_set0_slot(layout_raw);
-                if whole_ok && let Some(ways) = prep_scratch.pipe_set0_cache.get_mut(slot_idx) {
+                if whole_ok && let Some(ways) = prep_scratch.pipe_set0_hot.get_mut(slot_idx) {
                     let n_ssbos = pipe.ssbo_bindings.len();
                     let n_imgs = pipe.tex2d_bindings.len();
                     let cur_tex_gen = bound_textures.mut_gen();
@@ -2784,7 +2811,9 @@ pub(super) fn prepare_descriptors(
                         if w > 0 {
                             ways[..=w].rotate_right(1);
                         }
-                    } else if meta_mask != 0 {
+                    } else if meta_mask != 0
+                        && let Some(cold_ways) = prep_scratch.pipe_set0_cold.get(slot_idx)
+                    {
                         let mut cur_img_keys = [(0u32, 0u64, 0u64, 0i32); PIPE_SET0_MAX_IMGS];
                         let mut imgs_resolved = n_imgs == 0;
                         let mut imgs_valid = true;
@@ -2798,6 +2827,7 @@ pub(super) fn prepare_descriptors(
                                 continue;
                             }
                             let entry = &mut ways[w];
+                            let cold = &cold_ways[usize::from(entry.cold_idx)];
                             let tex_ok = if n_imgs == 0 || entry.tex_gen == cur_tex_gen {
                                 true
                             } else {
@@ -2825,7 +2855,7 @@ pub(super) fn prepare_descriptors(
                                 if !imgs_valid {
                                     break;
                                 }
-                                let eq = entry.img_keys[..n_imgs] == cur_img_keys[..n_imgs];
+                                let eq = cold.img_keys[..n_imgs] == cur_img_keys[..n_imgs];
                                 if eq {
                                     entry.tex_gen = cur_tex_gen;
                                 }
@@ -2871,7 +2901,7 @@ pub(super) fn prepare_descriptors(
                                 if !ssbos_valid {
                                     break;
                                 }
-                                let eq = entry.ssbo_keys[..n_ssbos] == cur_ssbo_keys[..n_ssbos];
+                                let eq = cold.ssbo_keys[..n_ssbos] == cur_ssbo_keys[..n_ssbos];
                                 if eq && cur_ssbo_gen != 0 {
                                     entry.ssbo_gen = cur_ssbo_gen;
                                 }
@@ -2899,9 +2929,9 @@ pub(super) fn prepare_descriptors(
             let cache_gen = cache.clear_gen();
             let ring_head = ring.head_abs();
             let static_head = ring.static_head_abs();
-            // Direct-mapped 1024-slot L0 UBO shortcut indexed by `set_raw` (~240 KiB in L2/L3):
+            // Direct-mapped 512-slot L0 UBO shortcut indexed by `set_raw` (~155 KiB in L2):
             // O(1) 1-slot check avoiding `UniformKeepCache` probes across alternating materials.
-            let l0_idx = usize::try_from(set_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54)
+            let l0_idx = usize::try_from(set_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55)
                 .unwrap_or(0)
                 & FAST_SET0_L0_MASK;
             let mut l0_partial_ok = false;
@@ -3940,7 +3970,8 @@ pub(super) fn prepare_descriptors(
                                 0
                             };
                             put_pipe_set0_cache(
-                                &mut prep_scratch.pipe_set0_cache,
+                                &mut prep_scratch.pipe_set0_hot,
+                                &mut prep_scratch.pipe_set0_cold,
                                 pipe,
                                 cache.clear_gen(),
                                 ring_raw,
@@ -4022,7 +4053,8 @@ pub(super) fn prepare_descriptors(
                             0
                         };
                         put_pipe_set0_cache(
-                            &mut prep_scratch.pipe_set0_cache,
+                            &mut prep_scratch.pipe_set0_hot,
+                            &mut prep_scratch.pipe_set0_cold,
                             pipe,
                             cache.clear_gen(),
                             ring_raw,

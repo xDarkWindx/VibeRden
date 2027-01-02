@@ -300,7 +300,7 @@ pub(super) enum CachedTicSlot {
         footprint: Option<u64>,
         phys_ranges: Option<PhysRangeList>,
         first_phys: Option<u64>,
-        fast_static: Option<Box<CachedStaticTexFast>>,
+        fast_static: [Option<Box<CachedStaticTexFast>>; 2],
         fast_resident: Option<Box<CachedResidentTexFast>>,
     },
 }
@@ -1272,7 +1272,7 @@ impl DescriptorPoolCache {
                                 footprint,
                                 phys_ranges: None,
                                 first_phys: None,
-                                fast_static: None,
+                                fast_static: [None, None],
                                 fast_resident: None,
                             }
                         }

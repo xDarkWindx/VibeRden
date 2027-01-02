@@ -1122,82 +1122,108 @@ pub(super) fn fetch_maxwell_textures_2d_into(
                         && !tex.query_only
                         && tic.res_min_mip_level == 0
                         && let Some(cur_evict_gen) = cur_evict_gen
-                        && let Some(fs) = fast_static.as_mut()
                     {
-                        let epochs_ok = fast_static_evict_ok(
-                            &mut fs.eviction_gen,
-                            cur_evict_gen,
-                            fs.template.content_id,
-                            cache.as_deref(),
-                        ) && ((fs.armed_invalidation_epoch.is_some()
-                            && cur_armed_fs == fs.armed_invalidation_epoch)
-                            || fs.region_epochs.is_valid(bus)
-                            || (!fs.page_stamps.is_empty() && {
-                                let ws = WritesSeen::now(bus);
-                                let fresh_armed = bus.armed_invalidation_epoch();
-                                let valid = bus.validate_gpu_page_epochs(&fs.page_stamps);
-                                if valid {
-                                    fs.region_epochs.follow(ws, bus);
-                                    fs.armed_invalidation_epoch = fresh_armed;
-                                    cur_armed_fs = fresh_armed;
-                                    stage_writes_seen = ws;
+                        let matched_way = if fast_static[0]
+                            .as_ref()
+                            .is_some_and(|fs| fs.target == tex.target)
+                        {
+                            Some(0usize)
+                        } else if fast_static[1]
+                            .as_ref()
+                            .is_some_and(|fs| fs.target == tex.target)
+                        {
+                            Some(1usize)
+                        } else {
+                            None
+                        };
+                        if let Some(way) = matched_way
+                            && let Some(fs) = fast_static[way].as_mut()
+                        {
+                            let epochs_ok = fast_static_evict_ok(
+                                &mut fs.eviction_gen,
+                                cur_evict_gen,
+                                fs.template.content_id,
+                                cache.as_deref(),
+                            ) && ((fs.armed_invalidation_epoch.is_some()
+                                && cur_armed_fs == fs.armed_invalidation_epoch)
+                                || fs.region_epochs.is_valid(bus)
+                                || (!fs.page_stamps.is_empty() && {
+                                    let ws = WritesSeen::now(bus);
+                                    let fresh_armed = bus.armed_invalidation_epoch();
+                                    let valid = bus.validate_gpu_page_epochs(&fs.page_stamps);
+                                    if valid {
+                                        fs.region_epochs.follow(ws, bus);
+                                        fs.armed_invalidation_epoch = fresh_armed;
+                                        cur_armed_fs = fresh_armed;
+                                        stage_writes_seen = ws;
+                                    }
+                                    valid
+                                }));
+                            if !epochs_ok {
+                                if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
+                                    p.fast_stat_miss_epochs.fetch_add(1, Ordering::Relaxed);
                                 }
-                                valid
-                            }));
-                        if !epochs_ok {
-                            if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
-                                p.fast_stat_miss_epochs.fetch_add(1, Ordering::Relaxed);
-                            }
-                            *fast_static = None;
-                        } else if fs.target == tex.target
-                            && !(ep.may_overlap_dirty_va(tic.address.get(), footprint.unwrap_or(0))
+                                fast_static[way] = None;
+                                if way == 0 && fast_static[1].is_some() {
+                                    fast_static[0] = fast_static[1].take();
+                                }
+                            } else if !(ep
+                                .may_overlap_dirty_va(tic.address.get(), footprint.unwrap_or(0))
                                 && dirty_ssbos_ref
                                     .overlaps_exact_va(tic.address.get(), footprint.unwrap_or(0)))
-                        {
-                            let (fp_ok, dirty_ok) = if let (Some(rctx), Some((cur_dirty_gen, dirty_count))) =
-                                (resident_ctx.as_deref(), resident_dirty_snap)
                             {
-                                fast_static_fp_dirty_ok(
-                                    fs,
-                                    *first_phys,
-                                    phys_ranges.as_deref(),
-                                    rctx.topology_epoch,
-                                    rctx.surfaces.list().is_empty(),
-                                    |fp| rctx.surfaces.starting_at(fp).next().is_none(),
-                                    cur_dirty_gen,
-                                    dirty_count,
-                                    |pr| rctx.land_handle.overlaps_dirty_phys_ranges(pr),
-                                )
-                            } else {
-                                (true, true)
-                            };
-                            if fp_ok && dirty_ok {
-                                if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
-                                    p.fast_stat_hits.fetch_add(1, Ordering::Relaxed);
-                                }
-                                if let Some(we) = out_watched_epochs.as_deref_mut() {
-                                    if we.all_regions_ok
-                                        && !fs.region_epochs.append_unique_regions(we.regions)
-                                    {
-                                        we.all_regions_ok = false;
-                                    }
-                                    we.push_tex_pages(&fs.page_stamps);
-                                }
-                                let mut d = fs.template.clone();
-                                d.stage = stage;
-                                d.slot = slot;
-                                d.sampler = sampler;
-                                out.push(d);
-                                continue;
-                            } else if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
-                                if fp_ok {
-                                    p.fast_stat_miss_dirty.fetch_add(1, Ordering::Relaxed);
+                                let (fp_ok, dirty_ok) = if let (
+                                    Some(rctx),
+                                    Some((cur_dirty_gen, dirty_count)),
+                                ) = (resident_ctx.as_deref(), resident_dirty_snap)
+                                {
+                                    fast_static_fp_dirty_ok(
+                                        fs,
+                                        *first_phys,
+                                        phys_ranges.as_deref(),
+                                        rctx.topology_epoch,
+                                        rctx.surfaces.list().is_empty(),
+                                        |fp| rctx.surfaces.starting_at(fp).next().is_none(),
+                                        cur_dirty_gen,
+                                        dirty_count,
+                                        |pr| rctx.land_handle.overlaps_dirty_phys_ranges(pr),
+                                    )
                                 } else {
-                                    p.fast_stat_miss_fp.fetch_add(1, Ordering::Relaxed);
+                                    (true, true)
+                                };
+                                if fp_ok && dirty_ok {
+                                    if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
+                                        p.fast_stat_hits.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if let Some(we) = out_watched_epochs.as_deref_mut() {
+                                        if we.all_regions_ok
+                                            && !fs.region_epochs.append_unique_regions(we.regions)
+                                        {
+                                            we.all_regions_ok = false;
+                                        }
+                                        we.push_tex_pages(&fs.page_stamps);
+                                    }
+                                    let mut d = fs.template.clone();
+                                    d.stage = stage;
+                                    d.slot = slot;
+                                    d.sampler = sampler;
+                                    if way == 1 {
+                                        fast_static.swap(0, 1);
+                                    }
+                                    out.push(d);
+                                    continue;
+                                } else if let Some(p) =
+                                    resident_ctx.as_deref().and_then(|r| r.perf)
+                                {
+                                    if fp_ok {
+                                        p.fast_stat_miss_dirty.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        p.fast_stat_miss_fp.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
+                            } else if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
+                                p.fast_stat_miss_ssbo.fetch_add(1, Ordering::Relaxed);
                             }
-                        } else if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
-                            p.fast_stat_miss_ssbo.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     let pre_words = *header_words;
@@ -1258,7 +1284,7 @@ pub(super) fn fetch_maxwell_textures_2d_into(
                                     });
                                 let mut template = decoded.clone();
                                 template.pixels = Texels::none();
-                                *fast_static = Some(Box::new(CachedStaticTexFast {
+                                let entry = Box::new(CachedStaticTexFast {
                                     target: tex.target,
                                     eviction_gen: c.eviction_gen,
                                     verified_no_dirty_gen,
@@ -1269,7 +1295,22 @@ pub(super) fn fetch_maxwell_textures_2d_into(
                                     region_epochs,
                                     page_stamps,
                                     template,
-                                }));
+                                });
+                                if fast_static[0]
+                                    .as_ref()
+                                    .is_some_and(|f| f.target == tex.target)
+                                {
+                                    fast_static[0] = Some(entry);
+                                } else if fast_static[1]
+                                    .as_ref()
+                                    .is_some_and(|f| f.target == tex.target)
+                                {
+                                    fast_static[1] = Some(entry);
+                                    fast_static.swap(0, 1);
+                                } else {
+                                    fast_static[1] = fast_static[0].take();
+                                    fast_static[0] = Some(entry);
+                                }
                             }
                         }
                         out.push(decoded);

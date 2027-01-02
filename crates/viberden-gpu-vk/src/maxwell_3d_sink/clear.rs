@@ -1233,13 +1233,33 @@ impl ImageStage {
         let color_rows = color_req.as_ref().map(|c| c.key.rows());
         let zeta_rows = zeta_req.as_ref().map(|z| z.key.rows());
 
-        let surfaces = self.mirror.surfaces(&snapshots);
-        let color_already_dirty = color_req
-            .as_ref()
-            .is_none_or(|c| surfaces.get(&c.key).is_some_and(|s| s.dirty_on_gpu));
-        let zeta_already_dirty = zeta_req
-            .as_ref()
-            .is_none_or(|z| surfaces.get(&z.key).is_some_and(|s| s.dirty_on_gpu));
+        let (color_already_dirty, zeta_already_dirty, color_re_mark, zeta_re_mark) = {
+            let surfaces = self.mirror.surfaces(&snapshots);
+            let has_copied = !self.drawn_for_cpu.copied.is_empty();
+            let color_snap = color_req.as_ref().and_then(|c| surfaces.get(&c.key));
+            let zeta_snap = zeta_req.as_ref().and_then(|z| surfaces.get(&z.key));
+            let color_dirty = color_req.is_none() || color_snap.is_some_and(|s| s.dirty_on_gpu);
+            let zeta_dirty = zeta_req.is_none() || zeta_snap.is_some_and(|s| s.dirty_on_gpu);
+            let color_rm = if has_copied
+                && let Some(s) = color_snap
+                && s.dirty_on_gpu
+                && self.drawn_for_cpu.copied.contains(&s.image_id)
+            {
+                Some((s.image_id, s.key.rows()))
+            } else {
+                None
+            };
+            let zeta_rm = if has_copied
+                && let Some(s) = zeta_snap
+                && s.dirty_on_gpu
+                && self.drawn_for_cpu.copied.contains(&s.image_id)
+            {
+                Some((s.image_id, s.key.rows()))
+            } else {
+                None
+            };
+            (color_dirty, zeta_dirty, color_rm, zeta_rm)
+        };
         if !self.partial_clean_watches.is_empty() {
             if let Some(c) = color_req.as_ref() {
                 self.partial_clean_watches.remove(&c.key);
@@ -1248,20 +1268,19 @@ impl ImageStage {
                 self.partial_clean_watches.remove(&z.key);
             }
         }
-        let t_mw = self.perf.start_timer();
-        if let Err(err) = self.mark_written_again(
-            color_req
-                .iter()
-                .map(|color| &color.key)
-                .chain(zeta_req.iter().map(|zeta| &zeta.key)),
-            &snapshots,
-            &mut work_seqs,
-            bus,
-        ) {
-            let _ = self.flush_deferred_clear_trims(bus);
-            return Err(err);
+        if color_re_mark.is_some() || zeta_re_mark.is_some() {
+            let t_mw = self.perf.start_timer();
+            for (image_id, phys_ranges) in color_re_mark.into_iter().chain(zeta_re_mark) {
+                let res = work_seqs
+                    .next()
+                    .and_then(|ws| self.advance_written(image_id, &phys_ranges, ws, bus));
+                if let Err(err) = res {
+                    let _ = self.flush_deferred_clear_trims(bus);
+                    return Err(err);
+                }
+            }
+            Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_MARK_NS, t_mw);
         }
-        Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_MARK_NS, t_mw);
         if !force_flush
             && color_already_dirty
             && zeta_already_dirty

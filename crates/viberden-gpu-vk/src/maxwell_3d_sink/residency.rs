@@ -278,7 +278,7 @@ impl ImageStage {
                 self.pre_land_clean_keys.clear();
             }
             self.pre_land_under_budget = rem_count < high_count && rem_bytes < budget.expected;
-            if self.pre_land_clean_keys.len() >= 512 {
+            if self.pre_land_clean_keys.len() >= 2048 {
                 self.pre_land_clean_keys.clear();
             }
             let now = self.mirror.changes().now();

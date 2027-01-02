@@ -361,6 +361,30 @@ impl ImageStage {
         self.drawn_for_cpu.drawn.retain(|&(id, ..)| id != image_id);
     }
 
+    /// Advances `work_seq` on an already GPU-dirty resident surface without bumping write epochs
+    /// when its pages are still `NoAccess`, keeping CPU-copy invalidation and dirty-SSBO overlap
+    /// tracking intact.
+    pub(super) fn advance_written(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        bus.advance_gpu_image_producer_work_seq(image_id, phys_ranges, work_seq)?;
+        if self.dirty_ssbos.count() > 0 && self.dirty_ssbos.overlaps_phys(phys_ranges) {
+            if self.perf.timing_enabled() {
+                self.perf
+                    .d2i_img_on_dirty_ssbo_rt
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.dirty_ssbo_surface_overlap_gen
+                .fetch_add(1, Ordering::Release);
+        }
+        self.note_written(image_id, phys_ranges, work_seq);
+        Ok(())
+    }
+
     /// Tells the ledger of a new write to those of `keys` that have a copy, among `surfaces`, which
     /// may be newer than the mirror.
     pub(super) fn mark_written_again<'k>(
@@ -397,12 +421,12 @@ impl ImageStage {
         for slot in stack.iter_mut().take(stack_len) {
             if let Some((image_id, phys_ranges)) = slot.take() {
                 let work_seq = work_seqs.next()?;
-                self.mark_written(image_id, &phys_ranges, work_seq, bus)?;
+                self.advance_written(image_id, &phys_ranges, work_seq, bus)?;
             }
         }
         for (image_id, phys_ranges) in overflow {
             let work_seq = work_seqs.next()?;
-            self.mark_written(image_id, &phys_ranges, work_seq, bus)?;
+            self.advance_written(image_id, &phys_ranges, work_seq, bus)?;
         }
         Ok(())
     }

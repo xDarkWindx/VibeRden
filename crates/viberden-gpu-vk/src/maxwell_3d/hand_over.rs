@@ -787,6 +787,9 @@ impl Maxwell3dVkSession {
         reason = "allocates real leftover VkImage, runs clipped unpack from origins, and releases refs"
     )]
     pub(super) fn materialize_deferred_leftover_by_id(&mut self, image_id: u64) -> Res<()> {
+        if !self.pending_surface_clears.is_empty() {
+            self.flush_all_pending_surface_clears()?;
+        }
         let Some((key, base_format, supports_storage, owned_rows)) = self
             .resident_surfaces
             .find_by_image_id(image_id)
@@ -990,6 +993,9 @@ impl Maxwell3dVkSession {
         &mut self,
         req: &TrimAndCreateSurfaceReq,
     ) -> Res<()> {
+        if !self.pending_surface_clears.is_empty() {
+            self.flush_all_pending_surface_clears()?;
+        }
         let mut retired = Vec::with_capacity(req.removed_source_ids.len());
         for &source_id in &req.removed_source_ids {
             let Some(entry) = self.resident_surfaces.take_out_by_image_id(source_id) else {
@@ -1054,6 +1060,9 @@ impl Maxwell3dVkSession {
         reason = "orchestrates deferred leftover propagation, direct image copy, and clipped target fill"
     )]
     pub(crate) fn resident_hand_over(&mut self, req: &HandOverReq) -> Res<()> {
+        if !self.pending_surface_clears.is_empty() {
+            self.flush_all_pending_surface_clears()?;
+        }
         self.hand_over_seq = self.hand_over_seq.saturating_add(1);
         let mut transient = DrawTransient::empty();
         // Validate any deferred-leftover source expansion up front; if `plan_clipped` rejects

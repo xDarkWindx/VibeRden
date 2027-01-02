@@ -2,7 +2,7 @@
 
 use std::ops::BitOr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 use ash::vk::{
@@ -28,7 +28,10 @@ use super::surface_pool::SurfaceImageShape;
 use super::target_io::{
     decode_f32_le_to_u24_le, encode_u24_le_to_f32_le, record_depth_fallback_if_emulated,
 };
-use super::{COLOR_LAYERS, Maxwell3dVkSession, Res, finished_err};
+use super::{
+    COLOR_LAYERS, Maxwell3dVkSession, PendingSurfaceClear, PendingSurfaceClearKind, Res,
+    finished_err,
+};
 use crate::VkBackendError as E;
 use crate::maxwell_3d_state::{
     DEPTH_LAYERS, MaxwellDepthFormat, STENCIL_LAYERS, resolve_host_depth_vk_format,
@@ -70,7 +73,274 @@ impl ForgottenLeftovers {
     }
 }
 
+static DEFERRED_CLEARS_FUSED: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_CLEARS_FLUSHED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns global `[fused_into_load_op_clear, flushed_standalone]` deferred clear counts.
+#[must_use]
+pub fn global_deferred_clear_diag() -> [u64; 2] {
+    [
+        DEFERRED_CLEARS_FUSED.load(Ordering::Relaxed),
+        DEFERRED_CLEARS_FLUSHED.load(Ordering::Relaxed),
+    ]
+}
+
+#[inline]
+pub(super) fn record_deferred_clear_fused(n: u64) {
+    if n > 0 {
+        DEFERRED_CLEARS_FUSED.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 impl Maxwell3dVkSession {
+    /// Queues or coalesces a deferred full-surface clear on `clear.handle`.
+    fn defer_or_coalesce_surface_clear(&mut self, clear: PendingSurfaceClear) {
+        for existing in &mut self.pending_surface_clears {
+            if existing.handle != clear.handle {
+                continue;
+            }
+            match (&mut existing.kind, clear.kind) {
+                (
+                    PendingSurfaceClearKind::Color {
+                        vk_format: ef,
+                        clear_color: ec,
+                    },
+                    PendingSurfaceClearKind::Color {
+                        vk_format: nf,
+                        clear_color: nc,
+                    },
+                ) => {
+                    *ef = nf;
+                    *ec = nc;
+                    return;
+                }
+                (
+                    PendingSurfaceClearKind::Zeta {
+                        clear_depth: ed,
+                        clear_stencil: es,
+                    },
+                    PendingSurfaceClearKind::Zeta {
+                        clear_depth: nd,
+                        clear_stencil: ns,
+                    },
+                ) => {
+                    if nd.is_some() {
+                        *ed = nd;
+                    }
+                    if ns.is_some() {
+                        *es = ns;
+                    }
+                    return;
+                }
+                _ => {
+                    existing.kind = clear.kind;
+                    return;
+                }
+            }
+        }
+        self.pending_surface_clears.push(clear);
+    }
+
+    /// Materializes every pending deferred surface clear into standalone dynamic rendering passes.
+    pub(super) fn flush_all_pending_surface_clears(&mut self) -> Res<()> {
+        if self.pending_surface_clears.is_empty() {
+            return Ok(());
+        }
+        let clears = std::mem::take(&mut self.pending_surface_clears);
+        self.flush_pending_surface_clear_list(clears)
+    }
+
+    /// Materializes pending deferred clears for the specified surface handles (leaving others queued).
+    pub(super) fn flush_pending_surface_clears_for_handles(
+        &mut self,
+        handles: &[ImageHandle],
+    ) -> Res<()> {
+        if self.pending_surface_clears.is_empty() || handles.is_empty() {
+            return Ok(());
+        }
+        let mut to_flush = Vec::new();
+        let mut remaining = Vec::with_capacity(self.pending_surface_clears.len());
+        for pc in std::mem::take(&mut self.pending_surface_clears) {
+            if handles.contains(&pc.handle) {
+                to_flush.push(pc);
+            } else {
+                remaining.push(pc);
+            }
+        }
+        self.pending_surface_clears = remaining;
+        if to_flush.is_empty() {
+            return Ok(());
+        }
+        self.flush_pending_surface_clear_list(to_flush)
+    }
+
+    /// Records standalone `LOAD_OP_CLEAR` passes for unconsumed deferred clears onto `pending_cb`.
+    pub(super) fn flush_pending_surface_clear_list(
+        &mut self,
+        clears: Vec<PendingSurfaceClear>,
+    ) -> Res<()> {
+        if clears.is_empty() {
+            return Ok(());
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            dev_handles(ctx)?.1.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+
+        for pc in clears {
+            let Some(entry) = self.resident_surfaces.get_mut_by_handle(pc.handle) else {
+                continue;
+            };
+            if entry.deferred_leftover {
+                continue;
+            }
+            let render_w = entry.key.width;
+            let render_h = entry.key.height;
+            let area = vk::Rect2D::default().extent(vk::Extent2D {
+                width: render_w,
+                height: render_h,
+            });
+            match pc.kind {
+                PendingSurfaceClearKind::Color {
+                    vk_format,
+                    clear_color,
+                } => {
+                    let view = entry.get_or_create_view(
+                        &dev,
+                        (
+                            vk_format,
+                            vk::ImageAspectFlags::COLOR,
+                            IDENTITY_SWIZZLE,
+                            vk::ImageViewType::TYPE_2D,
+                        ),
+                    )?;
+                    let clear_layout = if self.use_general_resident_layout {
+                        Lay::GENERAL
+                    } else {
+                        Lay::COLOR_ATTACHMENT_OPTIMAL
+                    };
+                    if entry.current_layout != clear_layout || !self.use_general_resident_layout {
+                        cmd_resident_surface_barrier(
+                            &dev,
+                            cb,
+                            entry.image,
+                            vk::ImageAspectFlags::COLOR,
+                            entry.current_layout,
+                            clear_layout,
+                        );
+                        entry.current_layout = clear_layout;
+                    }
+                    let att = [vk::RenderingAttachmentInfo::default()
+                        .image_view(view)
+                        .image_layout(clear_layout)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(vk::ClearValue { color: clear_color })];
+                    let info = vk::RenderingInfo::default()
+                        .render_area(area)
+                        .layer_count(1)
+                        .color_attachments(&att);
+                    // SAFETY: `dev` has `dynamicRendering` enabled and `view` is in `clear_layout`.
+                    unsafe {
+                        dev.cmd_begin_rendering(cb, &info);
+                        dev.cmd_end_rendering(cb);
+                    }
+                    if self.use_general_resident_layout {
+                        cmd_post_render_pass_general_barrier(&dev, cb);
+                    }
+                    DEFERRED_CLEARS_FLUSHED.fetch_add(1, Ordering::Relaxed);
+                }
+                PendingSurfaceClearKind::Zeta {
+                    clear_depth,
+                    clear_stencil,
+                } => {
+                    let aspect = if entry.base_format == vk::Format::D32_SFLOAT {
+                        vk::ImageAspectFlags::DEPTH
+                    } else {
+                        vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                    };
+                    let view = entry.get_or_create_view(
+                        &dev,
+                        (
+                            entry.base_format,
+                            aspect,
+                            IDENTITY_SWIZZLE,
+                            vk::ImageViewType::TYPE_2D,
+                        ),
+                    )?;
+                    let clear_layout = if self.use_general_resident_layout {
+                        Lay::GENERAL
+                    } else {
+                        Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    };
+                    if entry.current_layout != clear_layout || !self.use_general_resident_layout {
+                        cmd_resident_surface_barrier(
+                            &dev,
+                            cb,
+                            entry.image,
+                            aspect,
+                            entry.current_layout,
+                            clear_layout,
+                        );
+                        entry.current_layout = clear_layout;
+                    }
+                    let clear_val = vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: clear_depth.unwrap_or(1.0),
+                            stencil: u32::from(clear_stencil.unwrap_or(0)),
+                        },
+                    };
+                    let d_att = clear_depth.map(|_| {
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(view)
+                            .image_layout(clear_layout)
+                            .load_op(vk::AttachmentLoadOp::CLEAR)
+                            .store_op(vk::AttachmentStoreOp::STORE)
+                            .clear_value(clear_val)
+                    });
+                    let s_att = if clear_stencil.is_some()
+                        && aspect.contains(vk::ImageAspectFlags::STENCIL)
+                    {
+                        Some(
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(view)
+                                .image_layout(clear_layout)
+                                .load_op(vk::AttachmentLoadOp::CLEAR)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                                .clear_value(clear_val),
+                        )
+                    } else {
+                        None
+                    };
+                    if d_att.is_some() || s_att.is_some() {
+                        let mut info = vk::RenderingInfo::default()
+                            .render_area(area)
+                            .layer_count(1);
+                        if let Some(ref d) = d_att {
+                            info = info.depth_attachment(d);
+                        }
+                        if let Some(ref s) = s_att {
+                            info = info.stencil_attachment(s);
+                        }
+                        // SAFETY: `dev` has `dynamicRendering` enabled and `view` is in `clear_layout`.
+                        unsafe {
+                            dev.cmd_begin_rendering(cb, &info);
+                            dev.cmd_end_rendering(cb);
+                        }
+                        if self.use_general_resident_layout {
+                            cmd_post_render_pass_general_barrier(&dev, cb);
+                        }
+                        DEFERRED_CLEARS_FLUSHED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn resident_surface_snapshots(&mut self) -> SurfaceList {
         let rev = self.resident_surfaces.snapshot_revision();
         if let Some((cached_rev, ref cached)) = self.cached_surface_snapshots
@@ -611,7 +881,7 @@ impl Maxwell3dVkSession {
             protected_handles.push(h);
         }
         let color_info = if let Some(c) = color_req {
-            self.ensure_resident_color_entry_with_id(
+            let color_h = self.ensure_resident_color_entry_with_id(
                 None,
                 &c.key,
                 c.vk_format,
@@ -635,7 +905,14 @@ impl Maxwell3dVkSession {
             } else {
                 None
             };
-            Some((c.key.clone(), c.vk_format, vk_cc, staging_buf, c.clear_rect))
+            Some((
+                color_h,
+                c.key.clone(),
+                c.vk_format,
+                vk_cc,
+                staging_buf,
+                c.clear_rect,
+            ))
         } else {
             None
         };
@@ -652,7 +929,7 @@ impl Maxwell3dVkSession {
             let full_zeta_clear = z.clear_rect.is_none()
                 && z.clear_depth.is_some()
                 && (!guest_has_stencil || z.clear_stencil.is_some());
-            self.ensure_resident_zeta_entry_with_id(
+            let zeta_h = self.ensure_resident_zeta_entry_with_id(
                 None,
                 &z.key,
                 z.depth_format,
@@ -694,6 +971,7 @@ impl Maxwell3dVkSession {
                 None
             };
             Some((
+                zeta_h,
                 z.key.clone(),
                 z.clear_depth,
                 z.clear_stencil,
@@ -704,6 +982,86 @@ impl Maxwell3dVkSession {
         } else {
             None
         };
+
+        // Fast path: defer full-surface clears with no initial staging upload so the next render
+        // pass binding these attachments fuses them directly into `vk::AttachmentLoadOp::CLEAR`
+        // (eliminating standalone clear passes and post-pass GENERAL barriers).
+        let can_defer_clear = !force_flush
+            && self.can_defer_current_op(false, false, vk::DescriptorPool::null())
+            && color_info
+                .as_ref()
+                .is_none_or(|(h, _, _, _, stg, rect)| h.is_some() && stg.is_none() && rect.is_none())
+            && zeta_info.as_ref().is_none_or(|(h, _, _, _, d_b, s_b, rect)| {
+                h.is_some() && d_b.is_none() && s_b.is_none() && rect.is_none()
+            })
+            && (color_info.is_some() || zeta_info.is_some());
+        if can_defer_clear {
+            let color_h = color_info.as_ref().and_then(|(h, ..)| *h);
+            let zeta_h = zeta_info.as_ref().and_then(|(h, ..)| *h);
+            if self.active_render_pass.is_some() {
+                let touches_active = self.active_pass_fast.as_ref().is_none_or(|fk| {
+                    color_h.is_some_and(|h| fk.contains_handle(h))
+                        || zeta_h.is_some_and(|h| fk.contains_handle(h))
+                });
+                if touches_active && let Some(cb) = self.pending_cb {
+                    let dev = {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        dev_handles(ctx)?.1.clone()
+                    };
+                    self.end_active_render_pass(&dev, cb);
+                }
+            }
+            if let Some((Some(h), _, vk_fmt, vk_cc, _, _)) = color_info.as_ref() {
+                self.defer_or_coalesce_surface_clear(PendingSurfaceClear {
+                    handle: *h,
+                    kind: PendingSurfaceClearKind::Color {
+                        vk_format: *vk_fmt,
+                        clear_color: *vk_cc,
+                    },
+                });
+            }
+            if let Some((Some(h), _, clear_d, clear_s, _, _, _)) = zeta_info.as_ref() {
+                self.defer_or_coalesce_surface_clear(PendingSurfaceClear {
+                    handle: *h,
+                    kind: PendingSurfaceClearKind::Zeta {
+                        clear_depth: *clear_d,
+                        clear_stencil: *clear_s,
+                    },
+                });
+            }
+            if let Some(c) = color_req {
+                self.apply_coherence_with_rollback(&c.key, c.region_write_epoch, &c.page_stamps);
+            }
+            if let Some(z) = zeta_req {
+                self.apply_coherence_with_rollback(&z.key, z.region_write_epoch, &z.page_stamps);
+            }
+            self.pending_ops = self.pending_ops.saturating_add(1);
+            let color_id = if let Some(h) = color_h {
+                Some(self.resident_surfaces.note_drawn(h).ok_or_else(finished_err)?)
+            } else {
+                None
+            };
+            let zeta_id = if let Some(h) = zeta_h {
+                Some(self.resident_surfaces.note_drawn(h).ok_or_else(finished_err)?)
+            } else {
+                None
+            };
+            let dirty_count = self.resident_surfaces.dirty_count();
+            return Ok((color_id, zeta_id, dirty_count));
+        }
+
+        if !self.pending_surface_clears.is_empty() {
+            if force_flush {
+                self.flush_all_pending_surface_clears()?;
+            } else {
+                if let Some((Some(h), ..)) = color_info {
+                    self.flush_pending_surface_clears_for_handles(&[h])?;
+                }
+                if let Some((Some(h), ..)) = zeta_info {
+                    self.flush_pending_surface_clears_for_handles(&[h])?;
+                }
+            }
+        }
 
         let cb = self.acquire_batched_command_buffer()?;
         {
@@ -722,7 +1080,7 @@ impl Maxwell3dVkSession {
             let mut color_att_storage = None;
             let mut color_partial_clear = None;
 
-            if let Some((ref key, vk_fmt, vk_cc, staging_buf, rect)) = color_info {
+            if let Some((_, ref key, vk_fmt, vk_cc, staging_buf, rect)) = color_info {
                 render_w = key.width;
                 render_h = key.height;
                 let entry = self
@@ -814,7 +1172,7 @@ impl Maxwell3dVkSession {
             let mut stencil_att_storage = None;
             let mut ds_partial_clear = None;
 
-            if let Some((ref key, clear_d, clear_s, d_buf, s_buf, rect)) = zeta_info {
+            if let Some((_, ref key, clear_d, clear_s, d_buf, s_buf, rect)) = zeta_info {
                 if render_w == 0 {
                     render_w = key.width;
                     render_h = key.height;
@@ -1055,14 +1413,14 @@ impl Maxwell3dVkSession {
             }
         }
 
-        let color_id = if let Some((ref key, _, _, _, _)) = color_info {
+        let color_id = if let Some((_, ref key, _, _, _, _)) = color_info {
             let handle = self.resident_surfaces.handle_for_key(key);
             let written = handle.and_then(|handle| self.resident_surfaces.note_drawn(handle));
             Some(written.ok_or_else(finished_err)?)
         } else {
             None
         };
-        let zeta_id = if let Some((ref key, _, _, _, _, _)) = zeta_info {
+        let zeta_id = if let Some((_, ref key, _, _, _, _, _)) = zeta_info {
             let handle = self.resident_surfaces.handle_for_key(key);
             let written = handle.and_then(|handle| self.resident_surfaces.note_drawn(handle));
             Some(written.ok_or_else(finished_err)?)
@@ -1197,6 +1555,9 @@ impl Maxwell3dVkSession {
             stencil_slice: Option<(u64, u64)>,
         }
 
+        if !self.pending_surface_clears.is_empty() {
+            self.flush_all_pending_surface_clears()?;
+        }
         let mut results: Vec<Option<ResidentSurfaceReadbackBytes>> = vec![None; image_ids.len()];
         let mut jobs: Vec<GpuReadbackJob> = Vec::with_capacity(image_ids.len());
         let mut staging_cursor: u64 = 0;

@@ -645,6 +645,10 @@ impl Maxwell3dVkSession {
         if retired.is_empty() {
             return Ok(());
         }
+        if !self.pending_surface_clears.is_empty() {
+            self.pending_surface_clears
+                .retain(|pc| !retired.iter().any(|r| r.handle == Some(pc.handle)));
+        }
         let mut real_retired = Vec::with_capacity(retired.len());
         for entry in retired {
             if entry.deferred_leftover {
@@ -951,6 +955,9 @@ impl Maxwell3dVkSession {
         skip_eager: EagerSkip<'_>,
         cause: SubmitCause,
     ) -> Res<Option<GpuFenceSeq>> {
+        if !self.pending_surface_clears.is_empty() {
+            self.flush_all_pending_surface_clears()?;
+        }
         let Some(cb) = self.pending_cb else {
             return Ok(None);
         };
@@ -1189,6 +1196,9 @@ impl Maxwell3dVkSession {
     }
 
     pub(crate) fn flush_pending_batch_with_cause(&mut self, cause: SubmitCause) -> Res<()> {
+        if !self.pending_surface_clears.is_empty() {
+            self.flush_all_pending_surface_clears()?;
+        }
         if self.pending_cb.is_some() {
             self.submit_pending_batch_async_with_cause(cause)?;
         }

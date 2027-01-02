@@ -342,6 +342,18 @@ pub(super) struct ActivePassFastKey {
 
 impl ActivePassFastKey {
     #[inline]
+    pub(super) fn contains_handle(&self, handle: ImageHandle) -> bool {
+        if self.zeta.is_some_and(|(h, _)| h == handle) {
+            return true;
+        }
+        self.rts
+            .iter()
+            .take(usize::from(self.rt_count))
+            .flatten()
+            .any(|&(h, _)| h == handle)
+    }
+
+    #[inline]
     fn matches_asymmetric(&self, want: &Self, allow_zeta_ro_in_writable: bool) -> bool {
         if self.layers != want.layers
             || self.rt_count != want.rt_count
@@ -1766,6 +1778,99 @@ impl Maxwell3dVkSession {
                 scratch.non_rw_read_buffers.iter().copied(),
             );
         }
+        // Partition any pending deferred clears: fuse full-surface clears on this draw's
+        // attachments directly into `vk::AttachmentLoadOp::CLEAR`; flush any cleared surface
+        // read by this draw (or attached in a non-fusible way) before copies/barriers run.
+        let mut fused_color_clears: [Option<vk::ClearColorValue>; MAX_COLOR_ATTACHMENTS] =
+            [None; MAX_COLOR_ATTACHMENTS];
+        let mut fused_zeta_clear: Option<(Option<f32>, Option<u8>)> = None;
+        if !self.pending_surface_clears.is_empty() {
+            let mut draw_w = u32::MAX;
+            let mut draw_h = u32::MAX;
+            for rt in req.rts.iter().flatten() {
+                draw_w = draw_w.min(rt.key.width);
+                draw_h = draw_h.min(rt.key.height);
+            }
+            if let Some(z) = req.zeta {
+                draw_w = draw_w.min(z.key.width);
+                draw_h = draw_h.min(z.key.height);
+            }
+            let rasterizer_discard = req.desc.rasterizer_state.rasterizer_discard_enable;
+            let mut to_flush = Vec::new();
+            let mut remaining = Vec::with_capacity(self.pending_surface_clears.len());
+            for pc in std::mem::take(&mut self.pending_surface_clears) {
+                let h = pc.handle;
+                let read_by_draw = direct_tex_transitions.iter().any(|&(th, _)| th == h)
+                    || feedback_copies.iter().any(|&(fh, ..)| fh == h)
+                    || rsi_handles.contains(&h)
+                    || mip_chain_copies.iter().any(|mc| {
+                        mc.surfaces()
+                            .any(|k| self.resident_surfaces.handle_for_key(k) == Some(h))
+                    });
+                let rt_match_count = rt_handles.iter().flatten().filter(|&&rh| rh == h).count();
+                let is_rt = rt_match_count > 0;
+                let is_zeta = zeta_handle == Some(h);
+                let is_attachment = is_rt || is_zeta;
+                let heap_reads_non_att = !is_attachment
+                    && pipe_uses_bindless_heap
+                    && self.bindless_heap.as_ref().is_some_and(|bh| {
+                        self.resident_surfaces
+                            .get_by_handle(h)
+                            .is_some_and(|e| e.views.values().any(|v| bh.active_contains_view(*v)))
+                    });
+                if read_by_draw || heap_reads_non_att {
+                    to_flush.push(pc);
+                    continue;
+                }
+                if !is_attachment {
+                    remaining.push(pc);
+                    continue;
+                }
+                let mut fused = false;
+                if !rasterizer_discard && pass_layers == 1 && pipe.is_some() {
+                    match pc.kind {
+                        super::PendingSurfaceClearKind::Color {
+                            vk_format,
+                            clear_color,
+                        } if rt_match_count == 1 && !is_zeta => {
+                            if let Some(i) = rt_handles.iter().position(|&rh| rh == Some(h))
+                                && let Some(Some(rt)) = req.rts.get(i)
+                                && rt_upload_bufs.get(i).copied().flatten().is_none()
+                                && rt.key.width == draw_w
+                                && rt.key.height == draw_h
+                                && rt.key.array_layers.max(1) == 1
+                                && rt.vk_format == vk_format
+                            {
+                                fused_color_clears[i] = Some(clear_color);
+                                fused = true;
+                            }
+                        }
+                        super::PendingSurfaceClearKind::Zeta {
+                            clear_depth,
+                            clear_stencil,
+                        } if is_zeta && !is_rt => {
+                            if let Some(z) = req.zeta
+                                && zeta_upload_bufs.is_none()
+                                && z.key.width == draw_w
+                                && z.key.height == draw_h
+                                && z.key.array_layers.max(1) == 1
+                            {
+                                fused_zeta_clear = Some((clear_depth, clear_stencil));
+                                fused = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !fused {
+                    to_flush.push(pc);
+                }
+            }
+            self.pending_surface_clears = remaining;
+            if !to_flush.is_empty() {
+                self.flush_pending_surface_clear_list(to_flush)?;
+            }
+        }
         {
             let any_direct_tex_barrier = direct_tex_transitions.iter().any(|&(h, _)| {
                 self.resident_surfaces
@@ -2148,8 +2253,11 @@ impl Maxwell3dVkSession {
             // execute draw pass without redundant vkCmdEndRendering / vkCmdBeginRendering or
             // intra-pass RT/ZETA barriers.
             if let Some(ref pipe_res) = pipe {
+                let any_fused_clear = fused_color_clears.iter().any(Option::is_some)
+                    || fused_zeta_clear.is_some();
                 let rasterizer_discard = req.desc.rasterizer_state.rasterizer_discard_enable;
-                let zeta_writes_pass = req.desc.depth_state.write_enable
+                let zeta_writes_pass = fused_zeta_clear.is_some()
+                    || req.desc.depth_state.write_enable
                     || (req.desc.stencil_state.enable
                         && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
                             || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
@@ -2216,7 +2324,8 @@ impl Maxwell3dVkSession {
                 // an active render pass (which clears `active_render_pass` and `active_pass_fast`).
                 // Thus matching `active_pass_fast` while `active_render_pass.is_some()` guarantees
                 // all bound RT and ZETA layouts remain unchanged without per-draw slot lookups.
-                let fast_reuse_hit = if let Some(fk) = fast_pass_key
+                let fast_reuse_hit = if !any_fused_clear
+                    && let Some(fk) = fast_pass_key
                     && self.active_render_pass.is_some()
                     && let Some(active_fk) = self.active_pass_fast
                     && active_fk.matches_asymmetric(&fk, allow_zeta_ro_in_writable)
@@ -2293,11 +2402,18 @@ impl Maxwell3dVkSession {
                             color_atts.get_mut(color_att_count),
                         ) {
                             *view_key = (view, rt_layout, true);
-                            *att = vk::RenderingAttachmentInfo::default()
+                            let mut att_info = vk::RenderingAttachmentInfo::default()
                                 .image_view(view)
                                 .image_layout(rt_layout)
-                                .load_op(vk::AttachmentLoadOp::LOAD)
                                 .store_op(vk::AttachmentStoreOp::STORE);
+                            if let Some(vk_cc) = fused_color_clears.get(i).copied().flatten() {
+                                att_info = att_info
+                                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                                    .clear_value(vk::ClearValue { color: vk_cc });
+                            } else {
+                                att_info = att_info.load_op(vk::AttachmentLoadOp::LOAD);
+                            }
+                            *att = att_info;
                             color_att_count = color_att_count.saturating_add(1);
                         }
                     }
@@ -2331,7 +2447,8 @@ impl Maxwell3dVkSession {
                                     z.key.target_view_type(),
                                 ),
                             )?;
-                            let zeta_writes = req.desc.depth_state.write_enable
+                            let zeta_writes = fused_zeta_clear.is_some()
+                                || req.desc.depth_state.write_enable
                                 || (req.desc.stencil_state.enable
                                     && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
                                         || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
@@ -2352,21 +2469,38 @@ impl Maxwell3dVkSession {
                                 all_layouts_ready = false;
                             }
                             zeta_barrier_info = Some((aspect, zeta_read_only, zeta_layout));
-                            let d_att = Some(
-                                vk::RenderingAttachmentInfo::default()
+                            let (fused_d, fused_s) = fused_zeta_clear.unwrap_or((None, None));
+                            let zeta_clear_val = vk::ClearValue {
+                                depth_stencil: vk::ClearDepthStencilValue {
+                                    depth: fused_d.unwrap_or(1.0),
+                                    stencil: u32::from(fused_s.unwrap_or(0)),
+                                },
+                            };
+                            let mut d_info = vk::RenderingAttachmentInfo::default()
+                                .image_view(view)
+                                .image_layout(zeta_layout)
+                                .store_op(zeta_store_op);
+                            if fused_d.is_some() {
+                                d_info = d_info
+                                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                                    .clear_value(zeta_clear_val);
+                            } else {
+                                d_info = d_info.load_op(vk::AttachmentLoadOp::LOAD);
+                            }
+                            let d_att = Some(d_info);
+                            let s_att = if aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                                let mut s_info = vk::RenderingAttachmentInfo::default()
                                     .image_view(view)
                                     .image_layout(zeta_layout)
-                                    .load_op(vk::AttachmentLoadOp::LOAD)
-                                    .store_op(zeta_store_op),
-                            );
-                            let s_att = if aspect.contains(vk::ImageAspectFlags::STENCIL) {
-                                Some(
-                                    vk::RenderingAttachmentInfo::default()
-                                        .image_view(view)
-                                        .image_layout(zeta_layout)
-                                        .load_op(vk::AttachmentLoadOp::LOAD)
-                                        .store_op(zeta_store_op),
-                                )
+                                    .store_op(zeta_store_op);
+                                if fused_s.is_some() {
+                                    s_info = s_info
+                                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                                        .clear_value(zeta_clear_val);
+                                } else {
+                                    s_info = s_info.load_op(vk::AttachmentLoadOp::LOAD);
+                                }
+                                Some(s_info)
                             } else {
                                 None
                             };
@@ -2419,7 +2553,8 @@ impl Maxwell3dVkSession {
                             stencil_view_key
                         },
                     };
-                    let reuse_pass = all_layouts_ready
+                    let reuse_pass = !any_fused_clear
+                        && all_layouts_ready
                         && self.active_render_pass.as_ref().is_some_and(|active| {
                             active.matches_asymmetric(&desired_pass_key, allow_zeta_ro_in_writable)
                         });
@@ -2536,8 +2671,13 @@ impl Maxwell3dVkSession {
                         unsafe { dev.cmd_begin_rendering(cb, &info) };
                         self.active_render_pass = Some(desired_pass_key);
                         self.active_pass_fast = fast_pass_key;
-                        self.active_pass_wrote_zeta = false;
-                        self.active_pass_wrote_color = false;
+                        let fused_color_count = fused_color_clears.iter().flatten().count() as u64;
+                        let fused_zeta_count = u64::from(fused_zeta_clear.is_some());
+                        self.active_pass_wrote_zeta = fused_zeta_count > 0;
+                        self.active_pass_wrote_color = fused_color_count > 0;
+                        super::surfaces::record_deferred_clear_fused(
+                            fused_color_count.saturating_add(fused_zeta_count),
+                        );
                         self.gpu_prof_pass_begins = self.gpu_prof_pass_begins.saturating_add(1);
                     }
                 }

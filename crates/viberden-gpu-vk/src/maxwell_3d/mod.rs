@@ -95,6 +95,7 @@ pub use descriptors::{
 pub use resident_draw::{
     global_fb_top_shapes, global_outside_break_diag, global_render_pass_diag,
 };
+pub use surfaces::global_deferred_clear_diag;
 pub use zpass_counter::{
     global_gpu_cond_diag, record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast,
     record_gpu_cond_cpu_fast_n,
@@ -659,6 +660,26 @@ type MipChainCacheKey = (
 /// Physical memory, layout and depth format of a converted level.
 type LevelBytesKey = (Arc<[(u64, u64)]>, ResidentSurfaceLayout, Option<u32>);
 
+/// Full-surface clear deferred until the next render pass binds the target surface (fusing into
+/// `vk::AttachmentLoadOp::CLEAR`) or until any read/copy/blit/submit/hand-over forces flush.
+#[derive(Clone, Copy)]
+pub(super) enum PendingSurfaceClearKind {
+    Color {
+        vk_format: vk::Format,
+        clear_color: vk::ClearColorValue,
+    },
+    Zeta {
+        clear_depth: Option<f32>,
+        clear_stencil: Option<u8>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingSurfaceClear {
+    pub(super) handle: ImageHandle,
+    pub(super) kind: PendingSurfaceClearKind,
+}
+
 /// Hook allowing `Maxwell3dVkSession::recycle_transient` to offload retired Vulkan object
 /// destruction to `viberden-vk-drop` while guaranteeing a strict flush barrier before teardown.
 pub(crate) struct DeferredVkDestroyHook {
@@ -750,6 +771,7 @@ pub struct Maxwell3dVkSession {
     active_pass_fast: Option<ActivePassFastKey>,
     active_pass_wrote_zeta: bool,
     active_pass_wrote_color: bool,
+    pending_surface_clears: Vec<PendingSurfaceClear>,
     bound_graphics_pipeline: vk::Pipeline,
     bound_set0: Option<(vk::PipelineLayout, vk::DescriptorSet, u8)>,
     bound_set0_dyn_offsets: [u32; descriptors::MAX_DYNAMIC_UBOS],
@@ -1071,6 +1093,7 @@ impl Maxwell3dVkSession {
             active_pass_fast: None,
             active_pass_wrote_zeta: false,
             active_pass_wrote_color: false,
+            pending_surface_clears: Vec::new(),
             bound_graphics_pipeline: vk::Pipeline::null(),
             bound_set0: None,
             bound_set0_dyn_offsets: [0; descriptors::MAX_DYNAMIC_UBOS],

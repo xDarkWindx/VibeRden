@@ -271,6 +271,9 @@ impl Maxwell3dVkSession {
         opaque: bool,
     ) -> Res<Option<PresentCopy>> {
         self.recycle_completed_in_flight_batches(false)?;
+        if !self.pending_surface_clears.is_empty() {
+            self.flush_all_pending_surface_clears()?;
+        }
         let Some(key) =
             (self.resident_surfaces).find_presentable_color_key(phys_ranges, width, height)
         else {

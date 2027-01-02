@@ -39,6 +39,18 @@ impl Maxwell3dVkSession {
         req: &ResidentBlit2dReq<'_>,
         force_flush: bool,
     ) -> Res<Option<ResidentBlit2dResult>> {
+        if !self.pending_surface_clears.is_empty() {
+            if force_flush {
+                self.flush_all_pending_surface_clears()?;
+            } else {
+                if let Some(h) = self.resident_surfaces.handle_for_key(&req.src_key) {
+                    self.flush_pending_surface_clears_for_handles(&[h])?;
+                }
+                if let Some(h) = self.resident_surfaces.handle_for_key(&req.dst_key) {
+                    self.flush_pending_surface_clears_for_handles(&[h])?;
+                }
+            }
+        }
         if req.src_key != req.dst_key
             && crate::resident_surfaces::ranges_overlap(
                 &req.src_key.phys_ranges,

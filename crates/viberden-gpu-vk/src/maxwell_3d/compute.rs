@@ -2303,6 +2303,33 @@ impl Maxwell3dVkSession {
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
 
+        if !self.pending_surface_clears.is_empty() {
+            let mut to_flush = Vec::new();
+            let mut remaining = Vec::with_capacity(self.pending_surface_clears.len());
+            for pc in std::mem::take(&mut self.pending_surface_clears) {
+                let h = pc.handle;
+                let touched = resident_storage_views.iter().any(|&(_, sh, ..)| sh == h)
+                    || resident_sampled_views.iter().any(|&(_, sh, ..)| sh == h)
+                    || cp_mip_chain_copies.iter().flat_map(MipChainCopy::surfaces).any(|k| {
+                        self.resident_surfaces.handle_for_key(k) == Some(h)
+                    })
+                    || (heap_set.is_some()
+                        && self.bindless_heap.as_ref().is_some_and(|bh| {
+                            self.resident_surfaces
+                                .get_by_handle(h)
+                                .is_some_and(|e| e.views.values().any(|v| bh.active_contains_view(*v)))
+                        }));
+                if touched {
+                    to_flush.push(pc);
+                } else {
+                    remaining.push(pc);
+                }
+            }
+            self.pending_surface_clears = remaining;
+            if !to_flush.is_empty() {
+                self.flush_pending_surface_clear_list(to_flush)?;
+            }
+        }
         let cb = self.acquire_batched_command_buffer()?;
         if self.active_render_pass.is_some() {
             super::resident_draw::record_rp_end_cause(6);

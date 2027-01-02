@@ -87,6 +87,9 @@ impl Maxwell3dVkSession {
         &mut self,
         images: &[(u64, WorkSeq)],
     ) -> Res<Vec<(u64, WorkSeq)>> {
+        if !self.pending_surface_clears.is_empty() {
+            self.flush_all_pending_surface_clears()?;
+        }
         const CPU_COPY_COALESCE_CAP: usize = 8;
         const CPU_COPY_MIN_SUBMIT_INTERVAL: std::time::Duration =
             std::time::Duration::from_micros(600);

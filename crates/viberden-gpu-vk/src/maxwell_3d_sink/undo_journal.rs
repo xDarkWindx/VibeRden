@@ -814,16 +814,17 @@ impl UndoJournal {
         if !self.may_overlap_span_lockfree(pa, gpu_bytes.len() as u64) {
             return;
         }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let total = guard.entries.len();
+        let first_idx = guard.entries.partition_point(|e| e.op_seq <= p_op_seq);
+        if first_idx >= total {
+            return;
+        }
         let mut stack_patched = [0_u64; 64]; // covers <= 4096 bytes without heap alloc.
         let mut heap_patched: Vec<bool> = Vec::new();
         let use_stack = gpu_bytes.len() <= 4096;
-        if !use_stack {
-            heap_patched.resize(gpu_bytes.len(), false);
-        }
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut remaining_unpatched = gpu_bytes.len();
         let mut patched_any = false;
-        let first_idx = guard.entries.partition_point(|e| e.op_seq <= p_op_seq);
-        let total = guard.entries.len();
         for idx in first_idx..total {
             let Some(entry) = guard.entries.get(idx).copied() else {
                 break;
@@ -842,6 +843,53 @@ impl UndoJournal {
                 continue;
             };
             let arena_base = entry.arena_off.saturating_add(entry_rel);
+            let arena_end = arena_base.saturating_add(copy_len);
+            let src_end = src_base.saturating_add(copy_len);
+            if !patched_any {
+                // First overlapping entry after `p_op_seq`: zero bytes are patched yet, so copy the
+                // entire overlap slice directly with `copy_from_slice` and bulk-mark the bitset.
+                if let (Some(src), Some(dst)) = (
+                    gpu_bytes.get(src_base..src_end),
+                    guard.arena.get_mut(arena_base..arena_end),
+                ) {
+                    dst.copy_from_slice(src);
+                    patched_any = true;
+                    remaining_unpatched = remaining_unpatched.saturating_sub(copy_len);
+                    if remaining_unpatched == 0 {
+                        break;
+                    }
+                    if use_stack {
+                        let first_word = src_base >> 6;
+                        let last_word = src_end.saturating_sub(1) >> 6;
+                        if first_word == last_word {
+                            let mask =
+                                (u64::MAX >> (64 - copy_len)) << (src_base & 63);
+                            if let Some(w) = stack_patched.get_mut(first_word) {
+                                *w |= mask;
+                            }
+                        } else {
+                            if let Some(w) = stack_patched.get_mut(first_word) {
+                                *w |= u64::MAX << (src_base & 63);
+                            }
+                            if let Some(mid) =
+                                stack_patched.get_mut(first_word.saturating_add(1)..last_word)
+                            {
+                                mid.fill(u64::MAX);
+                            }
+                            let tail_bits = ((src_end - 1) & 63) + 1;
+                            if let Some(w) = stack_patched.get_mut(last_word) {
+                                *w |= u64::MAX >> (64 - tail_bits);
+                            }
+                        }
+                    } else {
+                        heap_patched.resize(gpu_bytes.len(), false);
+                        if let Some(slice) = heap_patched.get_mut(src_base..src_end) {
+                            slice.fill(true);
+                        }
+                    }
+                }
+                continue;
+            }
             for i in 0..copy_len {
                 let s_idx = src_base.saturating_add(i);
                 let already = if use_stack {
@@ -860,6 +908,7 @@ impl UndoJournal {
                 ) {
                     *dst = b;
                     patched_any = true;
+                    remaining_unpatched = remaining_unpatched.saturating_sub(1);
                 }
                 if use_stack {
                     let word = s_idx >> 6;
@@ -870,6 +919,9 @@ impl UndoJournal {
                 } else if let Some(slot) = heap_patched.get_mut(s_idx) {
                     *slot = true;
                 }
+            }
+            if remaining_unpatched == 0 {
+                break;
             }
         }
         drop(guard);

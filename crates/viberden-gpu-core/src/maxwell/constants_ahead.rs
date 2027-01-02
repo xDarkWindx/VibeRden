@@ -637,13 +637,12 @@ struct KeptWindow {
     ni_wide_epoch: u32,
     ni_page_fines: [u32; 16],
     ni_page_count: u8,
-    /// Consecutive cross-submit unarmed reads whose bytes were unchanged (`>= 8` triggers one-shot
-    /// RO-arm hint to `gpu-back`).
-    clean_rereads: u8,
-    /// Consecutive cross-submit reads whose bytes changed (`>= 2` graduates GPU-only windows to
-    /// zero-copy direct Vulkan UBO ring pre-staging).
+    /// Consecutive cross-submit unarmed reads whose bytes were unchanged (`>= 64` / `256` / `1024`
+    /// triggers bounded RO-arm hints to `gpu-back`).
+    clean_rereads: u16,
+    /// Dynamic change hysteresis (`>= 2` graduates GPU-only windows to zero-copy direct Vulkan UBO
+    /// ring pre-staging; only resets after sustained clean rereads so per-frame UBOs stay eligible).
     consecutive_changes: u8,
-    arm_requested: bool,
     pending_arm_ro: bool,
     /// Active `(ring_id, pos_abs, phys_off)` when `handed_found` holds `ConstBytes::PreStaged`.
     prestaged: Option<(u16, u64, u32)>,
@@ -1570,6 +1569,11 @@ struct LastDraw {
     l0_regions: [(u64, u64); 4],
     l0_oldest_prestage: Option<(u16, u64)>,
     l0_found: Vec<Option<Arc<FoundConstants>>>,
+    /// Adaptive 2-bit predictor for whole-draw L0 usefulness: avoids cloning/dropping all window
+    /// `Arc<FoundConstants>` into `l0_found` on every draw when `bound_gen` changes every draw.
+    l0_useful: u8,
+    l0_hit_since_store: bool,
+    l0_last_key: (u64, u32),
 }
 
 /// Plain thread-local front-end counters flushed to [`ConstantsCounters`] per submit and on drop.
@@ -1591,6 +1595,13 @@ struct LocalFrontCounters {
     shadow_fb_prev_ep: u64,
     shadow_fb_min_seq: u64,
     shadow_fb_other: u64,
+    l0_hits: u64,
+    rd_changed: u64,
+    rd_unchanged: u64,
+    rd_diff_submit: u64,
+    rd_prestage_ok: u64,
+    rd_stamp0: u64,
+    rd_consec_lt2: u64,
 }
 
 impl LocalFrontCounters {
@@ -1618,6 +1629,20 @@ impl LocalFrontCounters {
         add(&dst.shadow_fb_prev_ep, &mut self.shadow_fb_prev_ep);
         add(&dst.shadow_fb_min_seq, &mut self.shadow_fb_min_seq);
         add(&dst.shadow_fb_other, &mut self.shadow_fb_other);
+        let flush3f = |slot: usize, src: &mut u64| {
+            let n = *src;
+            if n != 0 {
+                *src = 0;
+                super::pipeline_queue::add_front_3f_diag(slot, n);
+            }
+        };
+        flush3f(17, &mut self.l0_hits);
+        flush3f(18, &mut self.rd_changed);
+        flush3f(19, &mut self.rd_unchanged);
+        flush3f(20, &mut self.rd_diff_submit);
+        flush3f(21, &mut self.rd_prestage_ok);
+        flush3f(22, &mut self.rd_stamp0);
+        flush3f(25, &mut self.rd_consec_lt2);
     }
 }
 
@@ -1658,9 +1683,10 @@ struct TrackerState {
     /// 1024-bit bloom filter over `by_page` keys so `note_inline` skips `FxHashMap::get` in O(1)
     /// for inline writes targeting pages without cached `KeptWindow`s.
     by_page_bloom: [u64; 16],
-    /// 4 KiB physical pages for which `ConstantsTracker` already emitted a one-shot RO-arm hint
-    /// to `gpu-back` (persists across `forget_copies()` so dynamic/shared pages never thrash).
-    armed_pages_requested: FastMap<u64, ()>,
+    /// 4 KiB physical pages -> bounded RO-arm hint attempt count (`1..=3`) emitted by
+    /// `ConstantsTracker` to `gpu-back` (persists across `forget_copies()` so dynamic/shared pages
+    /// never thrash while load-touched static pages can re-arm with exponential backoff).
+    armed_pages_requested: FastMap<u64, u8>,
     pending: PendingWrites,
     scratch: Vec<u8>,
     front_counters: LocalFrontCounters,
@@ -1824,6 +1850,9 @@ impl ConstantsTracker {
                 l0_regions: [(u64::MAX, 0); 4],
                 l0_oldest_prestage: None,
                 l0_found: Vec::new(),
+                l0_useful: 2,
+                l0_hit_since_store: false,
+                l0_last_key: (0, u32::MAX),
             });
             let idx = self.draws.len().saturating_sub(1);
             self.last_draw = Some((executor, idx));
@@ -2244,6 +2273,9 @@ impl TrackerState {
                 .all(|&(pa, w)| pa == u64::MAX || memory.writes_around(pa) == Some(w));
             if regs_ok {
                 ahead.found.extend(draw.l0_found.iter().cloned());
+                draw.l0_hit_since_store = true;
+                draw.l0_useful = 3;
+                self.front_counters.l0_hits = self.front_counters.l0_hits.saturating_add(1);
                 self.front_counters.looked =
                     self.front_counters.looked.saturating_add(win_len as u64);
                 self.front_counters.kept = self.front_counters.kept.saturating_add(win_len as u64);
@@ -2253,10 +2285,18 @@ impl TrackerState {
         // Drop stale L0 `Arc<FoundConstants>` refs before `find()` so `Arc::get_mut` can reuse
         // single-owner `PreStaged` `FoundConstants` allocations in place across submits.
         if !draw.l0_found.is_empty() {
+            if !draw.l0_hit_since_store {
+                draw.l0_useful = draw.l0_useful.saturating_sub(1);
+            }
             draw.l0_found.clear();
             draw.l0_oldest_prestage = None;
             draw.l0_bound_gen = 0;
         }
+        let l0_key = (draw.bound_gen, programs);
+        let want_l0 = draw.bound_gen != 0
+            && win_len > 0
+            && (draw.l0_useful > 0 || draw.l0_last_key == l0_key);
+        draw.l0_last_key = l0_key;
         if draw.copies.len() != win_len {
             draw.copies.resize(win_len, u32::MAX);
         }
@@ -2275,7 +2315,7 @@ impl TrackerState {
         let gpu_only_mask = needs.gpu_only_mask;
         let bindless_stage_mask = needs.bindless_stage_mask;
         let bindless_cb_slot = draw.bindless_cb_slot;
-        let mut can_cache_l0 = draw.bound_gen != 0 && win_len > 0;
+        let mut can_cache_l0 = want_l0;
         let mut l0_regions = [(u64::MAX, 0_u64); 4];
         let mut l0_oldest_prestage: Option<(u16, u64)> = None;
         for (win_idx, (window, copy)) in needs.windows.iter().zip(&mut draw.copies).enumerate() {
@@ -2369,6 +2409,7 @@ impl TrackerState {
             draw.l0_oldest_prestage = l0_oldest_prestage;
             draw.l0_found.clear();
             draw.l0_found.extend(ahead.found.iter().cloned());
+            draw.l0_hit_since_store = false;
         } else {
             draw.l0_bound_gen = 0;
             draw.l0_oldest_prestage = None;
@@ -2673,7 +2714,6 @@ impl TrackerState {
             ni_page_count: 0,
             clean_rereads: 0,
             consecutive_changes: 0,
-            arm_requested: false,
             pending_arm_ro: false,
             prestaged: None,
             now: vec![0; usize::try_from(key.len).ok()?],
@@ -2719,6 +2759,13 @@ impl TrackerState {
         let had_prior = copy.handed.is_some() || copy.prestaged.is_some();
         let was_diff_submit = copy.submit != self.submit && had_prior;
         let stamp_state = memory.pages_stamp_state(phys, len);
+        if was_diff_submit {
+            self.front_counters.rd_diff_submit =
+                self.front_counters.rd_diff_submit.saturating_add(1);
+        }
+        if stamp_state == 0 {
+            self.front_counters.rd_stamp0 = self.front_counters.rd_stamp0.saturating_add(1);
+        }
         let armed_before = stamp_state == 2;
         let armed_reg_before = if armed_before {
             memory.armed_around(phys)
@@ -2801,9 +2848,19 @@ impl TrackerState {
                     }
                 };
                 if changed {
+                    self.front_counters.rd_changed =
+                        self.front_counters.rd_changed.saturating_add(1);
+                    if prestage_eligible {
+                        self.front_counters.rd_prestage_ok =
+                            self.front_counters.rd_prestage_ok.saturating_add(1);
+                    }
                     copy.clean_rereads = 0;
                     if had_prior {
                         copy.consecutive_changes = copy.consecutive_changes.saturating_add(1);
+                    }
+                    if prestage_eligible && copy.consecutive_changes < 2 {
+                        self.front_counters.rd_consec_lt2 =
+                            self.front_counters.rd_consec_lt2.saturating_add(1);
                     }
                     if prestage_eligible
                         && copy.consecutive_changes >= 2
@@ -2818,24 +2875,50 @@ impl TrackerState {
                         copy.changed = true;
                     }
                 } else {
-                    copy.consecutive_changes = 0;
-                    if copy.prestaged.take().is_some() {
-                        // Demote back to normal `ConstBytes` so `UniformKeepCache` + RO-arming
-                        // take over while this window remains static.
+                    self.front_counters.rd_unchanged =
+                        self.front_counters.rd_unchanged.saturating_add(1);
+                    if was_diff_submit {
+                        copy.clean_rereads = copy.clean_rereads.saturating_add(1);
+                    }
+                    // Keep `consecutive_changes` warm across intra-frame unchanged rereads so
+                    // per-frame dynamic UBOs still graduate to direct Vulkan ring pre-staging
+                    // instead of allocating CPU `Arc<[u8]>` on every frame's first submit.
+                    if copy.clean_rereads >= 48 {
+                        copy.consecutive_changes = 0;
+                    }
+                    // Preserve a live pre-staged UBO ring slot on unchanged cross-submit rereads
+                    // (avoiding CPU `Arc<[u8]>` allocation + `vk-worker` re-upload within the same
+                    // frame); only demote once expired, disallowed, or genuinely static (`>= 64`).
+                    if let Some((r_id, pos_abs, _)) = copy.prestaged
+                        && (!allow_prestage
+                            || copy.clean_rereads >= 64
+                            || !memory.prestage_is_live(r_id, pos_abs))
+                    {
+                        copy.prestaged = None;
                         copy.changed = true;
                         copy.handed_found = None;
                     }
-                    if was_diff_submit && stamp_state == 1 && !copy.arm_requested && len > 0 {
-                        copy.clean_rereads = copy.clean_rereads.saturating_add(1);
-                        if copy.clean_rereads >= 64 {
-                            copy.arm_requested = true;
+                    if was_diff_submit && stamp_state == 1 && len > 0 {
+                        let threshold_hit = matches!(copy.clean_rereads, 64 | 256 | 1024);
+                        if threshold_hit {
                             let p0 = phys >> PAGE_SHIFT;
                             let p1 = phys.saturating_add(len.saturating_sub(1)) >> PAGE_SHIFT;
+                            let max_attempt: u8 = match copy.clean_rereads {
+                                64 => 0,
+                                256 => 1,
+                                _ => 2,
+                            };
                             if self.armed_pages_requested.len() < 8_192
-                                && (p0..=p1).any(|pg| !self.armed_pages_requested.contains_key(&pg))
+                                && (p0..=p1).any(|pg| {
+                                    self.armed_pages_requested.get(&pg).copied().unwrap_or(0)
+                                        <= max_attempt
+                                })
                             {
                                 for pg in p0..=p1 {
-                                    self.armed_pages_requested.insert(pg, ());
+                                    let entry = self.armed_pages_requested.entry(pg).or_insert(0);
+                                    if *entry <= max_attempt {
+                                        *entry = max_attempt.saturating_add(1);
+                                    }
                                 }
                                 copy.pending_arm_ro = true;
                             }
@@ -2882,8 +2965,18 @@ impl TrackerState {
                         copy.changed = true;
                     }
                 } else {
-                    copy.consecutive_changes = 0;
-                    if copy.prestaged.take().is_some() {
+                    if was_diff_submit {
+                        copy.clean_rereads = copy.clean_rereads.saturating_add(1);
+                    }
+                    if copy.clean_rereads >= 48 {
+                        copy.consecutive_changes = 0;
+                    }
+                    if let Some((r_id, pos_abs, _)) = copy.prestaged
+                        && (!allow_prestage
+                            || copy.clean_rereads >= 64
+                            || !memory.prestage_is_live(r_id, pos_abs))
+                    {
+                        copy.prestaged = None;
                         copy.changed = true;
                         copy.handed_found = None;
                     }
@@ -2943,8 +3036,18 @@ impl TrackerState {
                         copy.changed = true;
                     }
                 } else {
-                    copy.consecutive_changes = 0;
-                    if copy.prestaged.take().is_some() {
+                    if was_diff_submit {
+                        copy.clean_rereads = copy.clean_rereads.saturating_add(1);
+                    }
+                    if copy.clean_rereads >= 48 {
+                        copy.consecutive_changes = 0;
+                    }
+                    if let Some((r_id, pos_abs, _)) = copy.prestaged
+                        && (!allow_prestage
+                            || copy.clean_rereads >= 64
+                            || !memory.prestage_is_live(r_id, pos_abs))
+                    {
+                        copy.prestaged = None;
                         copy.changed = true;
                         copy.handed_found = None;
                     }

@@ -276,6 +276,7 @@ pub(crate) struct DynamicGpuProducerLander {
     callback: Arc<Mutex<Option<Arc<ProducerLandCallback>>>>,
     land_path: Arc<Mutex<Option<LandPath>>>,
     puller_drain: Arc<Mutex<Option<Arc<PullerDrainCallback>>>>,
+    unmap_drain: Arc<Mutex<Option<Arc<PullerDrainCallback>>>>,
     failures: Arc<Mutex<LandFailures>>,
 }
 
@@ -857,9 +858,26 @@ impl DynamicGpuProducerLander {
         }
     }
 
+    fn attach_unmap_drain(&self, drain: Arc<PullerDrainCallback>) {
+        if let Ok(mut guard) = self.unmap_drain.lock() {
+            *guard = Some(drain);
+        }
+    }
+
     fn run_puller_drain(&self) {
         let drain = self
             .puller_drain
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(f) = drain {
+            f();
+        }
+    }
+
+    fn run_unmap_drain(&self) {
+        let drain = self
+            .unmap_drain
             .lock()
             .ok()
             .and_then(|guard| guard.clone());
@@ -876,6 +894,9 @@ impl DynamicGpuProducerLander {
             *guard = None;
         }
         if let Ok(mut guard) = self.puller_drain.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.unmap_drain.lock() {
             *guard = None;
         }
     }
@@ -1647,6 +1668,14 @@ fn publish_batch_to_host(
 
 impl MappingPublisher for HostMappingPublisher<'_> {
     fn publish_batch(&mut self, batch: &MappingChangeBatch) -> Result<(), RunnerError> {
+        if !batch.released_physical.is_empty()
+            || batch
+                .va_updates
+                .iter()
+                .any(|u| matches!(u, VaMappingUpdate::Unmap { .. }))
+        {
+            self.host.lander().run_unmap_drain();
+        }
         publish_batch_to_host(self.host, batch)?;
         for &(paddr, len) in &batch.released_physical {
             if !self.phys_alloc.free(paddr, len) {
@@ -8816,6 +8845,20 @@ fn build_gpu_stage_drain_callback(
         }
         if let Some(nv_arc) = nv_weak.upgrade() {
             viberden_hos::services::nvdrv::drain_gpu_backend(&nv_arc);
+        }
+    })
+}
+
+fn build_gpu_stage_unmap_drain_callback(
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+) -> Arc<PullerDrainCallback> {
+    let nv_weak = Arc::downgrade(nvdrv_state);
+    Arc::new(move || {
+        if is_in_gpu_stage_thread() {
+            return;
+        }
+        if let Some(nv_arc) = nv_weak.upgrade() {
+            viberden_hos::services::nvdrv::drain_gpu_backend_if_unmap_pending(&nv_arc);
         }
     })
 }
@@ -18058,16 +18101,20 @@ fn attach_maxwell_gpu_backend_with_options(
         }
         let async_backend = AsyncGpuPipelineBackend::spawn(backend, syncpoint_notify)?;
         let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
+        let unmap_drain_cb = build_gpu_stage_unmap_drain_callback(nvdrv_state);
         for host in &hosts_for_drain {
             host.lander().attach_puller_drain(Arc::clone(&drain_cb));
+            host.lander().attach_unmap_drain(Arc::clone(&unmap_drain_cb));
         }
         Box::new(async_backend)
     } else if split_puller {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
         let async_backend = AsyncGpuPullerBackend::spawn(backend, syncpoint_notify)?;
         let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
+        let unmap_drain_cb = build_gpu_stage_unmap_drain_callback(nvdrv_state);
         for host in &hosts_for_drain {
             host.lander().attach_puller_drain(Arc::clone(&drain_cb));
+            host.lander().attach_unmap_drain(Arc::clone(&unmap_drain_cb));
         }
         Box::new(async_backend)
     } else {

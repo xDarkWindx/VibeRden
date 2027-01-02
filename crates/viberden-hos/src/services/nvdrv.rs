@@ -1650,6 +1650,10 @@ pub struct SyncpointNotify {
     /// Threads that execute commands of the GPU now, and how often one was done with some.
     executing: AtomicUsize,
     executed: AtomicU64,
+    /// Monotonic generation bumped when an async GPU VA unmap/free runs without draining the
+    /// puller, and the highest generation already covered by a subsequent puller drain.
+    async_unmap_gen: AtomicU64,
+    drained_unmap_gen: AtomicU64,
     closing: AtomicBool,
     has_extra_wake: AtomicBool,
     extra_wake: Mutex<Option<Arc<Condvar>>>,
@@ -1711,6 +1715,8 @@ impl SyncpointNotify {
             waiters: AtomicUsize::new(0),
             executing: AtomicUsize::new(0),
             executed: AtomicU64::new(0),
+            async_unmap_gen: AtomicU64::new(0),
+            drained_unmap_gen: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             has_extra_wake: AtomicBool::new(false),
             extra_wake: Mutex::new(None),
@@ -1762,6 +1768,37 @@ impl SyncpointNotify {
     pub fn end_in_flight(&self) {
         let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "SyncpointNotify::end_in_flight underflow");
+    }
+
+    /// Records that a GPU VA unmap or `nvmap` free completed without draining in-flight submits.
+    ///
+    /// In-flight submits hold immutable [`OwnedNvGpuAsView`] snapshots, so their GPU VA lookups
+    /// stay valid, while guest CPU unmap/physical reclaim (`publish_batch`) checks
+    /// [`Self::has_pending_async_unmap`] to drain before releasing backing RAM.
+    pub fn note_async_unmap(&self) {
+        if self.has_in_flight() {
+            self.async_unmap_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` when async GPU submits are still in flight after an undrained GPU VA unmap.
+    #[must_use]
+    pub fn has_pending_async_unmap(&self) -> bool {
+        self.has_in_flight()
+            && self.async_unmap_gen.load(Ordering::Acquire)
+                != self.drained_unmap_gen.load(Ordering::Acquire)
+    }
+
+    /// Snapshots the current async unmap generation prior to a puller drain.
+    #[must_use]
+    pub fn snapshot_async_unmap_gen(&self) -> u64 {
+        self.async_unmap_gen.load(Ordering::Acquire)
+    }
+
+    /// Marks every async GPU VA unmap up to `up_to_gen` as retired after a puller drain completes.
+    pub fn mark_async_unmap_drained(&self, up_to_gen: u64) {
+        self.drained_unmap_gen
+            .fetch_max(up_to_gen, Ordering::Release);
     }
 
     /// To be held while commands of the GPU are executed. A submit in flight is no sign of that: it
@@ -2793,19 +2830,51 @@ pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<
 /// Blocks until all queued/executing submits on an async GPU puller thread have completed or parked.
 /// No-op when the attached backend is synchronous or nothing is in flight.
 pub fn drain_gpu_backend(state_arc: &Arc<Mutex<NvDrvState>>) {
-    let backend = {
+    let (backend, notify, unmap_gen) = {
         let Ok(state) = state_arc.lock() else {
             return;
         };
         if !state.gpu_backend_is_async || !state.syncpoint_notify.has_in_flight() {
             return;
         }
-        state.gpu_backend.as_ref().map(Arc::clone)
+        let unmap_gen = state.syncpoint_notify.snapshot_async_unmap_gen();
+        (
+            state.gpu_backend.as_ref().map(Arc::clone),
+            Arc::clone(&state.syncpoint_notify),
+            unmap_gen,
+        )
     };
     if let Some(backend_arc) = backend
         && let Ok(mut b) = backend_arc.lock()
     {
         b.drain_pending();
+        notify.mark_async_unmap_drained(unmap_gen);
+    }
+}
+
+/// Drains the async GPU puller only when an earlier GPU VA unmap or `nvmap` free was deferred
+/// while GPU submits were still in flight. Used before guest CPU memory unmap/reclaim so backing
+/// physical RAM is never freed while an in-flight submit still references it through its snapshot.
+pub fn drain_gpu_backend_if_unmap_pending(state_arc: &Arc<Mutex<NvDrvState>>) {
+    let (backend, notify, unmap_gen) = {
+        let Ok(state) = state_arc.lock() else {
+            return;
+        };
+        if !state.gpu_backend_is_async || !state.syncpoint_notify.has_pending_async_unmap() {
+            return;
+        }
+        let unmap_gen = state.syncpoint_notify.snapshot_async_unmap_gen();
+        (
+            state.gpu_backend.as_ref().map(Arc::clone),
+            Arc::clone(&state.syncpoint_notify),
+            unmap_gen,
+        )
+    };
+    if let Some(backend_arc) = backend
+        && let Ok(mut b) = backend_arc.lock()
+    {
+        b.drain_pending();
+        notify.mark_async_unmap_drained(unmap_gen);
     }
 }
 
@@ -3957,6 +4026,9 @@ impl NvDrvState {
             if should_remove {
                 self.nvmap.handles.remove(&handle);
                 self.host1x_iova.evict_handle(handle);
+                if self.gpu_backend_is_async {
+                    self.syncpoint_notify.note_async_unmap();
+                }
                 put_u64_le(&mut buf, 8, addr);
                 put_u32_le(&mut buf, 16, size);
                 put_u32_le(&mut buf, 20, out_flags);
@@ -5375,6 +5447,9 @@ impl NvDrvState {
         }
         if bumped {
             self.mapping_generation.fetch_add(1, Ordering::Release);
+            if self.gpu_backend_is_async {
+                self.syncpoint_notify.note_async_unmap();
+            }
         }
         res
     }
@@ -5636,6 +5711,9 @@ impl NvDrvState {
             self.invalidation_log.record_range(va_start, va_end);
             self.nvmap.unpin(handle);
             self.mapping_generation.fetch_add(1, Ordering::Release);
+            if self.gpu_backend_is_async {
+                self.syncpoint_notify.note_async_unmap();
+            }
         }
         NvResult::Success
     }
@@ -7839,12 +7917,11 @@ impl NvDrvService {
             Vec::new()
         };
 
-        if (ioctl.group == b'A' && matches!(ioctl.cmd, 0x03 | 0x05))
-            || (ioctl.group == 0x01 && ioctl.cmd == 0x05)
-        {
-            drain_gpu_backend(&self.state);
-        }
-
+        // In-flight async submits hold immutable `OwnedNvGpuAsView` snapshots and `as_free_space`/
+        // `as_unmap_buffer`/`nvmap_ioc_free` mark `syncpoint_notify.note_async_unmap()` so guest
+        // CPU memory unmap/reclaim drains only if backing RAM is released before the GPU finishes.
+        // Avoiding a synchronous GPU drain here prevents stalling all guest cores behind the
+        // global kernel lock during GPU VA unmaps.
         let native_abi = self.uses_native_abi(ctx.as_deref());
         let (
             mut nv_res,
@@ -15549,5 +15626,101 @@ mod tests {
             assert!(!notify.has_in_flight());
             let _ = state.lock().unwrap().take_gpu_backend();
         }
+    }
+
+    #[test]
+    fn async_unmap_defers_drain_until_cpu_unmap_barrier() {
+        struct CountingAsyncBackend {
+            drain_calls: Arc<AtomicUsize>,
+        }
+
+        impl NvGpuChannelBackend for CountingAsyncBackend {
+            fn is_async(&self) -> bool {
+                true
+            }
+
+            fn drain_pending(&mut self) {
+                self.drain_calls.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn submit_gpfifo(
+                &mut self,
+                _channel_fd: i32,
+                _entries: &[u64],
+                _as_space: &OwnedNvGpuAsView,
+                _syncpoints: &mut SyncpointTable,
+                _gpu_ticks: u64,
+            ) -> NvResult {
+                NvResult::Success
+            }
+
+            fn read_guest_bytes(
+                &mut self,
+                _va: GuestVAddr,
+                _dst: &mut [u8],
+            ) -> Result<(), NvResult> {
+                Ok(())
+            }
+        }
+
+        let state = Arc::new(Mutex::new(NvDrvState::new()));
+        let drain_calls = Arc::new(AtomicUsize::new(0));
+        let notify = {
+            let mut st = state.lock().unwrap();
+            st.attach_gpu_backend(Box::new(CountingAsyncBackend {
+                drain_calls: Arc::clone(&drain_calls),
+            }));
+            st.syncpoint_notify()
+        };
+
+        let as_fd = {
+            let mut st = state.lock().unwrap();
+            let as_fd = st.open_device("/dev/nvhost-as-gpu").unwrap();
+            let mut alloc_ex = [0u8; 40];
+            put_u32_le(&mut alloc_ex, 8, 0x1_0000);
+            let mut out = [0u8; 40];
+            assert_eq!(
+                st.as_alloc_as_ex(as_fd, &alloc_ex, &mut out, true),
+                NvResult::Success
+            );
+            let mem_id = st.nvmap.create_handle(0x4000).unwrap();
+            assert_eq!(st.nvmap.alloc_native(mem_id, 0x4000_0000), NvResult::Success);
+            assert_eq!(
+                st.as_map_native_4k(as_fd, mem_id, NATIVE_VA_START, 0, 0x4000, 0),
+                NvResult::Success
+            );
+            as_fd
+        };
+
+        // Simulate an in-flight async GPU submit.
+        notify.begin_in_flight();
+        assert!(!notify.has_pending_async_unmap());
+        // No unmap happened yet, so conditional barrier must be a no-op.
+        drain_gpu_backend_if_unmap_pending(&state);
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 0);
+
+        // GPU VA unmap completes without draining the backend under the kernel lock,
+        // while marking `has_pending_async_unmap()` for CPU memory reclaim barriers.
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .as_unmap_native_4k(as_fd, NATIVE_VA_START, 0x4000),
+            NvResult::Success
+        );
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 0);
+        assert!(notify.has_pending_async_unmap());
+
+        // CPU unmap barrier drains exactly once and clears pending status.
+        drain_gpu_backend_if_unmap_pending(&state);
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 1);
+        assert!(!notify.has_pending_async_unmap());
+
+        // Repeated barrier without another unmap does not drain again.
+        drain_gpu_backend_if_unmap_pending(&state);
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 1);
+
+        notify.end_in_flight();
+        let _ = state.lock().unwrap().take_gpu_backend();
     }
 }

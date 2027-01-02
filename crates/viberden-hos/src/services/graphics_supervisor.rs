@@ -1906,7 +1906,6 @@ impl GraphicsSupervisor {
             }
             reg.gpu_mappings.swap_remove(pos);
             drop(reg);
-            crate::services::nvdrv::drain_gpu_backend(&self.nvdrv_state);
             if let Ok(mut nv) = self.nvdrv_state.lock()
                 && nv.as_unmap_native_4k(target_fd, addr, size) == NvResult::Success
             {
@@ -1914,7 +1913,6 @@ impl GraphicsSupervisor {
             }
             return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
         }
-        crate::services::nvdrv::drain_gpu_backend(&self.nvdrv_state);
         if let Ok(mut nv) = self.nvdrv_state.lock()
             && nv.as_unmap_native_4k(target_fd, addr, size) == NvResult::Success
         {
@@ -5008,7 +5006,6 @@ impl GpuWorker {
                         .ok()
                         .map(|reg| Arc::clone(&reg.nvdrv_state))
                 {
-                    crate::services::nvdrv::drain_gpu_backend(&nv_arc);
                     if let Ok(mut nv) = nv_arc.lock() {
                         if nv.as_unmap_native_4k(as_fd, mapping.address, mapping.size)
                             == NvResult::Success

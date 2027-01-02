@@ -8,12 +8,14 @@ use viberden_types::WriterId;
 
 use crate::coherence::GuestMappedSegment;
 use crate::error::HostMemoryError;
+use crate::page_windows::PageWindows;
 
 /// Reusable per-writer buffers for oversized `GuestPod` transfers and range translation.
 #[derive(Debug, Default, Clone)]
 pub struct ProducerScratchSlot {
     pub(crate) pod_scratch: Vec<u8>,
     pub(crate) segment_scratch: Vec<GuestMappedSegment>,
+    pub(crate) windows: PageWindows,
 }
 
 /// Bounded map of isolated [`ProducerScratchSlot`] instances keyed by [`WriterId`].

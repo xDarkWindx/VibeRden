@@ -6809,6 +6809,114 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         Some(window)
     }
 
+    /// Lock-free single-page read path for HLE/IPC `HostMemoryAccessGuard::read_bytes`.
+    /// Pure read-only (writes zero shared atomics) so it never contends with `gpu-back` L1d lines.
+    /// Returns `true` iff `dst` was populated coherently without acquiring `SessionCoherenceGate`.
+    #[inline]
+    fn try_read_open_slice(
+        &self,
+        addr: GuestVAddr,
+        dst: &mut [u8],
+        windows: &mut PageWindows,
+    ) -> bool {
+        if dst.is_empty() || self.has_verified_reads || !self.admission.is_accepting() {
+            return false;
+        }
+        let Ok(len_u64) = u64::try_from(dst.len()) else {
+            return false;
+        };
+        let offset = addr.get() & GUEST_PAGE_MASK;
+        let Some(end) = offset.checked_add(len_u64) else {
+            return false;
+        };
+        if end > GUEST_PAGE_SIZE || addr.checked_add(ByteLen::new(len_u64)).is_none() {
+            return false;
+        }
+        let page = addr.get() / GUEST_PAGE_SIZE;
+        let Some(window) = windows
+            .get(page, self.translator.current_mapping_epoch())
+            .or_else(|| self.look_up_page(addr, page, windows))
+        else {
+            return false;
+        };
+        if !window.perms.read {
+            return false;
+        }
+        let ram_page = window.paddr.page_index().get();
+        let Some(stamp) = self.page_stamp_mirror.open_stamp(ram_page) else {
+            return false;
+        };
+        let Some(paddr) = window.paddr.checked_add(ByteLen::new(offset)) else {
+            return false;
+        };
+        if self.device_memory.read_physical(paddr, dst).is_err() {
+            return false;
+        }
+        fence(Ordering::Acquire);
+        self.translator.current_mapping_epoch() == window.epoch
+            && self.page_stamp_mirror.open_stamp(ram_page) == Some(stamp)
+    }
+
+    /// Lock-free read-only `atomic_load_u32` on open guest RAM pages (avoids nesting
+    /// `HostMemory::lock_gate` under the HOS multicore kernel mutex during `ArbitrateLock`,
+    /// `WaitForAddress`, and `SignalToAddress` without touching any shared write atomics).
+    #[inline]
+    fn try_atomic_load_u32_open(
+        &self,
+        addr: GuestVAddr,
+        windows: &mut PageWindows,
+    ) -> Option<u32> {
+        if self.has_verified_reads || !self.admission.is_accepting() {
+            return None;
+        }
+        let offset = addr.get() & GUEST_PAGE_MASK;
+        let page = addr.get() / GUEST_PAGE_SIZE;
+        let window = match windows.get(page, self.translator.current_mapping_epoch()) {
+            Some(window) => window,
+            None => self.look_up_page(addr, page, windows)?,
+        };
+        if !window.perms.read {
+            return None;
+        }
+        let ram_page = window.paddr.page_index().get();
+        let stamp = self.page_stamp_mirror.open_stamp(ram_page)?;
+        let paddr = window.paddr.checked_add(ByteLen::new(offset))?;
+        let value = self.device_memory.atomic_load_u32(paddr).ok()?;
+        fence(Ordering::Acquire);
+        (self.translator.current_mapping_epoch() == window.epoch
+            && self.page_stamp_mirror.open_stamp(ram_page) == Some(stamp))
+        .then_some(value)
+    }
+
+    /// Lock-free read-only `atomic_load_u64` on open guest RAM pages.
+    #[inline]
+    fn try_atomic_load_u64_open(
+        &self,
+        addr: GuestVAddr,
+        windows: &mut PageWindows,
+    ) -> Option<u64> {
+        if self.has_verified_reads || !self.admission.is_accepting() {
+            return None;
+        }
+        let offset = addr.get() & GUEST_PAGE_MASK;
+        let page = addr.get() / GUEST_PAGE_SIZE;
+        let window = match windows.get(page, self.translator.current_mapping_epoch()) {
+            Some(window) => window,
+            None => self.look_up_page(addr, page, windows)?,
+        };
+        if !window.perms.read {
+            return None;
+        }
+        let ram_page = window.paddr.page_index().get();
+        let stamp = self.page_stamp_mirror.open_stamp(ram_page)?;
+        let paddr = window.paddr.checked_add(ByteLen::new(offset))?;
+        let value = self.device_memory.atomic_load_u64(paddr).ok()?;
+        fence(Ordering::Acquire);
+        (self.translator.current_mapping_epoch() == window.epoch
+            && self.page_stamp_mirror.open_stamp(ram_page) == Some(stamp))
+        .then_some(value)
+    }
+
     pub(crate) fn read_code_with_scratch(
         &self,
         addr: GuestVAddr,
@@ -7986,9 +8094,11 @@ impl<'a, T, L> HostMemoryAccessGuard<'a, T, L> {
 
     #[cfg(test)]
     pub(crate) fn segment_scratch_capacity(&self) -> usize {
-        self.slot
-            .as_ref()
-            .map_or(0, |s| s.segment_scratch.capacity())
+        self.slot.as_ref().map_or(0, |s| {
+            s.segment_scratch
+                .capacity()
+                .max(s.windows.segments.capacity())
+        })
     }
 }
 
@@ -8253,10 +8363,16 @@ impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
     for HostMemoryAccessGuard<'_, T, L>
 {
     fn read_bytes(&mut self, addr: GuestVAddr, dst: &mut [u8]) -> Result<(), GuestAccessError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
         let mut slot = self.slot.take().unwrap_or_default();
-        let res = self
-            .host
-            .read_bytes_with_scratch(addr, dst, &mut slot.segment_scratch);
+        let res = if self.host.try_read_open_slice(addr, dst, &mut slot.windows) {
+            Ok(())
+        } else {
+            self.host
+                .read_bytes_with_scratch(addr, dst, &mut slot.segment_scratch)
+        };
         self.slot = Some(slot);
         res
     }
@@ -8338,19 +8454,49 @@ impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
     }
 
     fn atomic_load_u32(&mut self, addr: GuestVAddr) -> Result<u32, GuestAccessError> {
+        if (addr.get() & 3) != 0 {
+            return Err(GuestAccessError::Alignment {
+                addr,
+                required_align: 4,
+            });
+        }
+        if addr.checked_add(ByteLen::new(4)).is_none() {
+            return Err(GuestAccessError::AddressOverflow {
+                addr,
+                len: ByteLen::new(4),
+            });
+        }
         let mut slot = self.slot.take().unwrap_or_default();
-        let res = self
-            .host
-            .atomic_load_u32_with_scratch(addr, &mut slot.segment_scratch);
+        let res = if let Some(val) = self.host.try_atomic_load_u32_open(addr, &mut slot.windows) {
+            Ok(val)
+        } else {
+            self.host
+                .atomic_load_u32_with_scratch(addr, &mut slot.segment_scratch)
+        };
         self.slot = Some(slot);
         res
     }
 
     fn atomic_load_u64(&mut self, addr: GuestVAddr) -> Result<u64, GuestAccessError> {
+        if (addr.get() & 7) != 0 {
+            return Err(GuestAccessError::Alignment {
+                addr,
+                required_align: 8,
+            });
+        }
+        if addr.checked_add(ByteLen::new(8)).is_none() {
+            return Err(GuestAccessError::AddressOverflow {
+                addr,
+                len: ByteLen::new(8),
+            });
+        }
         let mut slot = self.slot.take().unwrap_or_default();
-        let res = self
-            .host
-            .atomic_load_u64_with_scratch(addr, &mut slot.segment_scratch);
+        let res = if let Some(val) = self.host.try_atomic_load_u64_open(addr, &mut slot.windows) {
+            Ok(val)
+        } else {
+            self.host
+                .atomic_load_u64_with_scratch(addr, &mut slot.segment_scratch)
+        };
         self.slot = Some(slot);
         res
     }

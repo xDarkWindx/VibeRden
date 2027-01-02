@@ -23,12 +23,18 @@ pub(crate) struct PageWindow {
 }
 
 /// The windows of one core, which no other thread sees.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PageWindows {
     slots: Box<[Option<(u64, PageWindow)>; WINDOWS]>,
     /// Reused by the translation of a page.
     pub(crate) segments: Vec<GuestMappedSegment>,
     open_reads: u64,
+}
+
+impl Default for PageWindows {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PageWindows {

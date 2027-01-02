@@ -101,7 +101,7 @@ pub use maxwell_3d_sink::{
     VkMaxwell3dPresentHandle,
     VkMaxwell3dSink, VkMaxwell3dSinkConfig, VkMaxwell3dWindowPresentConfig, WordInFlight,
     global_clear_diag, global_cp_ssbo_diag, global_draw_ssbo_hot_diag, global_draw_ssbo_miss_diag,
-    global_heap_diag,
+    global_geom_inline_diag, global_heap_diag,
     global_heap_ns_diag, global_heap_slow_why_diag, current_ssbo_arm_site,
     global_image_write_wait_causes, global_rt_miss_diag, global_tex_memo_abs_diag,
     global_ssbo_patch_diag,

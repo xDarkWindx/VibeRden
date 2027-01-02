@@ -2,7 +2,51 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static GEOM_DIAG_UNB_FB: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_UNB_FB_BYTES: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_VOLATILE: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_VOLATILE_BYTES: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_SEEN1: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_SEEN1_BYTES: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_ARM_EMPTY: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_ARM_EMPTY_BYTES: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_REREAD_DIFF: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_REREAD_DIFF_BYTES: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_IB_UNCACHE: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_IB_UNCACHE_BYTES: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_PROMOTE_OK: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_EVICT_VOL: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_EVICT_LRU_CNT: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_EVICT_LRU_MEM: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_TOPO_EXP: AtomicU64 = AtomicU64::new(0);
+static GEOM_DIAG_TOPO_EXP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of cold-path inline geometry fallback and eviction diagnostics.
+#[must_use]
+pub fn global_geom_inline_diag() -> [u64; 18] {
+    [
+        GEOM_DIAG_UNB_FB.load(Ordering::Relaxed),
+        GEOM_DIAG_UNB_FB_BYTES.load(Ordering::Relaxed),
+        GEOM_DIAG_VOLATILE.load(Ordering::Relaxed),
+        GEOM_DIAG_VOLATILE_BYTES.load(Ordering::Relaxed),
+        GEOM_DIAG_SEEN1.load(Ordering::Relaxed),
+        GEOM_DIAG_SEEN1_BYTES.load(Ordering::Relaxed),
+        GEOM_DIAG_ARM_EMPTY.load(Ordering::Relaxed),
+        GEOM_DIAG_ARM_EMPTY_BYTES.load(Ordering::Relaxed),
+        GEOM_DIAG_REREAD_DIFF.load(Ordering::Relaxed),
+        GEOM_DIAG_REREAD_DIFF_BYTES.load(Ordering::Relaxed),
+        GEOM_DIAG_IB_UNCACHE.load(Ordering::Relaxed),
+        GEOM_DIAG_IB_UNCACHE_BYTES.load(Ordering::Relaxed),
+        GEOM_DIAG_PROMOTE_OK.load(Ordering::Relaxed),
+        GEOM_DIAG_EVICT_VOL.load(Ordering::Relaxed),
+        GEOM_DIAG_EVICT_LRU_CNT.load(Ordering::Relaxed),
+        GEOM_DIAG_EVICT_LRU_MEM.load(Ordering::Relaxed),
+        GEOM_DIAG_TOPO_EXP.load(Ordering::Relaxed),
+        GEOM_DIAG_TOPO_EXP_BYTES.load(Ordering::Relaxed),
+    ]
+}
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
@@ -708,6 +752,7 @@ impl GeomBufferCache {
         while self.base_to_slot.len() > GEOM_CACHE_MAX_ENTRIES
             || self.total_bytes > self.budget.expected
         {
+            let by_cnt = self.base_to_slot.len() > GEOM_CACHE_MAX_ENTRIES;
             let Some((victim_base, _)) = self
                 .base_to_slot
                 .iter()
@@ -720,6 +765,11 @@ impl GeomBufferCache {
             else {
                 break;
             };
+            if by_cnt {
+                GEOM_DIAG_EVICT_LRU_CNT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                GEOM_DIAG_EVICT_LRU_MEM.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = self.remove_entry(victim_base);
         }
     }
@@ -1859,6 +1909,7 @@ impl GeomBufferCache {
         if evict_volatile || evict_unmapped {
             let _ = self.remove_entry(entry_base);
             if evict_volatile {
+                GEOM_DIAG_EVICT_VOL.fetch_add(1, Ordering::Relaxed);
                 if self.volatile_vas.len() >= 65_536 {
                     self.volatile_vas.clear();
                 }
@@ -2158,6 +2209,11 @@ impl GeomBufferCache {
 
         // Unarmable/volatile/non-resident fallback: read only from `gpu_va` onward.
         let inline_bytes = read_bounded_gpu_buffer(GpuVAddr::new(gpu_va), avail, bus)?;
+        GEOM_DIAG_UNB_FB.fetch_add(1, Ordering::Relaxed);
+        GEOM_DIAG_UNB_FB_BYTES.fetch_add(
+            u64::try_from(inline_bytes.len()).unwrap_or(0),
+            Ordering::Relaxed,
+        );
         Ok((None, Some(inline_bytes)))
     }
 
@@ -2275,8 +2331,12 @@ impl GeomBufferCache {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<u64, Vec<u8>> {
         let len = u64::try_from(buf.len()).unwrap_or(0);
-        if gpu_va == 0 || len == 0 || len > GEOM_CACHE_MAX_SINGLE_BYTES || self.is_volatile(gpu_va)
-        {
+        if gpu_va == 0 || len == 0 || len > GEOM_CACHE_MAX_SINGLE_BYTES {
+            return Err(buf);
+        }
+        if self.is_volatile(gpu_va) {
+            GEOM_DIAG_VOLATILE.fetch_add(1, Ordering::Relaxed);
+            GEOM_DIAG_VOLATILE_BYTES.fetch_add(len, Ordering::Relaxed);
             return Err(buf);
         }
         let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
@@ -2325,6 +2385,8 @@ impl GeomBufferCache {
             }
             self.seen_vas
                 .insert(gpu_va, (len, hash, prefix_hash, cur_reg));
+            GEOM_DIAG_SEEN1.fetch_add(1, Ordering::Relaxed);
+            GEOM_DIAG_SEEN1_BYTES.fetch_add(len, Ordering::Relaxed);
             return Err(promote_buf);
         }
 
@@ -2348,6 +2410,8 @@ impl GeomBufferCache {
         // Under fastmem, never promote a Volatile/unarmable buffer to resident geometry cache;
         // silent CPU fastmem writes would bypass `global_write_epoch` and `region_write_epochs`.
         if pre_arm_armed.is_some() && page_stamps.is_empty() {
+            GEOM_DIAG_ARM_EMPTY.fetch_add(1, Ordering::Relaxed);
+            GEOM_DIAG_ARM_EMPTY_BYTES.fetch_add(promote_len, Ordering::Relaxed);
             return Err(promote_buf);
         }
         let region_epochs =
@@ -2358,6 +2422,8 @@ impl GeomBufferCache {
             && !read_bounded_gpu_buffer(GpuVAddr::new(gpu_va), promote_len, bus)
                 .is_ok_and(|now| now == promote_buf)
         {
+            GEOM_DIAG_REREAD_DIFF.fetch_add(1, Ordering::Relaxed);
+            GEOM_DIAG_REREAD_DIFF_BYTES.fetch_add(promote_len, Ordering::Relaxed);
             return Err(promote_buf);
         }
         let armed_invalidation_epoch = (!page_stamps.is_empty()
@@ -2433,6 +2499,7 @@ impl GeomBufferCache {
         );
         self.pin_draw_cid(content_id);
         self.evict_if_needed(gpu_va);
+        GEOM_DIAG_PROMOTE_OK.fetch_add(1, Ordering::Relaxed);
         Ok(content_id)
     }
 }
@@ -2974,6 +3041,8 @@ fn expand_emulated_topology_draw_kind(
     for idx in out_indices {
         out_bytes.extend_from_slice(&idx.to_le_bytes());
     }
+    GEOM_DIAG_TOPO_EXP.fetch_add(1, Ordering::Relaxed);
+    GEOM_DIAG_TOPO_EXP_BYTES.fetch_add(u64::try_from(out_bytes.len()).unwrap_or(0), Ordering::Relaxed);
     Ok((
         WorkerDrawKind::Indexed {
             indices: out_bytes,
@@ -3437,6 +3506,8 @@ pub(super) fn resolve_worker_draw_kind_cached(
                 .collect();
         }
         let scan_len = u64::try_from(indices.len()).unwrap_or(0);
+        GEOM_DIAG_IB_UNCACHE.fetch_add(1, Ordering::Relaxed);
+        GEOM_DIAG_IB_UNCACHE_BYTES.fetch_add(scan_len, Ordering::Relaxed);
         let max_idx = scan_max_index_slice(&indices, 0, scan_len, index_type, restart);
         let vertex_end = vertex_end_from_max(max_idx);
         return Ok((

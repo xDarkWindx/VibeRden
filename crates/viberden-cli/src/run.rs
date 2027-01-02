@@ -29291,6 +29291,30 @@ fn finish_run_session_artifacts(
                 vk_perf.fast_stat_miss_dirty,
                 vk_perf.resolve_tic_calls,
             ))?;
+            let gi = viberden_gpu_vk::global_geom_inline_diag();
+            if gi.iter().any(|&v| v != 0) {
+                writer.write_config_line(&format!(
+                    "[Stop] geom_inline_diag: unb_fb={}({:.1}MB) vol={}({:.1}MB) seen1={}({:.1}MB) arm0={}({:.1}MB) diff={}({:.1}MB) ib_unc={}({:.1}MB) prom={} ev_vol={} ev_cnt={} ev_mem={} topo={}({:.1}MB)",
+                    gi[0],
+                    gi[1] as f64 / (1024.0 * 1024.0),
+                    gi[2],
+                    gi[3] as f64 / (1024.0 * 1024.0),
+                    gi[4],
+                    gi[5] as f64 / (1024.0 * 1024.0),
+                    gi[6],
+                    gi[7] as f64 / (1024.0 * 1024.0),
+                    gi[8],
+                    gi[9] as f64 / (1024.0 * 1024.0),
+                    gi[10],
+                    gi[11] as f64 / (1024.0 * 1024.0),
+                    gi[12],
+                    gi[13],
+                    gi[14],
+                    gi[15],
+                    gi[16],
+                    gi[17] as f64 / (1024.0 * 1024.0),
+                ))?;
+            }
         }
         let zp_total = vk_perf
             .zpass_whole_reg

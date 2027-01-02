@@ -2481,7 +2481,7 @@ impl Maxwell3dVkSession {
                 self.local_pipeline_cache.clear();
                 self.local_pipeline_slab.clear();
                 self.local_pipe_fast.fill(super::LocalPipeFastSlot::EMPTY);
-                self.last_draw_pipe_l0 = None;
+                self.last_draw_pipe_l0.fill(None);
                 self.last_local_pipelines = [usize::MAX; 8];
                 self.local_pipe_count = 0;
                 self.local_pipe_evicted_seen = cur_evicted;
@@ -2676,7 +2676,7 @@ impl Maxwell3dVkSession {
                 self.local_pipeline_cache.clear();
                 self.local_pipeline_slab.clear();
                 self.local_pipe_fast.fill(super::LocalPipeFastSlot::EMPTY);
-                self.last_draw_pipe_l0 = None;
+                self.last_draw_pipe_l0.fill(None);
                 self.last_local_pipelines = [usize::MAX; 8];
                 self.local_pipe_count = 0;
             }

@@ -1229,9 +1229,12 @@ impl Maxwell3dVkSession {
                 && req.extra_blend_states.len().saturating_add(1) == req.rts.len().max(1);
             let req_rt_len = req.rts.len().max(1);
             let req_zeta_fmt = req.zeta.map(|z| z.depth_format);
+            let pipe_l0_idx =
+                usize::try_from(req.preamble_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+                    .unwrap_or(0);
             if l0_eligible
                 && self.pool.pipelines_evicted() == self.local_pipe_evicted_seen
-                && let Some(l0) = self.last_draw_pipe_l0
+                && let Some(l0) = self.last_draw_pipe_l0[pipe_l0_idx]
                 && l0.preamble_id == req.preamble_id
                 && l0.topology == req.desc.topology
                 && l0.zeta_format == req_zeta_fmt
@@ -1339,7 +1342,7 @@ impl Maxwell3dVkSession {
                     && let super::ResolvedPipeline::Slab(slab_idx) = p
                     && let Ok(rt_len_u8) = u8::try_from(req_rt_len)
                 {
-                    self.last_draw_pipe_l0 = Some(super::LastDrawPipeL0 {
+                    self.last_draw_pipe_l0[pipe_l0_idx] = Some(super::LastDrawPipeL0 {
                         preamble_id: req.preamble_id,
                         rt_len: rt_len_u8,
                         rt_formats: raw_rt_formats,

@@ -554,8 +554,11 @@ impl LocalPipeFastSlot {
     };
 }
 
-/// 1-slot L0 raw-state draw pipeline cache checked before target blend validation, depth/stencil
-/// normalization, and `local_pipe_fast` packing. Cleared whenever `local_pipeline_slab` clears.
+/// 64-slot direct-mapped L0 raw-state draw pipeline cache checked before target blend validation,
+/// depth/stencil normalization, and `local_pipe_fast` packing. Cleared whenever
+/// `local_pipeline_slab` clears.
+pub(super) const DRAW_PIPE_L0_SLOTS: usize = 64;
+
 #[derive(Clone, Copy)]
 pub(super) struct LastDrawPipeL0 {
     pub(super) preamble_id: u64,
@@ -827,7 +830,7 @@ pub struct Maxwell3dVkSession {
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
     local_pipe_fast: Box<[LocalPipeFastSlot; LOCAL_PIPE_FAST_SLOTS]>,
-    last_draw_pipe_l0: Option<LastDrawPipeL0>,
+    last_draw_pipe_l0: Box<[Option<LastDrawPipeL0>; DRAW_PIPE_L0_SLOTS]>,
     validated_preamble_ids: [u64; VALIDATED_PREAMBLE_SLOTS],
     last_local_pipelines: [usize; 8],
     local_pipe_count: usize,
@@ -1136,7 +1139,7 @@ impl Maxwell3dVkSession {
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
             local_pipe_fast: Box::new([LocalPipeFastSlot::EMPTY; LOCAL_PIPE_FAST_SLOTS]),
-            last_draw_pipe_l0: None,
+            last_draw_pipe_l0: Box::new([None; DRAW_PIPE_L0_SLOTS]),
             validated_preamble_ids: [0; VALIDATED_PREAMBLE_SLOTS],
             last_local_pipelines: [usize::MAX; 8],
             local_pipe_count: 0,
@@ -1441,7 +1444,7 @@ impl Maxwell3dVkSession {
         self.local_pipeline_cache.clear();
         self.local_pipeline_slab.clear();
         self.local_pipe_fast.fill(LocalPipeFastSlot::EMPTY);
-        self.last_draw_pipe_l0 = None;
+        self.last_draw_pipe_l0.fill(None);
         self.last_local_pipelines = [usize::MAX; 8];
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);

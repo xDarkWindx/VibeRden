@@ -154,10 +154,25 @@ impl PendingReads {
         }
     }
 
-    /// Fast single-pass recording when a draw has no writable SSBOs (`all == non_rw`).
+    /// Fast single-pass recording when a draw has no writable SSBOs (`all == non_rw`). `buffers`
+    /// may leave out what the sets held at `seen_gen`. A barrier of the draw itself may have
+    /// emptied them since then, so `all` names everything that it reads.
     #[inline]
-    pub(super) fn draw_all_non_rw(&mut self, buffers: &[u64]) {
+    pub(super) fn draw_all_non_rw(
+        &mut self,
+        buffers: &[u64],
+        seen_gen: u64,
+        all: impl IntoIterator<Item = u64>,
+    ) {
         self.drew = true;
+        if self.draw_read_gen != seen_gen {
+            for buffer in all {
+                self.draw_buffers.insert(buffer);
+                if !self.draw_same_as_non_rw {
+                    self.draw_non_rw_buffers.insert(buffer);
+                }
+            }
+        }
         if buffers.is_empty() {
             return;
         }
@@ -338,5 +353,33 @@ mod tests {
         assert_eq!(stages(&reads, 4, None), Stg::empty());
         reads.barrier(Stg::VERTEX_INPUT | GRAPHICS, COMPUTE);
         assert_eq!(stages(&reads, 3, Some(read)), Stg::empty());
+    }
+
+    /// The second draw left out a buffer that the first one had recorded. Its own barrier emptied
+    /// the sets after that, and a program wrote to the buffer without waiting for the draw.
+    #[test]
+    fn a_draw_that_empties_the_sets_still_counts_as_a_reader() {
+        let mut reads = PendingReads::default();
+        let seen = reads.draw_read_gen();
+        reads.draw_all_non_rw(&[1, 2], seen, []);
+        let stages = |reads: &PendingReads, buffer: u64| {
+            reads.before_writes([buffer], None, GRAPHICS)
+        };
+
+        let seen = reads.draw_read_gen();
+        reads.barrier(Stg::ALL_GRAPHICS, Stg::ALL_COMMANDS);
+        reads.draw_all_non_rw(&[3], seen, [1, 3]);
+        assert_eq!(stages(&reads, 1), GRAPHICS);
+        assert_eq!(stages(&reads, 2), Stg::empty());
+        assert_eq!(stages(&reads, 3), GRAPHICS);
+        assert!(reads.has_non_rw_buffer_readers([1]));
+
+        // Draws that write buffers keep a second set.
+        reads.draw_split([4], []);
+        let seen = reads.draw_read_gen();
+        reads.on_wait_for_ssbo_readers();
+        reads.draw_all_non_rw(&[], seen, [1]);
+        assert!(reads.has_non_rw_buffer_readers([1]));
+        assert!(!reads.has_non_rw_buffer_readers([3]));
     }
 }

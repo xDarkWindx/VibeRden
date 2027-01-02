@@ -1849,7 +1849,12 @@ impl Maxwell3dVkSession {
             }
         }
         if !has_written_ssbos {
-            self.pending_reads.draw_all_non_rw(&scratch.read_buffers);
+            let geometry = (req.resident_vbs.iter().map(|&(_, cid, ..)| cid))
+                .chain(req.resident_ib.map(|(cid, ..)| cid))
+                .filter(|&cid| is_shared_geometry(cid));
+            let all = self.resident_ssbos.bound_ssbo_contents().chain(geometry);
+            self.pending_reads
+                .draw_all_non_rw(&scratch.read_buffers, cur_read_gen, all);
         } else {
             (self.pending_reads).draw_split(
                 scratch.read_buffers.iter().copied(),

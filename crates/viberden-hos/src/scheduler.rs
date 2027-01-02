@@ -3,7 +3,8 @@
 //! Keeps the queues, the timer wakeups and `WaitSynchronization`. Which ready thread each application
 //! core runs is the rule of [`crate::placement`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use viberden_hw_spec::PlatformFacts;
 use viberden_types::{GuestVAddr, KernelObjectHandle};
@@ -70,6 +71,94 @@ pub enum WaitSyncOutcome {
     Blocked,
 }
 
+/// Fast non-cryptographic hasher for internal per-address waiter lookup tables.
+#[derive(Default)]
+struct FastU64Hasher(u64);
+
+impl Hasher for FastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ u64::try_from(i).unwrap_or(0))
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastU64Hasher>>;
+
+/// Derived O(1) per-address waiter index preserving FIFO insertion order per address.
+#[derive(Debug, Default, Clone)]
+struct WaiterIndex {
+    by_addr: FastHashMap<u64, Vec<KernelObjectHandle>>,
+    by_thread: FastHashMap<KernelObjectHandle, u64>,
+}
+
+impl WaiterIndex {
+    fn clear(&mut self) {
+        self.by_addr.clear();
+        self.by_thread.clear();
+    }
+
+    #[inline]
+    fn get(&self, addr: u64) -> &[KernelObjectHandle] {
+        self.by_addr.get(&addr).map_or(&[], Vec::as_slice)
+    }
+
+    fn insert(&mut self, addr: u64, thread: KernelObjectHandle) {
+        if let Some(prev_addr) = self.by_thread.insert(thread, addr)
+            && prev_addr != addr
+            && let Some(prev_bucket) = self.by_addr.get_mut(&prev_addr)
+        {
+            if let Some(pos) = prev_bucket.iter().position(|&h| h == thread) {
+                let _ = prev_bucket.remove(pos);
+            }
+            if prev_bucket.is_empty() {
+                let _ = self.by_addr.remove(&prev_addr);
+            }
+        }
+        let bucket = self.by_addr.entry(addr).or_default();
+        if !bucket.contains(&thread) {
+            bucket.push(thread);
+        }
+    }
+
+    fn remove_thread(&mut self, thread: KernelObjectHandle) -> bool {
+        let Some(addr) = self.by_thread.remove(&thread) else {
+            return false;
+        };
+        if let Some(bucket) = self.by_addr.get_mut(&addr) {
+            if let Some(pos) = bucket.iter().position(|&h| h == thread) {
+                let _ = bucket.remove(pos);
+            }
+            if bucket.is_empty() {
+                let _ = self.by_addr.remove(&addr);
+            }
+        }
+        true
+    }
+}
+
 /// Pure, deterministic HOS kernel scheduler.
 #[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct KernelScheduler {
@@ -131,6 +220,19 @@ pub struct KernelScheduler {
     /// `SignalProcessWideKey` zero-waiter fast-path synchronization).
     #[state(skip, reason = "derived monotonic condvar waiter generation")]
     condvar_waiters_gen: u64,
+    /// Derived O(1) per-address index over `mutex_waiters`.
+    #[state(skip, reason = "derived per-address index of mutex_waiters")]
+    mutex_index: WaiterIndex,
+    /// Derived O(1) per-address index over `condvar_waiters`.
+    #[state(skip, reason = "derived per-address index of condvar_waiters")]
+    condvar_index: WaiterIndex,
+    /// Derived O(1) per-address index over `address_arbiter_waiters`.
+    #[state(skip, reason = "derived per-address index of address_arbiter_waiters")]
+    arbiter_index: WaiterIndex,
+    /// `true` when derived per-address waiter indices are synced with the persisted `Vec`s
+    /// (defaults to `false` on `SaveState::load`, falling back to linear scan until rebuilt).
+    #[state(skip, reason = "tracks whether derived waiter indices are built")]
+    waiter_indices_built: bool,
 }
 
 impl KernelScheduler {
@@ -167,7 +269,41 @@ impl KernelScheduler {
             core_sched_gen: [1; MAX_CORES as usize],
             arbiter_waiters_gen: 1,
             condvar_waiters_gen: 1,
+            mutex_index: WaiterIndex::default(),
+            condvar_index: WaiterIndex::default(),
+            arbiter_index: WaiterIndex::default(),
+            waiter_indices_built: true,
         }
+    }
+
+    /// Rebuilds the derived per-address waiter indices from the persisted waiter vectors
+    /// (called after `SaveState::load` and lazily on mutation if not yet rebuilt).
+    pub(crate) fn rebuild_waiter_indices(&mut self, objects: &KernelObjectStore) {
+        self.mutex_index.clear();
+        for &h in &self.mutex_waiters {
+            if let Ok(t) = get_thread(objects, h)
+                && let Some(addr) = t.waiting_mutex_addr
+            {
+                self.mutex_index.insert(addr.get(), h);
+            }
+        }
+        self.condvar_index.clear();
+        for &h in &self.condvar_waiters {
+            if let Ok(t) = get_thread(objects, h)
+                && let Some(addr) = t.waiting_condvar_addr
+            {
+                self.condvar_index.insert(addr.get(), h);
+            }
+        }
+        self.arbiter_index.clear();
+        for &h in &self.address_arbiter_waiters {
+            if let Ok(t) = get_thread(objects, h)
+                && let Some(addr) = t.waiting_condvar_addr
+            {
+                self.arbiter_index.insert(addr.get(), h);
+            }
+        }
+        self.waiter_indices_built = true;
     }
 
     /// Returns `true` when no thread is waiting in `ready_queue` (all yield modes are no-ops).
@@ -200,6 +336,22 @@ impl KernelScheduler {
             return [0, 0];
         }
         let mut mask = [0_u64; 2];
+        if self.waiter_indices_built {
+            for (&addr, waiters) in &self.arbiter_index.by_addr {
+                if waiters.is_empty() {
+                    continue;
+                }
+                let b = bucket_fn(addr);
+                if let Some(slot) = counts.get_mut(b) {
+                    let n = u32::try_from(waiters.len()).unwrap_or(u32::MAX);
+                    *slot = slot.saturating_add(n);
+                    if let Some(word) = mask.get_mut(b >> 6) {
+                        *word |= 1_u64 << (b & 63);
+                    }
+                }
+            }
+            return mask;
+        }
         for &h in &self.address_arbiter_waiters {
             if let Ok(t) = get_thread(objects, h)
                 && let Some(addr) = t.waiting_condvar_addr
@@ -228,6 +380,22 @@ impl KernelScheduler {
             return [0, 0];
         }
         let mut mask = [0_u64; 2];
+        if self.waiter_indices_built {
+            for (&addr, waiters) in &self.condvar_index.by_addr {
+                if waiters.is_empty() {
+                    continue;
+                }
+                let b = bucket_fn(addr);
+                if let Some(slot) = counts.get_mut(b) {
+                    let n = u32::try_from(waiters.len()).unwrap_or(u32::MAX);
+                    *slot = slot.saturating_add(n);
+                    if let Some(word) = mask.get_mut(b >> 6) {
+                        *word |= 1_u64 << (b & 63);
+                    }
+                }
+            }
+            return mask;
+        }
         for &h in &self.condvar_waiters {
             if let Ok(t) = get_thread(objects, h)
                 && let Some(addr) = t.waiting_condvar_addr
@@ -859,11 +1027,17 @@ impl KernelScheduler {
                             let prev_cv = self.condvar_waiters.len();
                             self.condvar_waiters.retain(|&h| h != handle);
                             if self.condvar_waiters.len() != prev_cv {
+                                if self.waiter_indices_built {
+                                    let _ = self.condvar_index.remove_thread(handle);
+                                }
                                 self.condvar_waiters_gen = self.condvar_waiters_gen.wrapping_add(1);
                             }
                             let prev_arb = self.address_arbiter_waiters.len();
                             self.address_arbiter_waiters.retain(|&h| h != handle);
                             if self.address_arbiter_waiters.len() != prev_arb {
+                                if self.waiter_indices_built {
+                                    let _ = self.arbiter_index.remove_thread(handle);
+                                }
                                 self.arbiter_waiters_gen = self.arbiter_waiters_gen.wrapping_add(1);
                             }
                             if !self.is_held_back(handle) {
@@ -1141,6 +1315,11 @@ impl KernelScheduler {
         t.waiting_condvar_addr = None;
         t.mutex_owner_handle = guest_handle;
         self.mutex_waiters.push(thread);
+        if self.waiter_indices_built {
+            self.mutex_index.insert(mutex_addr.get(), thread);
+        } else {
+            self.rebuild_waiter_indices(objects);
+        }
         if let Some(owner) = effective_owner {
             self.propagate_priority_inheritance(objects, owner);
         }
@@ -1169,6 +1348,11 @@ impl KernelScheduler {
         t.mutex_owner_handle = guest_handle;
         t.wake_tick = wake_tick;
         self.condvar_waiters.push(thread);
+        if self.waiter_indices_built {
+            self.condvar_index.insert(condvar_addr.get(), thread);
+        } else {
+            self.rebuild_waiter_indices(objects);
+        }
         self.condvar_waiters_gen = self.condvar_waiters_gen.wrapping_add(1);
         if let Some(deadline) = wake_tick {
             self.track_timed_waiter(thread, deadline);
@@ -1184,11 +1368,19 @@ impl KernelScheduler {
         objects: &KernelObjectStore,
         mutex_addr: GuestVAddr,
     ) -> Option<(KernelObjectHandle, bool)> {
+        let candidates = if self.waiter_indices_built {
+            self.mutex_index.get(mutex_addr.get())
+        } else {
+            self.mutex_waiters.as_slice()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
         let mut best: Option<KernelObjectHandle> = None;
         let mut best_prio: u8 = u8::MAX;
         let mut match_count: usize = 0;
 
-        for &h in &self.mutex_waiters {
+        for &h in candidates {
             if let Ok(t) = get_thread(objects, h)
                 && t.waiting_mutex_addr == Some(mutex_addr)
             {
@@ -1220,11 +1412,19 @@ impl KernelScheduler {
         if let Some(pos) = self.mutex_waiters.iter().position(|&h| h == winner) {
             let _ = self.mutex_waiters.remove(pos);
         }
+        if self.waiter_indices_built {
+            let _ = self.mutex_index.remove_thread(winner);
+        }
         if let Ok(w) = get_thread_mut(objects, winner) {
             w.waiting_mutex_owner = None;
         }
         if has_more {
-            for &waiter_h in &self.mutex_waiters {
+            let remaining = if self.waiter_indices_built {
+                self.mutex_index.get(mutex_addr.get())
+            } else {
+                self.mutex_waiters.as_slice()
+            };
+            for &waiter_h in remaining {
                 if let Ok(t) = get_thread_mut(objects, waiter_h)
                     && t.waiting_mutex_addr == Some(mutex_addr)
                 {
@@ -1286,10 +1486,18 @@ impl KernelScheduler {
         objects: &KernelObjectStore,
         condvar_addr: GuestVAddr,
     ) -> Option<KernelObjectHandle> {
+        let candidates = if self.waiter_indices_built {
+            self.condvar_index.get(condvar_addr.get())
+        } else {
+            self.condvar_waiters.as_slice()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
         let mut best: Option<KernelObjectHandle> = None;
         let mut best_prio: u8 = u8::MAX;
 
-        for &h in &self.condvar_waiters {
+        for &h in candidates {
             if let Ok(t) = get_thread(objects, h)
                 && t.waiting_condvar_addr == Some(condvar_addr)
                 && t.priority < best_prio
@@ -1306,6 +1514,9 @@ impl KernelScheduler {
     pub(crate) fn remove_condvar_waiter(&mut self, thread: KernelObjectHandle) {
         if let Some(pos) = self.condvar_waiters.iter().position(|&h| h == thread) {
             let _ = self.condvar_waiters.remove(pos);
+            if self.waiter_indices_built {
+                let _ = self.condvar_index.remove_thread(thread);
+            }
             self.condvar_waiters_gen = self.condvar_waiters_gen.wrapping_add(1);
         }
         self.untrack_timed_waiter(thread);
@@ -1374,6 +1585,11 @@ impl KernelScheduler {
         t.mutex_owner_handle = 0;
         t.wake_tick = wake_tick;
         self.address_arbiter_waiters.push(thread);
+        if self.waiter_indices_built {
+            self.arbiter_index.insert(addr.get(), thread);
+        } else {
+            self.rebuild_waiter_indices(objects);
+        }
         self.arbiter_waiters_gen = self.arbiter_waiters_gen.wrapping_add(1);
         if let Some(deadline) = wake_tick {
             self.track_timed_waiter(thread, deadline);
@@ -1388,10 +1604,18 @@ impl KernelScheduler {
         objects: &KernelObjectStore,
         addr: GuestVAddr,
     ) -> Option<KernelObjectHandle> {
+        let candidates = if self.waiter_indices_built {
+            self.arbiter_index.get(addr.get())
+        } else {
+            self.address_arbiter_waiters.as_slice()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
         let mut best: Option<KernelObjectHandle> = None;
         let mut best_prio: u8 = u8::MAX;
 
-        for &h in &self.address_arbiter_waiters {
+        for &h in candidates {
             if let Ok(t) = get_thread(objects, h)
                 && t.waiting_condvar_addr == Some(addr)
                 && t.priority < best_prio
@@ -1411,8 +1635,16 @@ impl KernelScheduler {
         addr: GuestVAddr,
         max_count: usize,
     ) -> usize {
+        let candidates = if self.waiter_indices_built {
+            self.arbiter_index.get(addr.get())
+        } else {
+            self.address_arbiter_waiters.as_slice()
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
         let mut count = 0_usize;
-        for &h in &self.address_arbiter_waiters {
+        for &h in candidates {
             if let Ok(t) = get_thread(objects, h)
                 && t.waiting_condvar_addr == Some(addr)
             {
@@ -1433,6 +1665,9 @@ impl KernelScheduler {
             .position(|&h| h == thread)
         {
             let _ = self.address_arbiter_waiters.remove(pos);
+            if self.waiter_indices_built {
+                let _ = self.arbiter_index.remove_thread(thread);
+            }
             self.arbiter_waiters_gen = self.arbiter_waiters_gen.wrapping_add(1);
         }
         self.untrack_timed_waiter(thread);
@@ -1916,14 +2151,23 @@ impl KernelScheduler {
         self.sync_waiters.retain(|&h| h != handle);
         self.untrack_timed_waiter(handle);
         self.mutex_waiters.retain(|&h| h != handle);
+        if self.waiter_indices_built {
+            let _ = self.mutex_index.remove_thread(handle);
+        }
         let prev_cv = self.condvar_waiters.len();
         self.condvar_waiters.retain(|&h| h != handle);
         if self.condvar_waiters.len() != prev_cv {
+            if self.waiter_indices_built {
+                let _ = self.condvar_index.remove_thread(handle);
+            }
             self.condvar_waiters_gen = self.condvar_waiters_gen.wrapping_add(1);
         }
         let prev_arb = self.address_arbiter_waiters.len();
         self.address_arbiter_waiters.retain(|&h| h != handle);
         if self.address_arbiter_waiters.len() != prev_arb {
+            if self.waiter_indices_built {
+                let _ = self.arbiter_index.remove_thread(handle);
+            }
             self.arbiter_waiters_gen = self.arbiter_waiters_gen.wrapping_add(1);
         }
         let _ = self.paused_threads.remove(&handle);

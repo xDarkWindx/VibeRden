@@ -1155,6 +1155,11 @@ impl KernelState {
         })
     }
 
+    /// Rebuilds the scheduler's derived per-address waiter indices after `SaveState::restore`.
+    pub(crate) fn rebuild_scheduler_waiter_indices(&mut self) {
+        self.scheduler.rebuild_waiter_indices(&self.objects);
+    }
+
     /// After a save state was read into this kernel: what takes the host from the mappings of
     /// `before` to those of the process that is there now.
     pub(crate) fn remap_batch(

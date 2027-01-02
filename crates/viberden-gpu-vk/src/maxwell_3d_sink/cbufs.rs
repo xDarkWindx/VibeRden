@@ -4388,6 +4388,7 @@ fn fetch_stage_cbufs_cached(
     bindings: &[CbufBinding],
     dynamic_cbuf_mask: u32,
     cpu_read_cbuf_mask: u32,
+    prestage_blocked_cbuf_mask: u32,
     stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
     native_root_tables: Option<&NativeRootTables>,
     epochs: &mut Option<CbufEpochSnapshot>,
@@ -4434,6 +4435,9 @@ fn fetch_stage_cbufs_cached(
         let is_cpu_read = 1u32
             .checked_shl(cbuf.binding)
             .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
+        let is_prestage_blocked = 1u32
+            .checked_shl(cbuf.binding)
+            .is_none_or(|bit| (prestage_blocked_cbuf_mask & bit) != 0);
         let mut expected = None;
         if let Some(given) = given.as_deref_mut() {
             let bound = bound.map(|bound| (bound.address.get(), bound.size));
@@ -4461,7 +4465,7 @@ fn fetch_stage_cbufs_cached(
                 } else if let Some((r_id, pos_abs, phys_off, pre_len)) =
                     found.bytes.as_pre_staged()
                 {
-                    if !is_cpu_read {
+                    if !is_prestage_blocked {
                         out.push((
                             stage,
                             cbuf.binding,
@@ -4538,7 +4542,7 @@ fn fetch_stage_cbufs_cached(
             len_usize,
             ep,
             known_overlaps_dirty,
-            !is_cpu_read && expected.is_none(),
+            !is_prestage_blocked && expected.is_none(),
             bus,
         )?;
         if let Some(expected) = expected
@@ -4683,6 +4687,20 @@ pub(super) fn read_cbuf_word(
     Ok(u32::from_le_bytes(word))
 }
 
+/// Bitmask of constant buffer slots that carry SSBO descriptors read directly from fetched `cbufs`
+/// slices / `cbuf_ids` (by `fetch_stage_ssbos_with_epochs` and `DrawRoSsboL0`). Texture handles
+/// and storage-image handles read their tiny sparse spans directly from guest RAM when a streaming
+/// cbuf is pre-staged into the GPU UBO ring, so only SSBO-bearing slots block pre-staging.
+pub(super) fn draw_stage_ssbo_cbuf_mask(resources: &viberden_shader::ResourceInfo) -> u32 {
+    let mut mask = 0u32;
+    for ssbo in &resources.ssbos {
+        if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
 pub(super) fn split_draw_stage_cpu_read_cbuf_mask(
     resources: &viberden_shader::ResourceInfo,
 ) -> (u32, bool) {
@@ -4769,6 +4787,8 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
     cur_mapping: (Option<u64>, Option<u64>),
     vs_cpu_read_mask: u32,
     fs_cpu_read_mask: u32,
+    vs_prestage_blocked_mask: u32,
+    fs_prestage_blocked_mask: u32,
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
     mut resident_ubo_ctx: Option<ResidentUboCtx<'_>>,
@@ -4907,16 +4927,16 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
                     );
                     mutated_bus = true;
                 }
-                let cpu_mask = if usize::from(p.group) == BIND_GROUP_STAGE_VERTEX {
-                    vs_cpu_read_mask
+                let prestage_blocked_mask = if usize::from(p.group) == BIND_GROUP_STAGE_VERTEX {
+                    vs_prestage_blocked_mask
                 } else {
-                    fs_cpu_read_mask
+                    fs_prestage_blocked_mask
                 };
-                let is_cpu_read = 1u32
+                let is_prestage_blocked = 1u32
                     .checked_shl(u32::from(p.slot))
-                    .is_none_or(|bit| (cpu_mask & bit) != 0);
+                    .is_none_or(|bit| (prestage_blocked_mask & bit) != 0);
                 if let Some((r_id, pos_abs, phys_off, pre_len)) = found.bytes.as_pre_staged() {
-                    if !is_cpu_read && opt_slot.take().is_some() {
+                    if !is_prestage_blocked && opt_slot.take().is_some() {
                         if status == ConstantsAheadCheck::EqualBytes {
                             compared = compared.saturating_add(1);
                         }
@@ -5019,13 +5039,21 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
                 continue;
             }
         }
+        let prestage_blocked_mask = if usize::from(p.group) == BIND_GROUP_STAGE_VERTEX {
+            vs_prestage_blocked_mask
+        } else {
+            fs_prestage_blocked_mask
+        };
+        let is_prestage_blocked = 1u32
+            .checked_shl(slot_u32)
+            .is_none_or(|bit| (prestage_blocked_mask & bit) != 0);
         let (data, cid, zeroed_any) = cbuf_cache.read_cached_with_epochs_opt_prestage(
             bound_val.address,
             read_usize,
             len_usize,
             ep,
             known_overlaps_dirty,
-            !is_cpu_read,
+            !is_prestage_blocked,
             bus,
         )?;
         if zeroed_any {
@@ -5099,6 +5127,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         &vs_tr.resources.cbufs,
         vs_tr.resources.dynamic_cbuf_mask,
         vs_cpu_read_mask,
+        draw_stage_ssbo_cbuf_mask(&vs_tr.resources),
         &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
         root_tables,
         &mut epochs,
@@ -5123,6 +5152,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
                 &tr.resources.cbufs,
                 tr.resources.dynamic_cbuf_mask,
                 stage_cpu_mask,
+                draw_stage_ssbo_cbuf_mask(&tr.resources),
                 stage_const_buffers(cmd, bg_stage),
                 root_tables,
                 &mut epochs,
@@ -5144,6 +5174,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         &fs_tr.resources.cbufs,
         fs_tr.resources.dynamic_cbuf_mask,
         fs_cpu_read_mask,
+        draw_stage_ssbo_cbuf_mask(&fs_tr.resources),
         &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
         root_tables,
         &mut epochs,

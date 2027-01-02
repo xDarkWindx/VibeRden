@@ -408,6 +408,7 @@ fn read_stage_tex_handles_slow(
                 }
             }
         }
+        let is_prestaged_cbuf = borrowed.is_some_and(<[u8]>::is_empty);
         let mut stack_buf = [0u8; STACK_BATCH_CAP];
         let slice_view: Option<(u32, &[u8])> = if let Some(sl) = borrowed
             && max_end <= tex_cb.size
@@ -421,7 +422,8 @@ fn read_stage_tex_handles_slow(
             && span_usize <= CBUF_CACHE_BATCH_CAP
             && let Some(addr) = tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
         {
-            if let Some(cache) = cbuf_cache.as_deref_mut()
+            if !is_prestaged_cbuf
+                && let Some(cache) = cbuf_cache.as_deref_mut()
                 && let Some(data) = cache.read_span_slice_fast(addr, span_usize, bus)
             {
                 Some((min_off, data))

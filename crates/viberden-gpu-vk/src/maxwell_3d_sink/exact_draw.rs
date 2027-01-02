@@ -22,8 +22,8 @@ use super::VkMaxwell3dSink;
 use super::bindless_heap::fetch_bindless_heap;
 use super::captures::CaptureTarget;
 use super::cbufs::{
-    fetch_all_draw_cbufs_cached, resolve_cpu_read_cbuf_mask, split_draw_stage_cpu_read_cbuf_mask,
-    try_take_precomputed_draw_cbufs_ahead,
+    draw_stage_ssbo_cbuf_mask, fetch_all_draw_cbufs_cached, resolve_cpu_read_cbuf_mask,
+    split_draw_stage_cpu_read_cbuf_mask, try_take_precomputed_draw_cbufs_ahead,
 };
 use super::clear::{
     clear_color_mask, clear_without_missing_aspects, slice_rt_for_clear_layer,
@@ -1641,6 +1641,8 @@ impl super::data_stage::DataStage {
                             (Some(cached.gmmu_gen), cached.host_epoch),
                             vs_cpu_mask,
                             fs_cpu_mask,
+                            payload_arc.vs_ssbo_cbuf_mask,
+                            payload_arc.fs_ssbo_cbuf_mask,
                             bus,
                             &mut self.cbuf_read_cache,
                             Some((
@@ -2513,8 +2515,10 @@ impl super::data_stage::DataStage {
                     p.stream_attr_ends = stream_attr_ends;
                     p.vs_cpu_read_cbuf_fixed = vs_cpu_read_cbuf_fixed;
                     p.vs_cpu_read_uses_bindless = vs_cpu_read_uses_bindless;
+                    p.vs_ssbo_cbuf_mask = draw_stage_ssbo_cbuf_mask(&p.vs_tr.resources);
                     p.fs_cpu_read_cbuf_fixed = fs_cpu_read_cbuf_fixed;
                     p.fs_cpu_read_uses_bindless = fs_cpu_read_uses_bindless;
+                    p.fs_ssbo_cbuf_mask = draw_stage_ssbo_cbuf_mask(&p.fs_tr.resources);
                     p.has_writable_si = has_writable_si;
                     std::mem::swap(&mut p.vertex_layout, &mut vertex_layout);
                     self.scratch_vertex_layout = vertex_layout;
@@ -2532,6 +2536,8 @@ impl super::data_stage::DataStage {
                         &cbuf_plan,
                         &mut ro_ssbo_plan,
                     );
+                    let vs_ssbo_cbuf_mask = draw_stage_ssbo_cbuf_mask(&vs_tr.resources);
+                    let fs_ssbo_cbuf_mask = draw_stage_ssbo_cbuf_mask(&fs_tr.resources);
                     Arc::new(CachedDrawPreamblePayload {
                         preamble_id,
                         vs_key,
@@ -2546,8 +2552,10 @@ impl super::data_stage::DataStage {
                         stream_attr_ends,
                         vs_cpu_read_cbuf_fixed,
                         vs_cpu_read_uses_bindless,
+                        vs_ssbo_cbuf_mask,
                         fs_cpu_read_cbuf_fixed,
                         fs_cpu_read_uses_bindless,
+                        fs_ssbo_cbuf_mask,
                         has_writable_si,
                         blend_states,
                         cbuf_plan,

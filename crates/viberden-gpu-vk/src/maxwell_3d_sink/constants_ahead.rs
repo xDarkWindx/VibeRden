@@ -261,7 +261,7 @@ pub(super) fn add_needs(
     group: usize,
     resources: &viberden_shader::ResourceInfo,
 ) {
-    let (cpu_fixed, uses_bindless) = super::cbufs::split_draw_stage_cpu_read_cbuf_mask(resources);
+    let ssbo_mask = super::cbufs::draw_stage_ssbo_cbuf_mask(resources);
     for cbuf in &resources.cbufs {
         if !NativeRootTables::is_bank(cbuf.binding) {
             let win_idx = needs.windows.len();
@@ -272,14 +272,11 @@ pub(super) fn add_needs(
                 .ok()
                 .and_then(|i| 1_u32.checked_shl(i))
             {
-                let is_fixed_cpu = 1_u32
+                let is_ssbo_cbuf = 1_u32
                     .checked_shl(cbuf.binding)
-                    .is_none_or(|b| (cpu_fixed & b) != 0);
-                if !is_fixed_cpu {
+                    .is_none_or(|b| (ssbo_mask & b) != 0);
+                if !is_ssbo_cbuf {
                     needs.gpu_only_mask |= win_bit;
-                    if uses_bindless {
-                        needs.bindless_stage_mask |= win_bit;
-                    }
                 }
             }
         }

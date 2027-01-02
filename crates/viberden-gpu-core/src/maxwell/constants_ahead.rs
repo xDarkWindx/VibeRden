@@ -2716,8 +2716,8 @@ impl TrackerState {
     ) -> Option<()> {
         let copy = self.copies.get_mut(at as usize)?;
         let (phys, len) = (copy.phys, u64::from(copy.key.read));
-        let was_diff_submit =
-            copy.submit != self.submit && (copy.handed.is_some() || copy.prestaged.is_some());
+        let had_prior = copy.handed.is_some() || copy.prestaged.is_some();
+        let was_diff_submit = copy.submit != self.submit && had_prior;
         let stamp_state = memory.pages_stamp_state(phys, len);
         let armed_before = stamp_state == 2;
         let armed_reg_before = if armed_before {
@@ -2774,7 +2774,7 @@ impl TrackerState {
         }
         let read = usize::try_from(copy.key.read).ok()?.min(copy.now.len());
         let full_len = usize::try_from(copy.key.len).ok()?;
-        let prestage_eligible = allow_prestage && full_len > ConstBytes::INLINE;
+        let prestage_eligible = allow_prestage && full_len >= 16;
         match q {
             ShadowQuery::NoOverlap => {
                 self.front_counters.shadow_no_ovl =
@@ -2802,7 +2802,7 @@ impl TrackerState {
                 };
                 if changed {
                     copy.clean_rereads = 0;
-                    if was_diff_submit {
+                    if had_prior {
                         copy.consecutive_changes = copy.consecutive_changes.saturating_add(1);
                     }
                     if prestage_eligible
@@ -2866,7 +2866,7 @@ impl TrackerState {
                     self.pending.copy_full_shadow_into(phys, copy.now.get_mut(..read)?);
                 if shadow_changed {
                     copy.clean_rereads = 0;
-                    if was_diff_submit {
+                    if had_prior {
                         copy.consecutive_changes = copy.consecutive_changes.saturating_add(1);
                     }
                     if prestage_eligible
@@ -2927,7 +2927,7 @@ impl TrackerState {
                 if *now != *self.scratch {
                     now.copy_from_slice(&self.scratch);
                     copy.clean_rereads = 0;
-                    if was_diff_submit {
+                    if had_prior {
                         copy.consecutive_changes = copy.consecutive_changes.saturating_add(1);
                     }
                     if prestage_eligible

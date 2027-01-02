@@ -1274,12 +1274,12 @@ impl super::data_stage::DataStage {
                     Some(reg) => match reg.primitive_header {
                         None => cached.mesh_primitive_header == [0u8; MAXWELL_HEADER_BYTES],
                         Some(va) => {
-                            if let Some(data) = self.cbuf_read_cache.read_cached_span_fast(
+                            if let Some(data) = self.cbuf_read_cache.read_span_slice_fast(
                                 va,
                                 MAXWELL_HEADER_BYTES,
                                 bus,
                             ) {
-                                data.as_slice() == cached.mesh_primitive_header
+                                data == cached.mesh_primitive_header
                             } else {
                                 let mut hdr = [0u8; MAXWELL_HEADER_BYTES];
                                 bus.read_gpu(va, &mut hdr).is_ok()
@@ -1997,11 +1997,11 @@ impl super::data_stage::DataStage {
                 Some(reg) => match reg.primitive_header {
                     None => m.mesh_primitive_header == [0u8; MAXWELL_HEADER_BYTES],
                     Some(va) => {
-                        if let Some(data) =
-                            self.cbuf_read_cache
-                                .read_cached_span_fast(va, MAXWELL_HEADER_BYTES, bus)
+                        if let Some(data) = self
+                            .cbuf_read_cache
+                            .read_span_slice_fast(va, MAXWELL_HEADER_BYTES, bus)
                         {
-                            data.as_slice() == m.mesh_primitive_header
+                            data == m.mesh_primitive_header
                         } else {
                             let mut hdr = [0u8; MAXWELL_HEADER_BYTES];
                             bus.read_gpu(va, &mut hdr).is_ok() && hdr == m.mesh_primitive_header

@@ -1942,7 +1942,33 @@ impl Maxwell3dVkSession {
             }
 
             if !ubo_gpu_copies.is_empty() {
-                for &(src_buf, src_off, dst_buf, dst_off, size) in ubo_gpu_copies {
+                for (i, &(src_buf, src_off, dst_buf, dst_off, size)) in
+                    ubo_gpu_copies.iter().enumerate()
+                {
+                    if i > 0
+                        && ubo_gpu_copies[..i].iter().any(|&(_, _, prev_dst, prev_off, prev_sz)| {
+                            prev_dst == dst_buf
+                                && prev_off < dst_off.saturating_add(size)
+                                && dst_off < prev_off.saturating_add(prev_sz)
+                        })
+                    {
+                        let bar = vk::MemoryBarrier::default()
+                            .src_access_mask(Acc::TRANSFER_WRITE)
+                            .dst_access_mask(Acc::TRANSFER_WRITE);
+                        // SAFETY: `cb` is recording outside any render pass; orders overlapping
+                        // pre-staged UBO base copy before its 8-byte indirect patch copy.
+                        unsafe {
+                            dev.cmd_pipeline_barrier(
+                                cb,
+                                Stg::TRANSFER,
+                                Stg::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                std::slice::from_ref(&bar),
+                                &[],
+                                &[],
+                            );
+                        }
+                    }
                     let region = [vk::BufferCopy {
                         src_offset: src_off,
                         dst_offset: dst_off,

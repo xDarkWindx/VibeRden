@@ -892,6 +892,14 @@ impl<'a> CbufSlices<'a> {
             Self::Owned(s) => s.get(idx).map(|(_, _, d)| d.len()),
         }
     }
+
+    #[inline]
+    fn pre_staged_at(self, idx: usize) -> Option<(u16, u64, u32, u32)> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Owned(s) => s.get(idx).and_then(|(_, _, d)| d.as_pre_staged()),
+        }
+    }
 }
 
 #[inline]
@@ -948,13 +956,12 @@ fn validate_cbufs_compact(cbufs: CbufSlices<'_>) -> Res<CbufIndexTable> {
 }
 
 #[inline]
-fn lookup_cbuf_compact<'a>(
+fn lookup_cbuf_index_compact(
     table: &CbufIndexTable,
-    cbufs: CbufSlices<'a>,
-    cbuf_ids: &[u64],
+    cbufs: CbufSlices<'_>,
     stage: ShaderStage,
     slot: u32,
-) -> Option<(&'a [u8], u64)> {
+) -> Option<usize> {
     let stage_idx = graphics_stage_index(stage)?;
     if let Ok(slot_idx) = usize::try_from(slot)
         && slot_idx < 18
@@ -971,19 +978,30 @@ fn lookup_cbuf_compact<'a>(
                 .copied()
                 .unwrap_or(u8::MAX);
             if idx_u8 != u8::MAX {
-                let idx = usize::from(idx_u8);
-                let bytes = cbufs.slice_at(idx)?;
-                return Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)));
+                return Some(usize::from(idx_u8));
             }
         }
     }
     for i in 0..cbufs.len() {
         if cbufs.stage_slot(i) == Some((stage, slot)) {
-            let bytes = cbufs.slice_at(i)?;
-            return Some((bytes, cbuf_ids.get(i).copied().unwrap_or(0)));
+            return Some(i);
         }
     }
     None
+}
+
+#[cfg(test)]
+#[inline]
+fn lookup_cbuf_compact<'a>(
+    table: &CbufIndexTable,
+    cbufs: CbufSlices<'a>,
+    cbuf_ids: &[u64],
+    stage: ShaderStage,
+    slot: u32,
+) -> Option<(&'a [u8], u64)> {
+    let idx = lookup_cbuf_index_compact(table, cbufs, stage, slot)?;
+    let bytes = cbufs.slice_at(idx)?;
+    Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -2971,7 +2989,18 @@ pub(super) fn prepare_descriptors(
                         if cbuf_id == 0 {
                             all_ids_nonzero = false;
                         }
-                        let offset = if l0_partial_ok
+                        let offset = if let Some((r_id, pos_abs, phys_off, pre_len)) =
+                            data.as_pre_staged()
+                        {
+                            if ring_buf_cur != ring_buf
+                                || r_id != ring.ring_id()
+                                || upload_u64 > u64::from(pre_len)
+                            {
+                                return Err(E::RecorderStateViolation("stale_prestaged_ubo_ring"));
+                            }
+                            ring.note_reuse_back(pos_abs, u64::from(pre_len));
+                            u64::from(phys_off)
+                        } else if l0_partial_ok
                             && ring_buf_cur == ring_buf
                             && cbuf_id != 0
                             && binding_idx < 16
@@ -3241,7 +3270,18 @@ pub(super) fn prepare_descriptors(
                         max_uniform_buffer_range,
                     )?;
                     let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
-                    let (buf, offset) = if cbuf_id != 0
+                    let (buf, offset) = if let Some((r_id, pos_abs, phys_off, pre_len)) =
+                        data.as_pre_staged()
+                    {
+                        if ring_buf == vk::Buffer::null()
+                            || r_id != ring.ring_id()
+                            || upload_u64 > u64::from(pre_len)
+                        {
+                            return Err(E::RecorderStateViolation("stale_prestaged_ubo_ring"));
+                        }
+                        ring.note_reuse_back(pos_abs, u64::from(pre_len));
+                        (ring_buf, u64::from(phys_off))
+                    } else if cbuf_id != 0
                         && ring_buf != vk::Buffer::null()
                         && let Ok(ulen) = u32::try_from(upload_u64)
                     {
@@ -3565,18 +3605,18 @@ pub(super) fn prepare_descriptors(
                     return Ok((dst_buf, dst_off, upload_u64));
                 }
             }
-            let (data, cbuf_id) = if let Some(ref table) = provided_cbufs {
-                lookup_cbuf_compact(table, cbufs, cbuf_ids, spec.stage, spec.slot)
+            let src_idx = if let Some(ref table) = provided_cbufs {
+                lookup_cbuf_index_compact(table, cbufs, spec.stage, spec.slot)
                     .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?
             } else {
-                let bytes = cbufs
-                    .slice_at(binding_idx)
-                    .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-                (bytes, cbuf_ids.get(binding_idx).copied().unwrap_or(0))
+                binding_idx
             };
+            let data_len = cbufs
+                .len_at(src_idx)
+                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
             let (upload_u64, upload_usize) = validate_cbuf_upload_range(
-                data.len(),
-                spec.bound_bytes(data.len()),
+                data_len,
+                spec.bound_bytes(data_len),
                 max_uniform_buffer_range,
             )?;
             let patch_off = indirect_ubo_patch.and_then(|(src_buf, src_off, patches)| {
@@ -3587,6 +3627,58 @@ pub(super) fn prepare_descriptors(
                     })
                     .map(|&(_, _, off)| (src_buf, src_off, off))
             });
+            if let Some((r_id, pos_abs, phys_off, pre_len)) = cbufs.pre_staged_at(src_idx) {
+                let (ring, safe_end_abs) = ubo_ring
+                    .as_mut()
+                    .ok_or(E::RecorderStateViolation("missing_prestaged_ubo_ring"))?;
+                let ring_buf = ring.vk_buffer();
+                if ring_buf == vk::Buffer::null()
+                    || r_id != ring.ring_id()
+                    || upload_u64 > u64::from(pre_len)
+                {
+                    return Err(E::RecorderStateViolation("stale_prestaged_ubo_ring"));
+                }
+                ring.note_reuse_back(pos_abs, u64::from(pre_len));
+                if let Some((src_buf, src_off, patch_byte_off)) = patch_off
+                    && let Some(copies) = ubo_gpu_copies.as_deref_mut()
+                {
+                    *all_ubos_persistent = false;
+                    let copy_alloc_len = upload_u64.max(16);
+                    let reserved = ring
+                        .reserve_ubo_space(ctx, copy_alloc_len, cbuf_align, safe_end_abs.0)
+                        .or_else(|| arena.reserve(ctx, copy_alloc_len, cbuf_align));
+                    let (dst_buf, dst_off) = if let Some((b, o)) = reserved {
+                        (b, o)
+                    } else {
+                        let dst = VkBufferEntry::create(
+                            ctx,
+                            copy_alloc_len,
+                            BufUse::UNIFORM_BUFFER
+                                .bitor(BufUse::STORAGE_BUFFER)
+                                .bitor(BufUse::TRANSFER_DST),
+                            Mpf::DEVICE_LOCAL,
+                            true,
+                        )?;
+                        let dst_buf = dst.buffer;
+                        transient.owned_buffers.push(dst);
+                        (dst_buf, 0)
+                    };
+                    copies.push((ring_buf, u64::from(phys_off), dst_buf, dst_off, upload_u64));
+                    copies.push((
+                        src_buf,
+                        src_off,
+                        dst_buf,
+                        dst_off.saturating_add(patch_byte_off),
+                        8,
+                    ));
+                    return Ok((dst_buf, dst_off, upload_u64));
+                }
+                return Ok((ring_buf, u64::from(phys_off), upload_u64));
+            }
+            let data = cbufs
+                .slice_at(src_idx)
+                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            let cbuf_id = cbuf_ids.get(src_idx).copied().unwrap_or(0);
             let eff_cbuf_id = if patch_off.is_some() { 0 } else { cbuf_id };
             let (buf, offset) = alloc_or_keep_cbuf(
                 binding_idx,
@@ -3615,26 +3707,46 @@ pub(super) fn prepare_descriptors(
         };
         if in_binding_order && !has_resident_ubos && !has_indirect_ubo_patches {
             for (binding_idx, spec) in pipe.cbuf_bindings.iter().enumerate() {
-                let data = cbufs
-                    .slice_at(binding_idx)
+                let data_len = cbufs
+                    .len_at(binding_idx)
                     .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-                let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
                 let (upload_u64, upload_usize) = validate_cbuf_upload_range(
-                    data.len(),
-                    spec.bound_bytes(data.len()),
+                    data_len,
+                    spec.bound_bytes(data_len),
                     max_uniform_buffer_range,
                 )?;
-                let (buf, offset) = alloc_or_keep_cbuf(
-                    binding_idx,
-                    data,
-                    cbuf_id,
-                    upload_u64,
-                    upload_usize,
-                    &mut ubo_ring,
-                    arena,
-                    transient,
-                    &mut all_ubos_persistent,
-                )?;
+                let (buf, offset) = if let Some((r_id, pos_abs, phys_off, pre_len)) =
+                    cbufs.pre_staged_at(binding_idx)
+                {
+                    let (ring, _) = ubo_ring
+                        .as_mut()
+                        .ok_or(E::RecorderStateViolation("missing_prestaged_ubo_ring"))?;
+                    let ring_buf = ring.vk_buffer();
+                    if ring_buf == vk::Buffer::null()
+                        || r_id != ring.ring_id()
+                        || upload_u64 > u64::from(pre_len)
+                    {
+                        return Err(E::RecorderStateViolation("stale_prestaged_ubo_ring"));
+                    }
+                    ring.note_reuse_back(pos_abs, u64::from(pre_len));
+                    (ring_buf, u64::from(phys_off))
+                } else {
+                    let data = cbufs
+                        .slice_at(binding_idx)
+                        .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+                    let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
+                    alloc_or_keep_cbuf(
+                        binding_idx,
+                        data,
+                        cbuf_id,
+                        upload_u64,
+                        upload_usize,
+                        &mut ubo_ring,
+                        arena,
+                        transient,
+                        &mut all_ubos_persistent,
+                    )?
+                };
                 let desc_offset = if use_dynamic_ubos {
                     push_dynamic_offset(
                         &mut prep_scratch.dyn_offsets,

@@ -892,6 +892,7 @@ pub struct CbufCacheDiag {
     pub slow_l1_miss_epoch_hit: u64,
     pub slow_unarmed_eq: u64,
     pub slow_unarmed_chg: u64,
+    pub slow_prestaged: u64,
     pub slow_armed_inval: u64,
     pub slow_new: u64,
     pub slow_dirty_ssbo: u64,
@@ -916,6 +917,35 @@ pub struct CbufCacheDiag {
 }
 
 const CBUF_SLAB_CAPACITY: usize = 65_536;
+
+#[derive(Clone, Copy)]
+pub(super) struct SpanScratchMeta {
+    va: u64,
+    len: usize,
+    slot_idx: usize,
+    submit_seq: u64,
+    gmmu: u64,
+    host: Option<u64>,
+    global_ep: u64,
+    ni_ep: Option<u64>,
+    clear_gen: u32,
+}
+
+impl Default for SpanScratchMeta {
+    fn default() -> Self {
+        Self {
+            va: 0,
+            len: 0,
+            slot_idx: usize::MAX,
+            submit_seq: 0,
+            gmmu: 0,
+            host: None,
+            global_ep: 0,
+            ni_ep: None,
+            clear_gen: 0,
+        }
+    }
+}
 
 pub(crate) struct CbufReadCache {
     /// Reads past the range of a uniform descriptor give zero (`robustBufferAccess2`).
@@ -943,11 +973,16 @@ pub(crate) struct CbufReadCache {
         )>; NativeRootTables::COUNT],
     >,
     pub(super) read_scratch: Vec<u8>,
+    pub(super) span_scratch: Vec<u8>,
+    pub(super) span_scratch_meta: SpanScratchMeta,
     pub(super) next_cbuf_id: u64,
     pub(super) zero_cbuf_16_id: u64,
     pub(super) submit_seq: u64,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     pub(super) shared_arc_pool: Option<CbufArcPool>,
+    pub(super) back_ubo_ring: Option<Arc<crate::upload_arena::SharedBackUboRing>>,
+    pub(super) back_ring_local_id: u16,
+    pub(super) back_ring_local_safe_end: u64,
     pub(super) local_arc_pool: FxHashMap<usize, Vec<Arc<[u8]>>>,
     pub(super) local_arc_count: usize,
     pub(super) phys_index: super::image_writes::PhysChunkIndex<u32>,
@@ -978,11 +1013,16 @@ impl Default for CbufReadCache {
             zero_inline_ids: FxHashMap::default(),
             native_root_cache: Box::new(std::array::from_fn(|_| None)),
             read_scratch: Vec::new(),
+            span_scratch: Vec::new(),
+            span_scratch_meta: SpanScratchMeta::default(),
             next_cbuf_id: 0,
             zero_cbuf_16_id: 0,
             submit_seq: 0,
             dirty_ssbos: Arc::default(),
             shared_arc_pool: None,
+            back_ubo_ring: None,
+            back_ring_local_id: 0,
+            back_ring_local_safe_end: 0,
             local_arc_pool: FxHashMap::default(),
             local_arc_count: 0,
             phys_index: super::image_writes::PhysChunkIndex::new(),
@@ -1798,6 +1838,7 @@ impl CbufReadCache {
         self.dirty_ssbos.overlaps_exact_va(va, len)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn read_cached_span_fast(
         &mut self,
@@ -1806,12 +1847,194 @@ impl CbufReadCache {
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<CbufData> {
         let epochs = CbufEpochSnapshot::capture(bus, &self.dirty_ssbos);
-        self.read_cached_with_epochs(address, len_usize, len_usize, epochs, None, bus)
-            .ok()
-            .filter(|&(_, _, zeroed_any)| !zeroed_any)
-            .map(|(data, _, _)| data)
+        self.read_cached_tracked_with_epochs_opt(
+            address,
+            len_usize,
+            len_usize,
+            epochs,
+            None,
+            false,
+            bus,
+        )
+        .ok()
+        .filter(|&(_, _, zeroed_any, _, _)| !zeroed_any)
+        .map(|(data, _, _, _, _)| data)
     }
 
+    /// Reads a transient CPU-only byte span (texture handle tables, mesh headers) without
+    /// cloning `CbufData` or cycling `Arc<[u8]>` / `memcmp` on streaming constant buffers.
+    #[inline]
+    pub(super) fn read_span_slice_fast(
+        &mut self,
+        address: GpuVAddr,
+        len_usize: usize,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<&[u8]> {
+        if len_usize == 0 {
+            return Some(&[]);
+        }
+        let va = address.get();
+        let epochs = CbufEpochSnapshot::capture(bus, &self.dirty_ssbos);
+        let overlaps_dirty = epochs.may_overlap_dirty_ssbo(va, len_usize as u64)
+            && self.overlaps_dirty_va(va, len_usize as u64);
+        if !overlaps_dirty
+            && let (Some(inval_gmmu), Some(global_ep)) = (epochs.gmmu, epochs.global)
+        {
+            let m = self.span_scratch_meta;
+            if m.clear_gen == self.clear_gen
+                && m.va == va
+                && m.len == len_usize
+                && m.submit_seq == self.submit_seq
+                && m.gmmu == inval_gmmu
+                && m.host == epochs.host
+                && let Some(entry) = self.slab.get(m.slot_idx)
+                && entry.alive
+                && entry.key == (va, len_usize, len_usize)
+                && (m.global_ep == global_ep
+                    || (m.ni_ep.is_some()
+                        && epochs.non_inline == m.ni_ep
+                        && entry.is_away_from_inline_writes(&self.inline_page_epochs)))
+            {
+                return self.span_scratch.get(..len_usize);
+            }
+            let d_idx = cbuf_direct_index(va, len_usize);
+            let slot_opt = if let Ok(len_u32) = u32::try_from(len_usize)
+                && let Some(pair) = self.direct_cache.get(d_idx)
+            {
+                let cur_gen = self.clear_gen;
+                if pair[0].clear_gen == cur_gen
+                    && pair[0].va == va
+                    && pair[0].read_len == len_u32
+                    && pair[0].len_u32 == len_u32
+                    && pair[0].slab_idx != u32::MAX
+                {
+                    Some(pair[0].slab_idx as usize)
+                } else if pair[1].clear_gen == cur_gen
+                    && pair[1].va == va
+                    && pair[1].read_len == len_u32
+                    && pair[1].len_u32 == len_u32
+                    && pair[1].slab_idx != u32::MAX
+                {
+                    Some(pair[1].slab_idx as usize)
+                } else {
+                    self.key_to_slot.get(&(va, len_usize, len_usize)).copied()
+                }
+            } else {
+                self.key_to_slot.get(&(va, len_usize, len_usize)).copied()
+            };
+            if let Some(slot_idx) = slot_opt
+                && let Some(entry) = self.slab.get_mut(slot_idx)
+                && entry.alive
+                && entry.key == (va, len_usize, len_usize)
+                && !entry.zeroed_any
+                && entry.gmmu_mapping_gen == inval_gmmu
+                && entry.host_mapping_epoch == epochs.host
+            {
+                let cur_submit = self.submit_seq;
+                let is_armed = entry.page_stamps.is_some();
+                let same_submit = entry.submit_seq == cur_submit;
+                // Static / clean / same-submit hit: borrow directly from slab with zero copy.
+                if entry.bytes.as_pre_staged().is_none()
+                    && (epochs.armed.is_none() || is_armed || same_submit)
+                    && (entry.global_write_epoch == global_ep
+                        || (is_armed
+                            && entry.armed_invalidation_epoch.is_some()
+                            && entry.armed_invalidation_epoch == epochs.armed)
+                        || (epochs.non_inline == Some(entry.non_inline_write_epoch)
+                            && entry.is_away_from_inline_writes(&self.inline_page_epochs)))
+                {
+                    entry.last_used_frame = epochs.cur_frame;
+                    if entry.global_write_epoch != global_ep {
+                        entry.global_write_epoch = global_ep;
+                        if let Some(ni) = epochs.non_inline {
+                            entry.non_inline_write_epoch = ni;
+                        }
+                    }
+                    entry.inline_page_seq = self.inline_page_epochs.seq();
+                    entry.submit_seq = cur_submit;
+                    return Some(self.slab[slot_idx].bytes.as_slice());
+                }
+                // Proven-streaming span: read directly via cached physical address(es) into
+                // `span_scratch` with zero GMMU walk, zero `memcmp`, and zero `Arc` churn.
+                if !is_armed
+                    && entry.consecutive_misses >= 1
+                    && !same_submit
+                    && entry.phys_map.mapped_len() == len_usize
+                    && matches!(
+                        entry.phys_map,
+                        CbufPhysMapping::Single { .. } | CbufPhysMapping::Multi { .. }
+                    )
+                {
+                    if self.span_scratch.len() < len_usize {
+                        self.span_scratch.resize(len_usize, 0);
+                    }
+                    if let Some(dst) = self.span_scratch.get_mut(..len_usize) {
+                        let ok = match &entry.phys_map {
+                            CbufPhysMapping::Single { phys, .. } => {
+                                bus.read_physical_bytes(*phys, dst)
+                            }
+                            CbufPhysMapping::Multi { spans, .. } => {
+                                let mut off = 0usize;
+                                let mut all_ok = true;
+                                for &(pa, slen) in spans {
+                                    let end = off.saturating_add(slen);
+                                    let Some(dst_s) = dst.get_mut(off..end) else {
+                                        all_ok = false;
+                                        break;
+                                    };
+                                    if !bus.read_physical_bytes(pa, dst_s) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    off = end;
+                                }
+                                all_ok
+                            }
+                            _ => false,
+                        };
+                        if ok {
+                            entry.last_used_frame = epochs.cur_frame;
+                            self.span_scratch_meta = SpanScratchMeta {
+                                va,
+                                len: len_usize,
+                                slot_idx,
+                                submit_seq: cur_submit,
+                                gmmu: inval_gmmu,
+                                host: epochs.host,
+                                global_ep,
+                                ni_ep: epochs.non_inline,
+                                clear_gen: self.clear_gen,
+                            };
+                            return self.span_scratch.get(..len_usize);
+                        }
+                    }
+                }
+            }
+        }
+        let (data, _, zeroed_any, _, _) = self
+            .read_cached_tracked_with_epochs_opt(
+                address,
+                len_usize,
+                len_usize,
+                epochs,
+                Some(overlaps_dirty),
+                false,
+                bus,
+            )
+            .ok()?;
+        if zeroed_any || data.len() != len_usize {
+            return None;
+        }
+        if self.span_scratch.len() < len_usize {
+            self.span_scratch.resize(len_usize, 0);
+        }
+        self.span_scratch_meta.clear_gen = 0;
+        let dst = self.span_scratch.get_mut(..len_usize)?;
+        dst.copy_from_slice(data.as_slice());
+        self.span_scratch.get(..len_usize)
+    }
+
+    #[cfg(test)]
     #[inline]
     fn read_cached_with_epochs(
         &mut self,
@@ -1822,22 +2045,43 @@ impl CbufReadCache {
         known_overlaps_dirty: Option<bool>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(CbufData, u64, bool), GpuExecError> {
-        let (data, cid, zeroed_any, _, _) = self.read_cached_tracked_with_epochs(
+        let (data, cid, zeroed_any, _, _) = self.read_cached_tracked_with_epochs_opt(
             address,
             read_usize,
             len_usize,
             epochs,
             known_overlaps_dirty,
+            false,
             bus,
         )?;
         Ok((data, cid, zeroed_any))
     }
 
     #[inline]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one sequence of steps over the same state, in the order that they happen"
-    )]
+    fn read_cached_with_epochs_opt_prestage(
+        &mut self,
+        address: GpuVAddr,
+        read_usize: usize,
+        len_usize: usize,
+        epochs: CbufEpochSnapshot,
+        known_overlaps_dirty: Option<bool>,
+        allow_pre_staged: bool,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(CbufData, u64, bool), GpuExecError> {
+        let (data, cid, zeroed_any, _, _) = self.read_cached_tracked_with_epochs_opt(
+            address,
+            read_usize,
+            len_usize,
+            epochs,
+            known_overlaps_dirty,
+            allow_pre_staged,
+            bus,
+        )?;
+        Ok((data, cid, zeroed_any))
+    }
+
+    #[cfg(test)]
+    #[inline]
     fn read_cached_tracked_with_epochs(
         &mut self,
         address: GpuVAddr,
@@ -1845,6 +2089,33 @@ impl CbufReadCache {
         len_usize: usize,
         epochs: CbufEpochSnapshot,
         known_overlaps_dirty: Option<bool>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(CbufData, u64, bool, bool, bool), GpuExecError> {
+        self.read_cached_tracked_with_epochs_opt(
+            address,
+            read_usize,
+            len_usize,
+            epochs,
+            known_overlaps_dirty,
+            false,
+            bus,
+        )
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
+    fn read_cached_tracked_with_epochs_opt(
+        &mut self,
+        address: GpuVAddr,
+        read_usize: usize,
+        len_usize: usize,
+        epochs: CbufEpochSnapshot,
+        known_overlaps_dirty: Option<bool>,
+        allow_pre_staged: bool,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(CbufData, u64, bool, bool, bool), GpuExecError> {
         let va = address.get();
@@ -1904,9 +2175,22 @@ impl CbufReadCache {
                         entry.consecutive_misses = 0;
                         return Ok((entry.bytes.clone(), entry.cbuf_id, true, true, false));
                     }
-                    if map_ok {
+                    let prestaged_hit_ok = match entry.bytes.as_pre_staged() {
+                        None => true,
+                        Some((r_id, pos_abs, _, _)) => {
+                            allow_pre_staged
+                                && entry.submit_seq == cur_submit_seq
+                                && self
+                                    .back_ubo_ring
+                                    .as_ref()
+                                    .is_some_and(|r| r.is_live_for_reuse(r_id, pos_abs))
+                        }
+                    };
+                    if map_ok && prestaged_hit_ok {
                         let is_armed = entry.page_stamps.is_some();
-                        if epochs.armed.is_none() || is_armed || entry.submit_seq == cur_submit_seq
+                        let was_same_submit = entry.submit_seq == cur_submit_seq;
+                        let is_prestaged = entry.bytes.as_pre_staged().is_some();
+                        if epochs.armed.is_none() || is_armed || was_same_submit
                         {
                             let cur_inline_seq = self.inline_page_epochs.seq();
                             if entry.global_write_epoch == global_ep
@@ -1924,7 +2208,9 @@ impl CbufReadCache {
                                 }
                                 entry.inline_page_seq = cur_inline_seq;
                                 entry.submit_seq = cur_submit_seq;
-                                entry.consecutive_misses = 0;
+                                if !was_same_submit && !is_prestaged {
+                                    entry.consecutive_misses = 0;
+                                }
                                 return Ok((
                                     entry.bytes.clone(),
                                     entry.cbuf_id,
@@ -1940,7 +2226,9 @@ impl CbufReadCache {
                                 entry.global_write_epoch = global_ep;
                                 entry.inline_page_seq = cur_inline_seq;
                                 entry.submit_seq = cur_submit_seq;
-                                entry.consecutive_misses = 0;
+                                if !was_same_submit && !is_prestaged {
+                                    entry.consecutive_misses = 0;
+                                }
                                 return Ok((
                                     entry.bytes.clone(),
                                     entry.cbuf_id,
@@ -1960,7 +2248,9 @@ impl CbufReadCache {
                                 entry.global_write_epoch = global_ep;
                                 entry.inline_page_seq = cur_inline_seq;
                                 entry.submit_seq = cur_submit_seq;
-                                entry.consecutive_misses = 0;
+                                if !was_same_submit && !is_prestaged {
+                                    entry.consecutive_misses = 0;
+                                }
                                 return Ok((
                                     entry.bytes.clone(),
                                     entry.cbuf_id,
@@ -1987,7 +2277,9 @@ impl CbufReadCache {
                                 entry.global_write_epoch = global_ep;
                                 entry.inline_page_seq = cur_inline_seq;
                                 entry.submit_seq = cur_submit_seq;
-                                entry.consecutive_misses = 0;
+                                if !was_same_submit && !is_prestaged {
+                                    entry.consecutive_misses = 0;
+                                }
                                 return Ok((
                                     entry.bytes.clone(),
                                     entry.cbuf_id,
@@ -2009,7 +2301,9 @@ impl CbufReadCache {
                                 entry.inline_page_seq = cur_inline_seq;
                                 entry.armed_invalidation_epoch = epochs.armed;
                                 entry.submit_seq = cur_submit_seq;
-                                entry.consecutive_misses = 0;
+                                if !was_same_submit && !is_prestaged {
+                                    entry.consecutive_misses = 0;
+                                }
                                 return Ok((
                                     entry.bytes.clone(),
                                     entry.cbuf_id,
@@ -2037,7 +2331,9 @@ impl CbufReadCache {
                                     entry.armed_invalidation_epoch = epochs.armed;
                                     entry.armed_region_epoch = armed_region_epoch;
                                 }
-                                entry.consecutive_misses = 0;
+                                if !was_same_submit && !is_prestaged {
+                                    entry.consecutive_misses = 0;
+                                }
                                 return Ok((
                                     entry.bytes.clone(),
                                     entry.cbuf_id,
@@ -2057,6 +2353,7 @@ impl CbufReadCache {
             len_usize,
             epochs,
             overlaps_dirty_ssbo,
+            allow_pre_staged,
             d_idx,
             l1_slot,
             bus,
@@ -2076,6 +2373,7 @@ impl CbufReadCache {
         len_usize: usize,
         epochs: CbufEpochSnapshot,
         overlaps_dirty_ssbo: bool,
+        allow_pre_staged: bool,
         d_idx: usize,
         l1_slot: Option<usize>,
         bus: &mut dyn GpuMemoryBus,
@@ -2158,12 +2456,26 @@ impl CbufReadCache {
                     self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                 return Ok((entry.bytes.clone(), entry.cbuf_id, true, true, false));
             }
-            if map_ok && can_trust_epochs {
+            let is_prestaged = entry.bytes.as_pre_staged().is_some();
+            let prestaged_hit_ok = match entry.bytes.as_pre_staged() {
+                None => true,
+                Some((r_id, pos_abs, _, _)) => {
+                    allow_pre_staged
+                        && same_submit
+                        && self
+                            .back_ubo_ring
+                            .as_ref()
+                            .is_some_and(|r| r.is_live_for_reuse(r_id, pos_abs))
+                }
+            };
+            if map_ok && can_trust_epochs && prestaged_hit_ok {
                 if entry.global_write_epoch == global_ep {
                     // The other numbers may count a write already that this one does not show.
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
-                    entry.consecutive_misses = 0;
+                    if !same_submit && !is_prestaged {
+                        entry.consecutive_misses = 0;
+                    }
                     self.diag.slow_l1_miss_epoch_hit =
                         self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                     return Ok((
@@ -2181,7 +2493,9 @@ impl CbufReadCache {
                     entry.global_write_epoch = global_ep;
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
-                    entry.consecutive_misses = 0;
+                    if !same_submit && !is_prestaged {
+                        entry.consecutive_misses = 0;
+                    }
                     self.diag.slow_l1_miss_epoch_hit =
                         self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                     return Ok((
@@ -2203,7 +2517,9 @@ impl CbufReadCache {
                     entry.global_write_epoch = global_ep;
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
-                    entry.consecutive_misses = 0;
+                    if !same_submit && !is_prestaged {
+                        entry.consecutive_misses = 0;
+                    }
                     self.diag.slow_l1_miss_epoch_hit =
                         self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                     return Ok((
@@ -2235,7 +2551,9 @@ impl CbufReadCache {
                     entry.global_write_epoch = global_ep;
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
-                    entry.consecutive_misses = 0;
+                    if !same_submit && !is_prestaged {
+                        entry.consecutive_misses = 0;
+                    }
                     self.diag.slow_l1_miss_epoch_hit =
                         self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                     return Ok((
@@ -2476,6 +2794,89 @@ impl CbufReadCache {
             };
             let mut non_inline_region_write_epoch = checked_ni_reg_ep
                 .unwrap_or_else(|| entry.non_inline_region_write_epoch_now(read_usize, bus));
+            let try_direct_prestage = allow_pre_staged
+                && map_ok
+                && !is_armed
+                && entry.consecutive_misses >= 2
+                && self.back_ubo_ring.is_some()
+                && matches!(
+                    entry.phys_map,
+                    CbufPhysMapping::Single { .. } | CbufPhysMapping::Multi { .. }
+                );
+            // Direct zero-copy streaming into the shared persistent `UboRingBuffer` for proven
+            // streaming (`consecutive_misses >= 2`) GPU-only (`!is_cpu_read`) constant buffers:
+            // eliminates `memcmp`, `Arc<[u8]>` pool churn, and worker-side UBO `memcpy` +
+            // `UniformKeepCache` pollution in one shot.
+            if try_direct_prestage
+                && let Some(shared_ring) = self.back_ubo_ring.as_ref()
+            {
+                let mapped_len = entry.phys_map.mapped_len();
+                let data_len = mapped_len.min(len_usize);
+                if mapped_len > 0
+                    && let Some((ring_id, aligned_abs, phys_off)) = shared_ring.try_write_with(
+                        len_usize,
+                        &mut self.back_ring_local_id,
+                        &mut self.back_ring_local_safe_end,
+                        |dst| {
+                            let (data_part, tail_part) = dst.split_at_mut(data_len);
+                            let ok = match &entry.phys_map {
+                                CbufPhysMapping::Single { phys, .. } => {
+                                    bus.read_physical_bytes(*phys, data_part)
+                                }
+                                CbufPhysMapping::Multi { spans, .. } => {
+                                    let mut off = 0usize;
+                                    let mut all_ok = true;
+                                    for &(pa, slen) in spans {
+                                        let end = off.saturating_add(slen);
+                                        let Some(dst_s) = data_part.get_mut(off..end) else {
+                                            all_ok = false;
+                                            break;
+                                        };
+                                        if !bus.read_physical_bytes(pa, dst_s) {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        off = end;
+                                    }
+                                    all_ok
+                                }
+                                _ => false,
+                            };
+                            if ok && !tail_part.is_empty() {
+                                tail_part.fill(0);
+                            }
+                            ok
+                        },
+                    )
+                    && let Ok(len_u32) = u32::try_from(len_usize)
+                {
+                    let staged = CbufData::pre_staged(ring_id, aligned_abs, phys_off, len_u32);
+                    let old = std::mem::replace(&mut entry.bytes, staged.clone());
+                    if let CbufData::Shared(mut old_arc) = old
+                        && Arc::get_mut(&mut old_arc).is_some()
+                    {
+                        return_unique_local_arc(
+                            &mut self.local_arc_pool,
+                            &mut self.local_arc_count,
+                            old_arc,
+                        );
+                    }
+                    entry.cbuf_id = 0;
+                    entry.global_write_epoch = global_ep;
+                    entry.non_inline_write_epoch = cur_non_inline;
+                    entry.inline_page_seq = cur_inline_seq;
+                    entry.region_write_epoch = region_write_epoch;
+                    entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
+                    if let Some(ni_box) = entry.ni_page_epochs.as_deref_mut() {
+                        ni_box.1 = 0;
+                    }
+                    entry.submit_seq = cur_submit_seq;
+                    entry.consecutive_misses = entry.consecutive_misses.saturating_add(1);
+                    Self::reset_clean_observations(entry);
+                    self.diag.slow_prestaged = self.diag.slow_prestaged.saturating_add(1);
+                    return Ok((staged, 0, entry.zeroed_any, false, false));
+                }
+            }
             // Capture per-4 KiB-page non-inline epochs BEFORE reading guest DRAM so unarmed static
             // cbufs (including `hot_cbuf_pages` and `zeroed_any` prefix entries) survive unrelated
             // non-inline writes elsewhere in the same 2 MiB region with zero `VirtualProtect`.
@@ -3842,14 +4243,16 @@ pub(super) fn fetch_compute_cbufs_cached_into(
                 }
             }
         }
-        let (data, cid, zeroed_any, hit, dirty_bypass) = cbuf_cache.read_cached_tracked_with_epochs(
-            cb.address,
-            read_len,
-            clamped_len,
-            epochs,
-            known_overlaps_dirty,
-            bus,
-        )?;
+        let (data, cid, zeroed_any, hit, dirty_bypass) =
+            cbuf_cache.read_cached_tracked_with_epochs_opt(
+                cb.address,
+                read_len,
+                clamped_len,
+                epochs,
+                known_overlaps_dirty,
+                !is_cpu_read,
+                bus,
+            )?;
         if hit {
             *out_hits = out_hits.saturating_add(1);
         } else {
@@ -4115,12 +4518,13 @@ fn fetch_stage_cbufs_cached(
                 continue;
             }
         }
-        let (data, cid, zeroed_any) = cbuf_cache.read_cached_with_epochs(
+        let (data, cid, zeroed_any) = cbuf_cache.read_cached_with_epochs_opt_prestage(
             bound.address,
             read_usize,
             len_usize,
             ep,
             known_overlaps_dirty,
+            !is_cpu_read && expected.is_none(),
             bus,
         )?;
         if let Some(expected) = expected
@@ -4575,12 +4979,13 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
                 continue;
             }
         }
-        let (data, cid, zeroed_any) = cbuf_cache.read_cached_with_epochs(
+        let (data, cid, zeroed_any) = cbuf_cache.read_cached_with_epochs_opt_prestage(
             bound_val.address,
             read_usize,
             len_usize,
             ep,
             known_overlaps_dirty,
+            !is_cpu_read,
             bus,
         )?;
         if zeroed_any {

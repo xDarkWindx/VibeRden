@@ -341,185 +341,124 @@ fn read_stage_tex_handles_slow(
 ) -> Result<(), GpuExecError> {
     const STACK_BATCH_CAP: usize = 256;
     const CBUF_CACHE_BATCH_CAP: usize = 4096;
-    enum CachedTexCbSlice<'a> {
-        Borrowed(&'a [u8]),
-        Cached {
-            base_off: u32,
-            data: CbufData,
-        },
-        Stack {
-            base_off: u32,
-            len: u16,
-            buf: [u8; STACK_BATCH_CAP],
-        },
-        None,
-    }
     let mut cbuf_cache = cbuf_cache;
-    let mut cached_slot: Option<(u32, Maxwell3dConstBufferBinding, CachedTexCbSlice<'_>)> = None;
-    for tex in bindings {
-        let cb_slot = tex.cbuf_binding.unwrap_or(tex_cb_index);
-        let handle = if NativeRootTables::is_bank(cb_slot) {
-            viberden_shader::ir::read_handle(tex.cbuf_byte_offset, |offset| {
+    let mut idx = 0_usize;
+    while let Some(first_tex) = bindings.get(idx) {
+        let cb_slot = first_tex.cbuf_binding.unwrap_or(tex_cb_index);
+        if NativeRootTables::is_bank(cb_slot) {
+            let handle = viberden_shader::ir::read_handle(first_tex.cbuf_byte_offset, |offset| {
                 read_native_root_table_word(
                     native_root_tables,
                     cb_slot,
                     offset,
                     "maxwell3d_tex_handle_oob",
                 )
-            })?
-        } else {
-            let need_refresh = !matches!(cached_slot, Some((s, _, _)) if s == cb_slot);
-            if need_refresh {
-                let cb_idx = usize::try_from(cb_slot)
-                    .ok()
-                    .filter(|&i| i < stage_cbufs.len())
-                    .ok_or(GpuExecError::InvalidSurface(
-                        "maxwell3d_tex_cb_out_of_range",
-                    ))?;
-                let tex_cb = stage_cbufs
-                    .get(cb_idx)
-                    .and_then(|c| *c)
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"))?;
-                let borrowed = already_fetched_cbufs
-                    .iter()
-                    .find(|(st, s, _)| *st == stage && *s == cb_slot)
-                    .map(|(_, _, data)| data.as_ref());
-                let mut min_off = u32::MAX;
-                let mut max_end = 0u32;
-                let mut word_reads = 0usize;
-                if bindings.len() == 1 {
-                    let (w0, w1_opt) =
-                        viberden_shader::ir::handle_word_offsets(tex.cbuf_byte_offset);
-                    min_off = w0;
-                    max_end = w0.saturating_add(4);
-                    word_reads = 1;
-                    if let Some(w1) = w1_opt {
-                        min_off = min_off.min(w1);
-                        max_end = max_end.max(w1.saturating_add(4));
-                        word_reads = 2;
-                    }
-                } else {
-                    for b in bindings {
-                        if b.cbuf_binding.unwrap_or(tex_cb_index) == cb_slot {
-                            let (w0, w1_opt) =
-                                viberden_shader::ir::handle_word_offsets(b.cbuf_byte_offset);
-                            min_off = min_off.min(w0);
-                            max_end = max_end.max(w0.saturating_add(4));
-                            word_reads = word_reads.saturating_add(1);
-                            if let Some(w1) = w1_opt {
-                                min_off = min_off.min(w1);
-                                max_end = max_end.max(w1.saturating_add(4));
-                                word_reads = word_reads.saturating_add(1);
-                            }
-                        }
-                    }
-                }
-                let slice_kind = if let Some(sl) = borrowed
-                    && max_end <= tex_cb.size
-                    && usize::try_from(max_end).is_ok_and(|end| end <= sl.len())
-                {
-                    CachedTexCbSlice::Borrowed(sl)
-                } else if min_off < max_end
-                    && max_end <= tex_cb.size
-                    && tex_cb.address.get() != 0
-                    && let Ok(span_usize) = usize::try_from(max_end.saturating_sub(min_off))
-                    && span_usize <= CBUF_CACHE_BATCH_CAP
-                    && let Some(addr) = tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
-                {
-                    if let Some(cache) = cbuf_cache.as_deref_mut()
-                        && let Some(data) = cache.read_cached_span_fast(addr, span_usize, bus)
-                    {
-                        CachedTexCbSlice::Cached {
-                            base_off: min_off,
-                            data,
-                        }
-                    } else if word_reads >= 2
-                        && span_usize <= STACK_BATCH_CAP
-                        && let Ok(len_u16) = u16::try_from(span_usize)
-                    {
-                        let mut buf = [0u8; STACK_BATCH_CAP];
-                        if let Some(dst) = buf.get_mut(..span_usize)
-                            && bus.read_gpu(addr, dst).is_ok()
-                        {
-                            CachedTexCbSlice::Stack {
-                                base_off: min_off,
-                                len: len_u16,
-                                buf,
-                            }
-                        } else if let Some(sl) = borrowed {
-                            CachedTexCbSlice::Borrowed(sl)
-                        } else {
-                            CachedTexCbSlice::None
-                        }
-                    } else if let Some(sl) = borrowed {
-                        CachedTexCbSlice::Borrowed(sl)
-                    } else {
-                        CachedTexCbSlice::None
-                    }
-                } else if let Some(sl) = borrowed {
-                    CachedTexCbSlice::Borrowed(sl)
-                } else {
-                    CachedTexCbSlice::None
-                };
-                cached_slot = Some((cb_slot, tex_cb, slice_kind));
+            })?;
+            out_handles.push(TextureHandle::decode_pair(handle, via_header_index));
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        let mut run_end = idx.saturating_add(1);
+        while let Some(next_tex) = bindings.get(run_end) {
+            if next_tex.cbuf_binding.unwrap_or(tex_cb_index) != cb_slot {
+                break;
             }
-            let Some((_, tex_cb, ref slice_kind)) = cached_slot else {
-                return Err(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"));
-            };
-            viberden_shader::ir::read_handle(tex.cbuf_byte_offset, |offset| {
+            run_end = run_end.saturating_add(1);
+        }
+        let run = bindings.get(idx..run_end).unwrap_or(&[]);
+        idx = run_end;
+        let cb_idx = usize::try_from(cb_slot)
+            .ok()
+            .filter(|&i| i < stage_cbufs.len())
+            .ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_tex_cb_out_of_range",
+            ))?;
+        let tex_cb = stage_cbufs
+            .get(cb_idx)
+            .and_then(|c| *c)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"))?;
+        let borrowed = already_fetched_cbufs
+            .iter()
+            .find(|(st, s, _)| *st == stage && *s == cb_slot)
+            .map(|(_, _, data)| data.as_ref());
+        let mut min_off = u32::MAX;
+        let mut max_end = 0u32;
+        let mut word_reads = 0usize;
+        if run.len() == 1 {
+            let (w0, w1_opt) =
+                viberden_shader::ir::handle_word_offsets(first_tex.cbuf_byte_offset);
+            min_off = w0;
+            max_end = w0.saturating_add(4);
+            word_reads = 1;
+            if let Some(w1) = w1_opt {
+                min_off = min_off.min(w1);
+                max_end = max_end.max(w1.saturating_add(4));
+                word_reads = 2;
+            }
+        } else {
+            for b in run {
+                let (w0, w1_opt) = viberden_shader::ir::handle_word_offsets(b.cbuf_byte_offset);
+                min_off = min_off.min(w0);
+                max_end = max_end.max(w0.saturating_add(4));
+                word_reads = word_reads.saturating_add(1);
+                if let Some(w1) = w1_opt {
+                    min_off = min_off.min(w1);
+                    max_end = max_end.max(w1.saturating_add(4));
+                    word_reads = word_reads.saturating_add(1);
+                }
+            }
+        }
+        let mut stack_buf = [0u8; STACK_BATCH_CAP];
+        let slice_view: Option<(u32, &[u8])> = if let Some(sl) = borrowed
+            && max_end <= tex_cb.size
+            && usize::try_from(max_end).is_ok_and(|end| end <= sl.len())
+        {
+            Some((0, sl))
+        } else if min_off < max_end
+            && max_end <= tex_cb.size
+            && tex_cb.address.get() != 0
+            && let Ok(span_usize) = usize::try_from(max_end.saturating_sub(min_off))
+            && span_usize <= CBUF_CACHE_BATCH_CAP
+            && let Some(addr) = tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
+        {
+            if let Some(cache) = cbuf_cache.as_deref_mut()
+                && let Some(data) = cache.read_span_slice_fast(addr, span_usize, bus)
+            {
+                Some((min_off, data))
+            } else if word_reads >= 2
+                && span_usize <= STACK_BATCH_CAP
+                && let Some(dst) = stack_buf.get_mut(..span_usize)
+                && bus.read_gpu(addr, dst).is_ok()
+            {
+                Some((min_off, stack_buf.get(..span_usize).unwrap_or(&[])))
+            } else {
+                borrowed.map(|sl| (0, sl))
+            }
+        } else {
+            borrowed.map(|sl| (0, sl))
+        };
+        for tex in run {
+            let handle = viberden_shader::ir::read_handle(tex.cbuf_byte_offset, |offset| {
                 let end_u64 = u64::from(offset)
                     .checked_add(4)
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_tex_handle_oob"))?;
-                if end_u64 <= u64::from(tex_cb.size) {
-                    match slice_kind {
-                        CachedTexCbSlice::Borrowed(data) => {
-                            if let (Ok(start), Ok(end)) =
-                                (usize::try_from(offset), usize::try_from(end_u64))
-                                && let Some(chunk) = data.get(start..end)
-                            {
-                                let mut raw = [0u8; 4];
-                                raw.copy_from_slice(chunk);
-                                return Ok(u32::from_le_bytes(raw));
-                            }
-                        }
-                        CachedTexCbSlice::Cached { base_off, data } => {
-                            if offset >= *base_off
-                                && let (Ok(start), Ok(end)) = (
-                                    usize::try_from(offset.saturating_sub(*base_off)),
-                                    usize::try_from(
-                                        offset.saturating_sub(*base_off).saturating_add(4),
-                                    ),
-                                )
-                                && let Some(chunk) = data.as_slice().get(start..end)
-                            {
-                                let mut raw = [0u8; 4];
-                                raw.copy_from_slice(chunk);
-                                return Ok(u32::from_le_bytes(raw));
-                            }
-                        }
-                        CachedTexCbSlice::Stack { base_off, len, buf } => {
-                            if offset >= *base_off
-                                && let (Ok(start), Ok(end)) = (
-                                    usize::try_from(offset.saturating_sub(*base_off)),
-                                    usize::try_from(
-                                        offset.saturating_sub(*base_off).saturating_add(4),
-                                    ),
-                                )
-                                && end <= usize::from(*len)
-                                && let Some(chunk) = buf.get(start..end)
-                            {
-                                let mut raw = [0u8; 4];
-                                raw.copy_from_slice(chunk);
-                                return Ok(u32::from_le_bytes(raw));
-                            }
-                        }
-                        CachedTexCbSlice::None => {}
-                    }
+                if end_u64 <= u64::from(tex_cb.size)
+                    && let Some((base_off, data)) = slice_view
+                    && offset >= base_off
+                    && let (Ok(start), Ok(end)) = (
+                        usize::try_from(offset.saturating_sub(base_off)),
+                        usize::try_from(offset.saturating_sub(base_off).saturating_add(4)),
+                    )
+                    && let Some(chunk) = data.get(start..end)
+                {
+                    let mut raw = [0u8; 4];
+                    raw.copy_from_slice(chunk);
+                    return Ok(u32::from_le_bytes(raw));
                 }
                 read_cbuf_word(&tex_cb, offset, "maxwell3d_tex_handle_oob", bus)
-            })?
-        };
-        out_handles.push(TextureHandle::decode_pair(handle, via_header_index));
+            })?;
+            out_handles.push(TextureHandle::decode_pair(handle, via_header_index));
+        }
     }
     Ok(())
 }

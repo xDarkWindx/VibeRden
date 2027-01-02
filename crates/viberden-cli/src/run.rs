@@ -29283,11 +29283,12 @@ fn finish_run_session_artifacts(
         let cd = summary.gpu_exec_diag.cbuf_diag;
         if cd != viberden_gpu_vk::CbufCacheDiag::default() {
             writer.write_config_line(&format!(
-                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} arm_inval={} inv_why=(inl:{} ni:{} mp:{}) new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={} eq_cf=(0:{} 1:{} 2+:{} cs16:{} blk:{} blk_pg:{}) cf2p_why=(z:{} ss:{} c2:{} sm:{} oth:{})",
+                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} prestaged={} arm_inval={} inv_why=(inl:{} ni:{} mp:{}) new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={} eq_cf=(0:{} 1:{} 2+:{} cs16:{} blk:{} blk_pg:{}) cf2p_why=(z:{} ss:{} c2:{} sm:{} oth:{})",
                 cd.slow_l1_miss_epoch_hit,
                 cd.slow_unarmed_eq,
                 cd.unarmed_eq_bytes,
                 cd.slow_unarmed_chg,
+                cd.slow_prestaged,
                 cd.slow_armed_inval,
                 cd.arm_inval_inline,
                 cd.arm_inval_non_inline,

@@ -40,6 +40,7 @@ pub(super) struct InFlightBatch {
     pub(super) upload_arena: Option<UploadArena>,
     pub(super) ubo_ring_min_ref_abs: Option<u64>,
     pub(super) ubo_static_min_ref_abs: Option<u64>,
+    pub(super) ubo_back_min_ref_abs: Option<u64>,
     pub(super) transient: DrawTransient,
     pub(super) fence: GpuFenceSeq,
 }
@@ -461,6 +462,7 @@ impl Maxwell3dVkSession {
     fn recompute_oldest_in_flight_ubo_ref(&mut self) {
         let mut min_dyn: Option<u64> = None;
         let mut min_static: Option<u64> = None;
+        let mut min_back: Option<u64> = None;
         for b in &self.in_flight_batches {
             if let Some(m) = b.ubo_ring_min_ref_abs {
                 min_dyn = Some(min_dyn.map_or(m, |cur| cur.min(m)));
@@ -468,9 +470,29 @@ impl Maxwell3dVkSession {
             if let Some(m) = b.ubo_static_min_ref_abs {
                 min_static = Some(min_static.map_or(m, |cur| cur.min(m)));
             }
+            if let Some(m) = b.ubo_back_min_ref_abs {
+                min_back = Some(min_back.map_or(m, |cur| cur.min(m)));
+            }
         }
         self.oldest_in_flight_ubo_ref_abs = min_dyn;
         self.oldest_in_flight_ubo_static_ref_abs = min_static;
+        self.oldest_in_flight_ubo_back_ref_abs = min_back;
+        let effective_back_min = match (min_back, self.ubo_ring.batch_back_min_ref_abs()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // Every unconsumed draw still queued in FIFO channels was produced at or after
+        // `last_consumed_back_end_abs`, so any same-submit reuse it carries is at
+        // `>= last_consumed_back_end_abs - BACK_UBO_REUSE_WINDOW`. Taking the minimum of that
+        // channel floor with live GPU/pending refs makes overwrite impossible even across batches.
+        let channel_floor = self
+            .ubo_ring
+            .last_consumed_back_end_abs()
+            .saturating_sub(crate::upload_arena::BACK_UBO_REUSE_WINDOW);
+        let oldest_live_back = effective_back_min.map_or(channel_floor, |m| m.min(channel_floor));
+        self.ubo_ring.publish_back_safe_end(
+            oldest_live_back.saturating_add(crate::upload_arena::BACK_UBO_RING_BYTES),
+        );
     }
 
     /// Ensures `self.ubo_ring` has at least `need_bytes` of safe non-overlapping headroom in its
@@ -713,6 +735,8 @@ impl Maxwell3dVkSession {
         }
         self.oldest_in_flight_ubo_ref_abs = None;
         self.oldest_in_flight_ubo_static_ref_abs = None;
+        self.oldest_in_flight_ubo_back_ref_abs = None;
+        self.recompute_oldest_in_flight_ubo_ref();
         self.wait_side_queue_idle()?;
         self.recycle_stale_eager_readbacks(u64::MAX);
         self.flush_gpu_prof_timestamps();
@@ -1139,7 +1163,7 @@ impl Maxwell3dVkSession {
             (None, None)
         };
         let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
-        let (ubo_ring_min_ref_abs, ubo_static_min_ref_abs) =
+        let (ubo_ring_min_ref_abs, ubo_static_min_ref_abs, ubo_back_min_ref_abs) =
             self.ubo_ring.take_batch_watermarks();
         let retired_persistent_pools = std::mem::take(&mut self.pending_retired_persistent_pools);
         self.batch_retained_pipelines.clear();
@@ -1156,6 +1180,12 @@ impl Maxwell3dVkSession {
                     .map_or(m, |cur| cur.min(m)),
             );
         }
+        if let Some(m) = ubo_back_min_ref_abs {
+            self.oldest_in_flight_ubo_back_ref_abs = Some(
+                self.oldest_in_flight_ubo_back_ref_abs
+                    .map_or(m, |cur| cur.min(m)),
+            );
+        }
         self.in_flight_batches.push_back(InFlightBatch {
             cb,
             upload_cb,
@@ -1164,6 +1194,7 @@ impl Maxwell3dVkSession {
             upload_arena: old_arena,
             ubo_ring_min_ref_abs,
             ubo_static_min_ref_abs,
+            ubo_back_min_ref_abs,
             transient: old_transient,
             fence: next_fence,
         });

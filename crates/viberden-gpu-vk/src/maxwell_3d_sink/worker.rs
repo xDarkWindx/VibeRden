@@ -416,10 +416,48 @@ pub(crate) enum CbufData {
         len: u16,
         data: [u8; Self::INLINE],
     },
+    /// Streaming constant buffer written directly by `gpu-back` into the shared persistent
+    /// `UboRingBuffer` (`[BACK_UBO_RING_BASE, UBO_RING_TOTAL_BYTES)`). Packs `ring_id` in the
+    /// high 16 bits and 48-bit `pos_abs` in the low 48 bits of `packed_pos` so `CbufData` stays
+    /// 24 bytes (zero heap alloc, zero `Arc` refcount, zero worker `memcpy`).
+    PreStaged {
+        packed_pos: u64,
+        phys_off: u32,
+        len: u32,
+    },
 }
 
 impl CbufData {
     pub(crate) const INLINE: usize = 16;
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn pre_staged(ring_id: u16, pos_abs: u64, phys_off: u32, len: u32) -> Self {
+        let packed_pos = ((ring_id as u64) << 48) | (pos_abs & ((1_u64 << 48) - 1));
+        Self::PreStaged {
+            packed_pos,
+            phys_off,
+            len,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_pre_staged(&self) -> Option<(u16, u64, u32, u32)> {
+        match *self {
+            Self::PreStaged {
+                packed_pos,
+                phys_off,
+                len,
+            } => Some((
+                (packed_pos >> 48) as u16,
+                packed_pos & ((1_u64 << 48) - 1),
+                phys_off,
+                len,
+            )),
+            _ => None,
+        }
+    }
 
     #[inline]
     #[must_use]
@@ -447,7 +485,7 @@ impl CbufData {
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::Found(_, len) => *len as usize,
+            Self::Found(_, len) | Self::PreStaged { len, .. } => *len as usize,
             Self::Shared(arc) => arc.len(),
             Self::Inline { len, .. } => usize::from(*len),
         }
@@ -460,6 +498,7 @@ impl CbufData {
             Self::Found(arc, _) => arc.bytes.as_slice(),
             Self::Shared(arc) => arc.as_ref(),
             Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::PreStaged { .. } => &[],
         }
     }
 }
@@ -1868,6 +1907,7 @@ pub(super) struct WorkerState {
     /// `DEVICE_LOCAL` heap bytes of the live device (`0` until the worker opens it); sizes the
     /// decoded-texture cache the same way the worker sizes its resident textures.
     pub(super) device_local_bytes: Arc<AtomicU64>,
+    pub(super) back_ubo_ring: Arc<crate::upload_arena::SharedBackUboRing>,
     pub(super) depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pub(super) pipelines_evicted: Arc<AtomicU64>,
     pub(super) pipeline_cache_loaded: Arc<AtomicU64>,
@@ -2549,6 +2589,7 @@ impl WorkerState {
             self.save_pipeline_cache_if_configured();
             self.cpu_copies.drop_copies();
             if let Some(mut old) = self.session.take() {
+                self.back_ubo_ring.revoke();
                 self.session_dev = None;
                 *self
                     .urgent_early_land
@@ -2627,6 +2668,9 @@ impl WorkerState {
             }
             session.set_perf_atomics(Arc::clone(&self.perf));
             session.set_shared_image_id(Arc::clone(&self.shared_next_image_id));
+            if self.config.residency_mode == GpuResidencyMode::Resident {
+                session.attach_back_ubo_ring(Arc::clone(&self.back_ubo_ring));
+            }
             session.set_deferred_vk_destroy(
                 self.drop_worker
                     .as_ref()
@@ -3631,6 +3675,7 @@ impl WorkerState {
         self.session_dev = None;
         let res = match self.session.take() {
             Some(session) => {
+                self.back_ubo_ring.revoke();
                 *self
                     .urgent_early_land
                     .session_alive
@@ -5551,6 +5596,7 @@ impl WorkerState {
         self.sample_vram();
         self.session_dev = None;
         if let Some(session) = self.session.take() {
+            self.back_ubo_ring.revoke();
             *self
                 .urgent_early_land
                 .session_alive

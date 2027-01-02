@@ -828,6 +828,11 @@ impl VkBufferEntry {
         })
     }
 
+    #[inline]
+    pub(crate) const fn mapped_ptr(&self) -> Option<ptr::NonNull<u8>> {
+        self.mapped_ptr
+    }
+
     pub(crate) fn create(
         ctx: &VkHeadlessContext,
         size_bytes: u64,

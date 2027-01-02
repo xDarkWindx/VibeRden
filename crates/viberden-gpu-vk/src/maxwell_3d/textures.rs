@@ -132,7 +132,8 @@ impl BoundTextureMap {
     }
 
     /// Ultra-fast slot update for pre-resolved resident bank hits: updates `fast[idx]` in place
-    /// and skips bumping `mut_gen` when `(view, sampler, layout, buffer_view)` is already identical.
+    /// and skips both `mark_slot_mutated` and `mut_gen` when the bound image/view/sampler/layout
+    /// is already identical.
     #[inline]
     pub(super) fn set_resolved_fast(
         &mut self,
@@ -142,36 +143,56 @@ impl BoundTextureMap {
         view: vk::ImageView,
         sampler: vk::Sampler,
     ) {
-        let val = BoundTextureSlot {
-            image,
-            view,
-            buffer_view: vk::BufferView::null(),
-            sampler,
-            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            fast_hit: None,
-        };
         if let Some(idx) = Self::fast_idx(stage, slot) {
-            self.mark_slot_mutated(stage, slot);
             if let Some(cell) = self.fast.get_mut(idx) {
+                if let Some(p) = cell.as_ref()
+                    && p.image == image
+                    && p.view == view
+                    && p.sampler == sampler
+                    && p.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    && p.buffer_view == vk::BufferView::null()
+                {
+                    return;
+                }
                 let changed = cell.as_ref().is_none_or(|p| {
                     p.view != view
                         || p.sampler != sampler
                         || p.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                         || p.buffer_view != vk::BufferView::null()
                 });
-                let was_none = cell.replace(val).is_none();
+                let was_none = cell
+                    .replace(BoundTextureSlot {
+                        image,
+                        view,
+                        buffer_view: vk::BufferView::null(),
+                        sampler,
+                        layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        fast_hit: None,
+                    })
+                    .is_none();
                 if was_none
                     && let Ok(idx16) = u16::try_from(idx)
                 {
                     self.fast_occupied.push(idx16);
                 }
+                self.mark_slot_mutated(stage, slot);
                 if changed {
                     self.bump_mut_gen();
                 }
             }
         } else {
             self.bump_mut_gen();
-            let _ = self.overflow.insert((stage, slot), val);
+            let _ = self.overflow.insert(
+                (stage, slot),
+                BoundTextureSlot {
+                    image,
+                    view,
+                    buffer_view: vk::BufferView::null(),
+                    sampler,
+                    layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    fast_hit: None,
+                },
+            );
         }
     }
 
@@ -182,19 +203,25 @@ impl BoundTextureMap {
         val: BoundTextureSlot,
     ) -> Option<BoundTextureSlot> {
         if let Some(idx) = Self::fast_idx(stage, slot) {
-            self.mark_slot_mutated(stage, slot);
             let cell = self.fast.get_mut(idx)?;
-            let changed = cell.as_ref().is_none_or(|p| {
-                p.view != val.view
-                    || p.sampler != val.sampler
-                    || p.layout != val.layout
-                    || p.buffer_view != val.buffer_view
-            });
+            let (changed, image_changed) = match cell.as_ref() {
+                Some(p) => (
+                    p.view != val.view
+                        || p.sampler != val.sampler
+                        || p.layout != val.layout
+                        || p.buffer_view != val.buffer_view,
+                    p.image != val.image,
+                ),
+                None => (true, true),
+            };
             let prev = cell.replace(val);
             if prev.is_none()
                 && let Ok(idx16) = u16::try_from(idx)
             {
                 self.fast_occupied.push(idx16);
+            }
+            if changed || image_changed {
+                self.mark_slot_mutated(stage, slot);
             }
             if changed {
                 self.bump_mut_gen();

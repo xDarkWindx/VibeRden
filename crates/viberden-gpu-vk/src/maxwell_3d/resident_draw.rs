@@ -1300,7 +1300,7 @@ impl Maxwell3dVkSession {
             let req_rt_len = req.rts.len().max(1);
             let req_zeta_fmt = req.zeta.map(|z| z.depth_format);
             let pipe_l0_idx =
-                usize::try_from(req.preamble_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+                usize::try_from(req.preamble_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57)
                     .unwrap_or(0);
             if l0_eligible
                 && self.pool.pipelines_evicted() == self.local_pipe_evicted_seen

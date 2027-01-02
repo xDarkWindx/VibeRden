@@ -260,7 +260,12 @@ impl Maxwell3dVkSession {
         if req.guest_levels.is_empty() {
             let written = self.resident_surfaces.written();
             let cur_deferred_gen = self.deferred_rests_gen;
-            for hit in self.mip_chain_l1.iter_mut().flatten() {
+            let mut hit_idx = None;
+            let mut hit_pair = None;
+            for (i, slot) in self.mip_chain_l1.iter_mut().enumerate() {
+                let Some(hit) = slot.as_mut() else {
+                    continue;
+                };
                 if hit.deferred_gen == cur_deferred_gen
                     && Arc::ptr_eq(&hit.slices, req.slices)
                     && hit.mip_levels == req.mip_levels
@@ -270,8 +275,18 @@ impl Maxwell3dVkSession {
                     && !written.any_since(hit.seen, hit.bounds)
                 {
                     hit.seen = written.now();
-                    return Ok((hit.image, hit.view));
+                    hit_idx = Some(i);
+                    hit_pair = Some((hit.image, hit.view));
+                    break;
                 }
+            }
+            if let Some(pair) = hit_pair {
+                if let Some(i) = hit_idx
+                    && i > 0
+                {
+                    self.mip_chain_l1.swap(0, i);
+                }
+                return Ok(pair);
             }
         }
         if !self.deferred_rests.is_empty() {

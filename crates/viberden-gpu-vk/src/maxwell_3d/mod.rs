@@ -436,8 +436,8 @@ const fn finished_err() -> E {
 
 const LOCAL_PIPE_FAST_SLOTS: usize = 1024;
 const LOCAL_PIPE_FAST_MASK: usize = LOCAL_PIPE_FAST_SLOTS - 1;
-const SAMPLER_L1_SLOTS: usize = 128;
-const MIP_CHAIN_L1_SLOTS: usize = 16;
+const SAMPLER_L1_SLOTS: usize = 256;
+const MIP_CHAIN_L1_SLOTS: usize = 32;
 const VALIDATED_PREAMBLE_SLOTS: usize = 64;
 
 pub(super) const RESOLVED_NORM_TEX_BANK_SLOTS: usize = 8192;
@@ -560,10 +560,10 @@ impl LocalPipeFastSlot {
     };
 }
 
-/// 64-slot direct-mapped L0 raw-state draw pipeline cache checked before target blend validation,
-/// depth/stencil normalization, and `local_pipe_fast` packing. Cleared whenever
-/// `local_pipeline_slab` clears.
-pub(super) const DRAW_PIPE_L0_SLOTS: usize = 64;
+/// 128-slot direct-mapped L0 raw-state draw pipeline cache checked before target blend validation,
+/// depth/stencil normalization, and `local_pipe_fast` packing. Kept within L1D (~14 KiB) and
+/// cleared whenever `local_pipeline_slab` clears.
+pub(super) const DRAW_PIPE_L0_SLOTS: usize = 128;
 
 #[derive(Clone, Copy)]
 pub(super) struct LastDrawPipeL0 {

@@ -15,7 +15,9 @@ pub(super) struct SurfaceMirror {
     /// Surfaces by the address of their first byte.
     by_first_phys: FxHashMap<u64, Vec<usize>>,
     by_image: FxHashMap<u64, usize>,
-    on_memory: ByAddress<usize>,
+    /// Keyed by immutable `image_id` so `swap_remove` in `change()` never deletes/re-inserts an
+    /// unrelated surface's physical rows in `ByAddress`.
+    on_memory: ByAddress<u64>,
     /// How many hold bytes that guest memory lacks.
     drawn: u64,
     total_bytes: u64,
@@ -122,26 +124,46 @@ impl SurfaceMirror {
 
     /// Trims existing surfaces in place by `image_id` (detaching them from `by_key` and
     /// `by_first_phys`), then applies `added` and `removed`.
+    #[cfg(test)]
     pub(super) fn update_with_trims(
         &mut self,
         added: Vec<ResidentSurfaceSnapshot>,
         removed: &[u64],
         trimmed: &[crate::resident_surfaces::TrimmedSurface],
     ) {
-        for (image_id, new_owned) in trimmed {
+        self.update_with_trims_and_cuts(added, removed, trimmed, &[]);
+    }
+
+    /// Like [`Self::update_with_trims`], accepting optional precomputed `cut_refs` (`(image_id,
+    /// cut_ranges)`) aligned with `trimmed` so `on_memory` removes ONLY the cut spans instead of
+    /// forgetting and re-inserting every unchanged row of a trimmed surface.
+    pub(super) fn update_with_trims_and_cuts(
+        &mut self,
+        added: Vec<ResidentSurfaceSnapshot>,
+        removed: &[u64],
+        trimmed: &[crate::resident_surfaces::TrimmedSurface],
+        cut_refs: &[(u64, &[(u64, u64)])],
+    ) {
+        for (idx, (image_id, new_owned)) in trimmed.iter().enumerate() {
             let Some(&at) = self.by_image.get(image_id) else {
                 continue;
             };
             let Some(old) = self.list.get(at).cloned() else {
                 continue;
             };
-            self.forget(at, &old);
-            let mut next = old.clone();
-            next.owned_rows = Some(std::sync::Arc::clone(new_owned));
-            self.remember(at, &next);
+            if !old.is_partial() {
+                self.detach_whole_indices(at, &old);
+            }
+            if let Some(&(_, cut)) = cut_refs.get(idx).filter(|&&(cid, _)| cid == *image_id) {
+                self.on_memory.remove(*image_id, cut);
+            } else {
+                let old_owned = old.owned_rows();
+                let cut = crate::surface_bytes::subtract_ranges(&old_owned, new_owned);
+                self.on_memory.remove(*image_id, &cut);
+            }
             self.changes.note(&old.key.phys_ranges);
             if let Some(slot) = self.list.get_mut(at) {
-                *slot = next;
+                slot.owned_rows = Some(std::sync::Arc::clone(new_owned));
             }
         }
         self.update(added, removed);
@@ -197,14 +219,14 @@ impl SurfaceMirror {
                     any_discarded = true;
                 }
             } else if remaining.as_slice() != old_owned.as_ref() {
-                self.forget(at, &old);
-                let mut next = old.clone();
-                next.owned_rows = Some(std::sync::Arc::from(remaining));
-                self.remember(at, &next);
+                if !old.is_partial() {
+                    self.detach_whole_indices(at, &old);
+                }
+                self.on_memory.remove(*image_id, cut);
                 self.changes.note(&old.key.phys_ranges);
                 touched_phys_out.extend_from_slice(&old.key.phys_ranges);
                 if let Some(slot) = self.list.get_mut(at) {
-                    *slot = next;
+                    slot.owned_rows = Some(std::sync::Arc::from(remaining));
                 }
                 any_trimmed = true;
             }
@@ -222,10 +244,27 @@ impl SurfaceMirror {
             self.drawn = self.drawn.saturating_sub(u64::from(old.dirty_on_gpu));
             self.total_bytes = self.total_bytes.saturating_sub(bytes_of(&old));
             self.changes.note(&old.key.phys_ranges);
-            // The last one took its place.
-            if let Some(moved) = self.list.get(at).cloned() {
-                self.forget(self.list.len(), &moved);
-                self.remember(at, &moved);
+            // The last one took its place; `on_memory` stores immutable `image_id`, so only
+            // slot-indexed maps need updating without touching `ByAddress`.
+            if let Some(moved) = self.list.get(at) {
+                let old_at = self.list.len();
+                self.by_image.insert(moved.image_id, at);
+                if !moved.is_partial() {
+                    if let Some(slot) = self.by_key.get_mut(&moved.key)
+                        && *slot == old_at
+                    {
+                        *slot = at;
+                    }
+                    if let Some(&(first, _)) = moved.key.phys_ranges.first()
+                        && let Some(places) = self.by_first_phys.get_mut(&first)
+                    {
+                        for place in places.iter_mut() {
+                            if *place == old_at {
+                                *place = at;
+                            }
+                        }
+                    }
+                }
             }
         }
         for surface in added {
@@ -257,6 +296,9 @@ impl SurfaceMirror {
         } else if old.image_id != new.image_id {
             self.by_image.remove(&old.image_id);
             self.by_image.insert(new.image_id, at);
+            let rows = old.owned_rows();
+            self.on_memory.remove(old.image_id, &rows);
+            self.on_memory.add(new.image_id, &rows);
         }
         let flags = [old.dirty_on_gpu, new.dirty_on_gpu].map(u64::from);
         self.drawn = self.drawn.saturating_sub(flags[0]).saturating_add(flags[1]);
@@ -271,7 +313,7 @@ impl SurfaceMirror {
 
     fn remember(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
         self.by_image.insert(surface.image_id, at);
-        self.on_memory.add(at, &surface.owned_rows());
+        self.on_memory.add(surface.image_id, &surface.owned_rows());
         if !surface.is_partial() {
             self.by_key.insert(surface.key.clone(), at);
             if let Some(&(first, _)) = surface.key.phys_ranges.first() {
@@ -280,12 +322,10 @@ impl SurfaceMirror {
         }
     }
 
-    fn forget(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
+    fn detach_whole_indices(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
         if self.by_key.get(&surface.key) == Some(&at) {
             self.by_key.remove(&surface.key);
         }
-        self.by_image.remove(&surface.image_id);
-        self.on_memory.remove(at, &surface.owned_rows());
         if let Some(&(first, _)) = surface.key.phys_ranges.first()
             && let Some(places) = self.by_first_phys.get_mut(&first)
         {
@@ -294,6 +334,13 @@ impl SurfaceMirror {
                 self.by_first_phys.remove(&first);
             }
         }
+    }
+
+    fn forget(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
+        self.detach_whole_indices(at, surface);
+        self.by_image.remove(&surface.image_id);
+        self.on_memory
+            .remove(surface.image_id, &surface.owned_rows());
     }
 }
 
@@ -375,12 +422,24 @@ impl<'l, 'm> Surfaces<'l, 'm> {
     /// Those that have a byte of `ranges`, in the order of the list.
     pub(super) fn on(self, ranges: &[(u64, u64)]) -> Vec<&'l ResidentSurfaceSnapshot> {
         match self.mirror {
-            Some(mirror) => mirror
-                .on_memory
-                .on(ranges)
-                .into_iter()
-                .filter_map(|at| self.list.get(at))
-                .collect(),
+            Some(mirror) => {
+                let ids = mirror.on_memory.on(ranges);
+                if ids.len() <= 1 {
+                    return ids
+                        .into_iter()
+                        .filter_map(|id| mirror.by_image.get(&id).and_then(|&at| self.list.get(at)))
+                        .collect();
+                }
+                let mut places: Vec<usize> = ids
+                    .into_iter()
+                    .filter_map(|id| mirror.by_image.get(&id).copied())
+                    .collect();
+                places.sort_unstable();
+                places
+                    .into_iter()
+                    .filter_map(|at| self.list.get(at))
+                    .collect()
+            }
             None => self
                 .list
                 .iter()

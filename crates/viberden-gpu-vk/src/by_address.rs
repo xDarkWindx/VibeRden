@@ -17,11 +17,99 @@ pub(crate) struct ByAddress<T> {
     max_end: u64,
 }
 
+/// Canonical ascending, non-empty set of IDs occupying one `ByAddress` stretch.
+///
+/// Holds 1 or 2 IDs inline (24 bytes total for 8-byte `T`, matching `Vec<T>`) with zero heap
+/// allocation during `add`, `split_at`, and `remove`, spilling to a boxed `Vec<T>` only for 3+.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmallIds<T> {
+    One(T),
+    Two([T; 2]),
+    Many(Box<Vec<T>>),
+}
+
+impl<T: Copy + Ord> SmallIds<T> {
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(a) => std::slice::from_ref(a),
+            Self::Two(pair) => pair.as_slice(),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_only(&self, id: T) -> bool {
+        matches!(self, Self::One(a) if *a == id)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: T) {
+        match self {
+            Self::One(a) => match id.cmp(a) {
+                std::cmp::Ordering::Equal => {}
+                std::cmp::Ordering::Less => *self = Self::Two([id, *a]),
+                std::cmp::Ordering::Greater => *self = Self::Two([*a, id]),
+            },
+            Self::Two([a, b]) => {
+                if id == *a || id == *b {
+                    return;
+                }
+                let v = if id < *a {
+                    vec![id, *a, *b]
+                } else if id < *b {
+                    vec![*a, id, *b]
+                } else {
+                    vec![*a, *b, id]
+                };
+                *self = Self::Many(Box::new(v));
+            }
+            Self::Many(v) => {
+                if let Err(place) = v.binary_search(&id) {
+                    v.insert(place, id);
+                }
+            }
+        }
+    }
+
+    /// Removes `id` if present. Returns `true` iff the stretch became empty and must be deleted.
+    #[inline]
+    fn remove(&mut self, id: T) -> bool {
+        match self {
+            Self::One(a) => *a == id,
+            Self::Two([a, b]) => {
+                if id == *a {
+                    *self = Self::One(*b);
+                } else if id == *b {
+                    *self = Self::One(*a);
+                }
+                false
+            }
+            Self::Many(v) => {
+                if let Ok(place) = v.binary_search(&id) {
+                    v.remove(place);
+                    if v.len() == 2 {
+                        let a = v[0];
+                        let b = v[1];
+                        *self = Self::Two([a, b]);
+                    } else if v.len() == 1 {
+                        let a = v[0];
+                        *self = Self::One(a);
+                    } else if v.is_empty() {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stretch<T> {
     end: u64,
     /// In ascending order.
-    there: Vec<T>,
+    there: SmallIds<T>,
 }
 
 impl<T> Default for ByAddress<T> {
@@ -45,23 +133,51 @@ impl<T: Copy + Ord> ByAddress<T> {
             }
             self.split_at(start);
             self.split_at(end);
-            let mut uncovered = Vec::new();
+            let mut uncovered_inline = [(0u64, 0u64); 8];
+            let mut uncovered_n = 0usize;
+            let mut uncovered_heap: Vec<(u64, u64)> = Vec::new();
             let mut at = start;
             for (&from, stretch) in self.map.range_mut(start..end) {
                 if at < from {
-                    uncovered.push((at, from));
+                    if !uncovered_heap.is_empty() {
+                        uncovered_heap.push((at, from));
+                    } else if let Some(slot) = uncovered_inline.get_mut(uncovered_n) {
+                        *slot = (at, from);
+                        uncovered_n += 1;
+                    } else {
+                        uncovered_heap.reserve(uncovered_n.saturating_add(4));
+                        uncovered_heap.extend_from_slice(&uncovered_inline[..uncovered_n]);
+                        uncovered_heap.push((at, from));
+                    }
                 }
-                if let Err(place) = stretch.there.binary_search(&id) {
-                    stretch.there.insert(place, id);
-                }
+                stretch.there.insert(id);
                 at = stretch.end;
             }
             if at < end {
-                uncovered.push((at, end));
+                if !uncovered_heap.is_empty() {
+                    uncovered_heap.push((at, end));
+                } else if let Some(slot) = uncovered_inline.get_mut(uncovered_n) {
+                    *slot = (at, end);
+                    uncovered_n += 1;
+                } else {
+                    uncovered_heap.reserve(uncovered_n.saturating_add(4));
+                    uncovered_heap.extend_from_slice(&uncovered_inline[..uncovered_n]);
+                    uncovered_heap.push((at, end));
+                }
             }
-            for (from, end) in uncovered {
-                let there = vec![id];
-                self.map.insert(from, Stretch { end, there });
+            let uncovered: &[(u64, u64)] = if uncovered_heap.is_empty() {
+                uncovered_inline.get(..uncovered_n).unwrap_or(&[])
+            } else {
+                uncovered_heap.as_slice()
+            };
+            for &(from, end) in uncovered {
+                self.map.insert(
+                    from,
+                    Stretch {
+                        end,
+                        there: SmallIds::One(id),
+                    },
+                );
             }
             self.join_at(start);
             self.join_at(end);
@@ -73,10 +189,17 @@ impl<T: Copy + Ord> ByAddress<T> {
         match self.map.range_mut(..end).next_back() {
             Some((_, before)) if before.end > start => return false,
             // Small writes one after the other are one stretch.
-            Some((_, before)) if before.end == start && before.there == [id] => before.end = end,
+            Some((_, before)) if before.end == start && before.there.is_only(id) => {
+                before.end = end;
+            }
             _ => {
-                let there = vec![id];
-                self.map.insert(start, Stretch { end, there });
+                self.map.insert(
+                    start,
+                    Stretch {
+                        end,
+                        there: SmallIds::One(id),
+                    },
+                );
             }
         }
         self.join_at(end);
@@ -94,23 +217,36 @@ impl<T: Copy + Ord> ByAddress<T> {
             if self
                 .map
                 .get(&start)
-                .is_some_and(|s| s.end == end && s.there.as_slice() == [id])
+                .is_some_and(|s| s.end == end && s.there.is_only(id))
             {
                 self.map.remove(&start);
                 continue;
             }
             self.split_at(start);
             self.split_at(end);
-            let mut left = Vec::new();
+            let mut left_inline = [0u64; 8];
+            let mut left_n = 0usize;
+            let mut left_heap: Vec<u64> = Vec::new();
             for (&from, stretch) in self.map.range_mut(start..end) {
-                if let Ok(place) = stretch.there.binary_search(&id) {
-                    stretch.there.remove(place);
-                }
-                if stretch.there.is_empty() {
-                    left.push(from);
+                if stretch.there.remove(id) {
+                    if !left_heap.is_empty() {
+                        left_heap.push(from);
+                    } else if let Some(slot) = left_inline.get_mut(left_n) {
+                        *slot = from;
+                        left_n += 1;
+                    } else {
+                        left_heap.reserve(left_n.saturating_add(4));
+                        left_heap.extend_from_slice(&left_inline[..left_n]);
+                        left_heap.push(from);
+                    }
                 }
             }
-            for from in left {
+            let left: &[u64] = if left_heap.is_empty() {
+                left_inline.get(..left_n).unwrap_or(&[])
+            } else {
+                left_heap.as_slice()
+            };
+            for &from in left {
                 self.map.remove(&from);
             }
             self.join_at(start);
@@ -144,7 +280,7 @@ impl<T: Copy + Ord> ByAddress<T> {
         let mut found: Vec<T> = stretches(ranges)
             .filter(|&(start, end)| end > self.min_start && start < self.max_end)
             .flat_map(|(start, end)| self.between(start, end))
-            .flat_map(|stretch| stretch.there.iter().copied())
+            .flat_map(|stretch| stretch.there.as_slice().iter().copied())
             .collect();
         found.sort_unstable();
         found.dedup();
@@ -178,7 +314,7 @@ impl<T: Copy + Ord> ByAddress<T> {
                 && start < self.max_end
                 && self
                     .between(start, end)
-                    .any(|stretch| stretch.there.iter().any(|&id| id != exclude))
+                    .any(|stretch| stretch.there.as_slice().iter().any(|&id| id != exclude))
         })
     }
 
@@ -193,7 +329,7 @@ impl<T: Copy + Ord> ByAddress<T> {
                 && start < self.max_end
                 && self
                     .between(start, end)
-                    .any(|stretch| stretch.there.iter().any(|&id| pred(id)))
+                    .any(|stretch| stretch.there.as_slice().iter().any(|&id| pred(id)))
         })
     }
 
@@ -210,7 +346,7 @@ impl<T: Copy + Ord> ByAddress<T> {
                 continue;
             }
             for stretch in self.between(start, end) {
-                for &id in &stretch.there {
+                for &id in stretch.there.as_slice() {
                     match found {
                         None => found = Some(id),
                         Some(prev) if prev == id => {}
@@ -526,7 +662,7 @@ pub(crate) mod tests {
             let lists = bytes
                 .chunk_by(|a, b| a == b)
                 .filter(|run| !run[0].is_empty());
-            assert_eq!(index.0.len(), lists.count());
+            assert_eq!(index.map.len(), lists.count());
             let used = |run: &&[Vec<u32>]| !run[0].is_empty();
             let runs = bytes.chunk_by(|a, b| a.is_empty() == b.is_empty());
             let covered: Vec<(u64, u64)> = index.covered().collect();

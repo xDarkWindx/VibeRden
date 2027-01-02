@@ -490,10 +490,30 @@ impl ImageStage {
         trimmed: &[crate::resident_surfaces::TrimmedSurface],
         added_new_color_surface: bool,
     ) -> (usize, u64) {
+        self.apply_optimistic_surface_updates_with_trims_and_cuts(
+            added,
+            removed_ids,
+            trimmed,
+            &[],
+            added_new_color_surface,
+        )
+    }
+
+    /// Like [`Self::apply_optimistic_surface_updates_with_trims`], forwarding precomputed trim cut
+    /// ranges so `SurfaceMirror` removes only the cut spans from `ByAddress`.
+    pub(super) fn apply_optimistic_surface_updates_with_trims_and_cuts(
+        &mut self,
+        added: Vec<ResidentSurfaceSnapshot>,
+        removed_ids: &[u64],
+        trimmed: &[crate::resident_surfaces::TrimmedSurface],
+        cut_refs: &[(u64, &[(u64, u64)])],
+        added_new_color_surface: bool,
+    ) -> (usize, u64) {
         let topology_changed = !removed_ids.is_empty()
             || !trimmed.is_empty()
             || added.iter().any(|s| self.mirror.get(&s.key).is_none());
-        self.mirror.update_with_trims(added, removed_ids, trimmed);
+        self.mirror
+            .update_with_trims_and_cuts(added, removed_ids, trimmed, cut_refs);
         self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
         self.listed.mirror = self.listed.mirror.wrapping_add(1);
         self.last_pre_land_mirror_epoch = 0;

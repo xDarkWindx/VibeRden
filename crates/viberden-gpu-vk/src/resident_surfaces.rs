@@ -2583,11 +2583,11 @@ impl ResidentSurfaceTable {
         } else {
             Vec::new()
         };
-        if self.key_to_handle.get(&entry.key) == Some(&handle) {
+        if !entry.is_partial() && self.key_to_handle.get(&entry.key) == Some(&handle) {
             self.key_to_handle.remove(&entry.key);
         }
-        self.on_memory.remove(handle, &old_owned);
         if kept.is_empty() {
+            self.on_memory.remove(handle, &old_owned);
             if is_drawn {
                 entry.content.dirty_on_gpu = false;
                 self.drawn.remove(handle, &old_owned);
@@ -2607,9 +2607,11 @@ impl ResidentSurfaceTable {
             } else {
                 Arc::from(kept)
             };
-            self.on_memory.add(handle, &owned);
-            self.drawn.remove(handle, &old_owned);
-            self.drawn.add(handle, &owned);
+            let cut = crate::surface_bytes::subtract_ranges(&old_owned, &owned);
+            if !cut.is_empty() {
+                self.on_memory.remove(handle, &cut);
+                self.drawn.remove(handle, &cut);
+            }
             self.drawn_revision = self.drawn_revision.wrapping_add(1);
             if self.drawn_leftovers.insert(handle) {
                 self.drawn_non_leftovers.remove(handle, &old_owned);

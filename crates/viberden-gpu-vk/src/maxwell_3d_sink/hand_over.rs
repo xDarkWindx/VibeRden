@@ -561,10 +561,11 @@ impl ImageStage {
         // mutates chunks in-place (`Arc::strong_count == 1`) instead of CoW-cloning 32-item chunks.
         *snapshots = SurfaceList::default();
         let (expected_surface_count, expected_dirty_count) = self
-            .apply_optimistic_surface_updates_with_trims(
+            .apply_optimistic_surface_updates_with_trims_and_cuts(
                 vec![next_snap],
                 &removed,
                 &trimmed_sources,
+                trim_refs,
                 unknown_storage,
             );
         *snapshots = self.mirror.list();

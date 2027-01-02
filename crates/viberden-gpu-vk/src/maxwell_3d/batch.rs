@@ -114,6 +114,7 @@ impl Maxwell3dVkSession {
         self.batch_retained_pipelines.clear();
         self.active_render_pass = None;
         self.active_pass_fast = None;
+        self.active_pass_memo = None;
         self.active_pass_wrote_zeta = false;
         self.active_pass_wrote_color = false;
         self.bound_graphics_pipeline = vk::Pipeline::null();
@@ -121,11 +122,13 @@ impl Maxwell3dVkSession {
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
         self.bound_compute_pipeline = vk::Pipeline::null();
         self.bound_compute_set0 = None;
+        self.bound_compute_set0_dyn_offsets = [0; super::descriptors::MAX_DYNAMIC_UBOS];
         self.bound_compute_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
         self.bound_viewport = None;
         self.bound_scissor = None;
-        self.bound_blend_constants = None;
+        self.blend_constants_dirty = true;
         self.bound_depth_bias = None;
+        self.bound_depth_bias_zero = false;
         self.bound_depth_bounds = None;
         self.bound_vbs = [None; 16];
         self.bound_ib = None;
@@ -173,6 +176,7 @@ impl Maxwell3dVkSession {
     #[track_caller]
     pub(super) fn end_active_render_pass(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         self.active_pass_fast = None;
+        self.active_pass_memo = None;
         self.active_pass_wrote_zeta = false;
         self.active_pass_wrote_color = false;
         self.deferred_fragment_barrier = false;

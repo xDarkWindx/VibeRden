@@ -806,6 +806,7 @@ struct GeomBatchMemoSlot {
     marked_end: u64,
     cap: u64,
     buf: vk::Buffer,
+    read_gen: u64,
     usage_idx: u32,
 }
 
@@ -817,6 +818,7 @@ impl GeomBatchMemoSlot {
         marked_end: 0,
         cap: 0,
         buf: vk::Buffer::null(),
+        read_gen: 0,
         usage_idx: u32::MAX,
     };
 }
@@ -1568,17 +1570,19 @@ impl ResidentSsboBuffers {
         Ok(None)
     }
 
-    pub(super) fn resident_geom_buffer(
+    pub(super) fn resident_geom_buffer_tracked(
         &mut self,
         content_id: u64,
         offset: u64,
         size_bytes: u64,
-    ) -> Option<(vk::Buffer, u64, u64)> {
-        self.resident_geom_buffer_for_bind(
+        track_read_gen: u64,
+    ) -> Option<(vk::Buffer, u64, u64, bool)> {
+        self.resident_geom_buffer_for_bind_tracked(
             content_id,
             offset,
             size_bytes,
             u32::try_from(size_bytes).unwrap_or(u32::MAX),
+            track_read_gen,
         )
     }
 
@@ -1587,13 +1591,17 @@ impl ResidentSsboBuffers {
     /// `bind_limit` (`u32::MAX` = unbounded / full buffer) and buffer capacity, so
     /// `vkCmdBindVertexBuffers2` state caching hits across draws with varying `vertex_end` on the
     /// same stream.
-    pub(super) fn resident_geom_buffer_for_bind(
+    ///
+    /// When `track_read_gen != 0`, returns `needs_read_record = false` if `content_id` was already
+    /// recorded in `PendingReads` at `track_read_gen`, skipping per-draw read-set hashing.
+    pub(super) fn resident_geom_buffer_for_bind_tracked(
         &mut self,
         content_id: u64,
         offset: u64,
         size_bytes: u64,
         bind_limit: u32,
-    ) -> Option<(vk::Buffer, u64, u64)> {
+        track_read_gen: u64,
+    ) -> Option<(vk::Buffer, u64, u64, bool)> {
         if content_id == 0 {
             return None;
         }
@@ -1612,13 +1620,22 @@ impl ResidentSsboBuffers {
             if end > slot.cap {
                 return None;
             }
+            let needs_record = if track_read_gen != 0 {
+                let fresh = slot.read_gen != track_read_gen;
+                if fresh {
+                    slot.read_gen = track_read_gen;
+                }
+                fresh
+            } else {
+                true
+            };
             let bind_sz = slot
                 .cap
                 .saturating_sub(offset)
                 .min(bind_limit_u64)
                 .max(size_bytes);
             if offset >= slot.marked_start && end <= slot.marked_end {
-                return Some((slot.buf, offset, bind_sz));
+                return Some((slot.buf, offset, bind_sz, needs_record));
             }
             let buf = slot.buf;
             let whole = if let Some(w) =
@@ -1643,7 +1660,7 @@ impl ResidentSsboBuffers {
                 slot.marked_start = offset;
                 slot.marked_end = end;
             }
-            return Some((buf, offset, bind_sz));
+            return Some((buf, offset, bind_sz, needs_record));
         }
         let (vk_buf, cap) = if let Some((buf, cap)) = self.geom_buf_cache.get(content_id) {
             if cap < end {
@@ -1674,6 +1691,7 @@ impl ResidentSsboBuffers {
                 marked_end,
                 cap,
                 buf: vk_buf,
+                read_gen: track_read_gen,
                 usage_idx,
             };
         }
@@ -1681,7 +1699,7 @@ impl ResidentSsboBuffers {
             .saturating_sub(offset)
             .min(bind_limit_u64)
             .max(size_bytes);
-        Some((vk_buf, offset, bind_sz))
+        Some((vk_buf, offset, bind_sz, true))
     }
 
     pub(super) fn buffer_range_by_content_id(

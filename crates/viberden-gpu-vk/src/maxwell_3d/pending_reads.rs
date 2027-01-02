@@ -116,6 +116,9 @@ pub(super) struct PendingReads {
     pub(super) copied_surface: bool,
     /// Buffers that a copy for the CPU reads.
     copied_buffers: SmallU64Set,
+    /// Monotonic generation bumped whenever `draw_buffers` or `draw_non_rw_buffers` clears, so
+    /// consecutive non-RW draws reading already-recorded SSBO/geometry sets skip per-draw hashing.
+    draw_read_gen: u64,
 }
 
 impl Default for PendingReads {
@@ -130,11 +133,16 @@ impl Default for PendingReads {
             dispatch_reads_heap: false,
             copied_surface: false,
             copied_buffers: SmallU64Set::default(),
+            draw_read_gen: 1,
         }
     }
 }
 
 impl PendingReads {
+    #[inline]
+    pub(super) const fn draw_read_gen(&self) -> u64 {
+        self.draw_read_gen
+    }
     #[cfg(test)]
     pub(super) fn draw(&mut self, buffers: impl IntoIterator<Item = u64>) {
         self.drew = true;
@@ -150,6 +158,9 @@ impl PendingReads {
     #[inline]
     pub(super) fn draw_all_non_rw(&mut self, buffers: &[u64]) {
         self.drew = true;
+        if buffers.is_empty() {
+            return;
+        }
         self.draw_buffers.extend_slice(buffers);
         if !self.draw_same_as_non_rw {
             self.draw_non_rw_buffers.extend_slice(buffers);
@@ -200,6 +211,7 @@ impl PendingReads {
     pub(super) fn on_wait_for_ssbo_readers(&mut self) {
         self.draw_same_as_non_rw = false;
         self.draw_non_rw_buffers.clear();
+        self.draw_read_gen = self.draw_read_gen.wrapping_add(1).max(1);
     }
 
     pub(super) fn dispatch(
@@ -267,6 +279,7 @@ impl PendingReads {
             self.draw_non_rw_buffers.clear();
             self.draw_same_as_non_rw = true;
             self.drew = false;
+            self.draw_read_gen = self.draw_read_gen.wrapping_add(1).max(1);
         }
         if stages.contains(Stg::COMPUTE_SHADER) {
             self.dispatch_buffers.clear();

@@ -774,8 +774,14 @@ pub struct Maxwell3dVkSession {
     pending_upload_cb: Option<vk::CommandBuffer>,
     active_render_pass: Option<ActiveRenderPassKey>,
     active_pass_fast: Option<ActivePassFastKey>,
+    /// O(1) render-pass reuse fast-key `(rt_zeta_memo_id, layers, rasterizer_discard, zeta_writes)`
+    /// populated when the active pass opened with a valid `rt_zeta_memo_id`.
+    active_pass_memo: Option<(u64, u32, bool, bool)>,
     active_pass_wrote_zeta: bool,
     active_pass_wrote_color: bool,
+    /// `(pending_reads.draw_read_gen(), resident_ssbos.draw_ssbo_gen())` already recorded into
+    /// `pending_reads` on a non-RW draw, avoiding repeated `bound_ssbo_contents()` iteration.
+    last_recorded_ssbo_reads: (u64, u64),
     pending_surface_clears: Vec<PendingSurfaceClear>,
     bound_graphics_pipeline: vk::Pipeline,
     bound_set0: Option<(vk::PipelineLayout, vk::DescriptorSet, u8)>,
@@ -787,8 +793,9 @@ pub struct Maxwell3dVkSession {
     bound_compute_heap_set: (vk::PipelineLayout, vk::DescriptorSet),
     bound_viewport: Option<[u32; 6]>,
     bound_scissor: Option<vk::Rect2D>,
-    bound_blend_constants: Option<[u32; 4]>,
+    blend_constants_dirty: bool,
     bound_depth_bias: Option<([u32; 3], bool)>,
+    bound_depth_bias_zero: bool,
     bound_depth_bounds: Option<[u32; 2]>,
     bound_vbs: [Option<(vk::Buffer, u64, u64)>; 16],
     bound_ib: Option<(vk::Buffer, u64, vk::IndexType)>,
@@ -1106,8 +1113,10 @@ impl Maxwell3dVkSession {
             pending_upload_cb: None,
             active_render_pass: None,
             active_pass_fast: None,
+            active_pass_memo: None,
             active_pass_wrote_zeta: false,
             active_pass_wrote_color: false,
+            last_recorded_ssbo_reads: (0, 0),
             pending_surface_clears: Vec::new(),
             bound_graphics_pipeline: vk::Pipeline::null(),
             bound_set0: None,
@@ -1119,8 +1128,9 @@ impl Maxwell3dVkSession {
             bound_compute_heap_set: (vk::PipelineLayout::null(), vk::DescriptorSet::null()),
             bound_viewport: None,
             bound_scissor: None,
-            bound_blend_constants: None,
+            blend_constants_dirty: true,
             bound_depth_bias: None,
+            bound_depth_bias_zero: false,
             bound_depth_bounds: None,
             bound_vbs: [None; 16],
             bound_ib: None,
@@ -1379,8 +1389,15 @@ impl Maxwell3dVkSession {
     }
 
     /// Sets the dynamic Vulkan blend constant color (`vkCmdSetBlendConstants`) for subsequent draws.
-    pub const fn set_blend_constants(&mut self, rgba: [f32; 4]) {
-        self.blend_constants = rgba;
+    pub fn set_blend_constants(&mut self, rgba: [f32; 4]) {
+        if self.blend_constants[0].to_bits() != rgba[0].to_bits()
+            || self.blend_constants[1].to_bits() != rgba[1].to_bits()
+            || self.blend_constants[2].to_bits() != rgba[2].to_bits()
+            || self.blend_constants[3].to_bits() != rgba[3].to_bits()
+        {
+            self.blend_constants = rgba;
+            self.blend_constants_dirty = true;
+        }
     }
 
     /// Sets the dynamic Vulkan depth bias parameters (`vkCmdSetDepthBias`) for subsequent draws.

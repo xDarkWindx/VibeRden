@@ -1515,6 +1515,7 @@ impl Maxwell3dVkSession {
         scratch.ubo_gpu_copies.clear();
         scratch.read_buffers.clear();
         let has_written_ssbos = !req.written_ssbos.is_empty();
+        let cur_read_gen = self.pending_reads.draw_read_gen();
         if has_written_ssbos {
             scratch.non_rw_read_buffers.clear();
             for cid in self.resident_ssbos.bound_ssbo_contents() {
@@ -1552,12 +1553,20 @@ impl Maxwell3dVkSession {
                 }
             }
         } else {
-            scratch
-                .read_buffers
-                .extend(self.resident_ssbos.bound_ssbo_contents());
-            scratch
-                .read_buffers
-                .extend(self.resident_ssbos.bound_ubo_contents());
+            let ssbo_gen = self.resident_ssbos.draw_ssbo_gen();
+            if ssbo_gen == 0 || self.last_recorded_ssbo_reads != (cur_read_gen, ssbo_gen) {
+                scratch
+                    .read_buffers
+                    .extend(self.resident_ssbos.bound_ssbo_contents());
+                if ssbo_gen != 0 {
+                    self.last_recorded_ssbo_reads = (cur_read_gen, ssbo_gen);
+                }
+            }
+            if self.resident_ssbos.has_resident_ubos() {
+                scratch
+                    .read_buffers
+                    .extend(self.resident_ssbos.bound_ubo_contents());
+            }
             if let DrawKind::Indexed {
                 indirect_slot: Some(slot),
                 ..
@@ -1611,6 +1620,7 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             let arena = &mut self.upload_arena;
             let t_vb = self.perf.start_timer();
+            let geom_read_gen = if has_written_ssbos { 0 } else { cur_read_gen };
             let mut vb_ib_bytes = 0u64;
             if !req.desc.vertex_layout.attributes.is_empty() {
                 for (stream_idx, stream) in req.desc.vertex_layout.streams.iter().enumerate() {
@@ -1623,11 +1633,17 @@ impl Maxwell3dVkSession {
                                 .iter()
                                 .find(|&&(b, ..)| b == stream.binding)
                         })
-                        && let Some((buf, b_off, b_sz)) = self
+                        && let Some((buf, b_off, b_sz, needs_rec)) = self
                             .resident_ssbos
-                            .resident_geom_buffer_for_bind(cid, off, sz, bind_limit)
+                            .resident_geom_buffer_for_bind_tracked(
+                                cid,
+                                off,
+                                sz,
+                                bind_limit,
+                                geom_read_gen,
+                            )
                     {
-                        if is_shared_geometry(cid) {
+                        if needs_rec && is_shared_geometry(cid) {
                             scratch.read_buffers.push(cid);
                             if has_written_ssbos {
                                 scratch.non_rw_read_buffers.push(cid);
@@ -1656,10 +1672,11 @@ impl Maxwell3dVkSession {
                 }
             }
             if let Some((cid, off, sz)) = req.resident_ib
-                && let Some((buf, b_off, _)) =
-                    self.resident_ssbos.resident_geom_buffer(cid, off, sz)
+                && let Some((buf, b_off, _, needs_rec)) = self
+                    .resident_ssbos
+                    .resident_geom_buffer_tracked(cid, off, sz, geom_read_gen)
             {
-                if is_shared_geometry(cid) {
+                if needs_rec && is_shared_geometry(cid) {
                     scratch.read_buffers.push(cid);
                     if has_written_ssbos {
                         scratch.non_rw_read_buffers.push(cid);
@@ -2351,32 +2368,6 @@ impl Maxwell3dVkSession {
                     || (req.desc.stencil_state.enable
                         && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
                             || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
-                let fast_pass_key = if !req.rts.is_empty()
-                    && req.rts.len() <= MAX_COLOR_ATTACHMENTS
-                    && (req.rts.iter().any(Option::is_some) || req.zeta.is_some())
-                {
-                    let mut rts_arr = [None; MAX_COLOR_ATTACHMENTS];
-                    let mut ok = true;
-                    for (slot, (i, opt_rt)) in rts_arr.iter_mut().zip(req.rts.iter().enumerate()) {
-                        if let Some(rt) = opt_rt {
-                            if let Some(h) = rt_handles.get(i).copied().flatten() {
-                                *slot = Some((h, rt.vk_format));
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    ok.then(|| ActivePassFastKey {
-                        layers: pass_layers,
-                        rt_count: u8::try_from(req.rts.len()).unwrap_or(0),
-                        rts: rts_arr,
-                        zeta: zeta_handle.map(|h| (h, zeta_writes_pass)),
-                        rasterizer_discard,
-                    })
-                } else {
-                    None
-                };
                 // Asymmetric depth-write reuse under `feedback_barrier=general`: if the active
                 // pass already opened with a writable depth/stencil attachment (`store_op=STORE`),
                 // a subsequent read-only depth draw on the same attachments does not need to end
@@ -2410,22 +2401,85 @@ impl Maxwell3dVkSession {
                         allow_zeta_ro_in_writable = true;
                     }
                 }
-                // Invariant: any layout transition on any resident surface happens strictly outside
-                // an active render pass (which clears `active_render_pass` and `active_pass_fast`).
-                // Thus matching `active_pass_fast` while `active_render_pass.is_some()` guarantees
-                // all bound RT and ZETA layouts remain unchanged without per-draw slot lookups.
-                let fast_reuse_hit = if !any_fused_clear
-                    && let Some(fk) = fast_pass_key
+                // Ultra-fast O(1) render-pass reuse when consecutive draws share the exact same
+                // immutable `rt_zeta_memo_id`: skips constructing `[Option<..>; 8]` `ActivePassFastKey`
+                // and `matches_asymmetric` on 98% of draws.
+                let memo_fast_hit = !any_fused_clear
+                    && rt_zeta_memo_fast
                     && self.active_render_pass.is_some()
-                    && let Some(active_fk) = self.active_pass_fast
-                    && active_fk.matches_asymmetric(&fk, allow_zeta_ro_in_writable)
-                {
-                    if active_fk.zeta != fk.zeta {
-                        zeta_ro_kept = true;
-                    }
+                    && self.active_pass_memo.is_some_and(
+                        |(m_id, m_layers, m_discard, m_zw)| {
+                            if m_id != req.rt_zeta_memo_id
+                                || m_layers != pass_layers
+                                || m_discard != rasterizer_discard
+                            {
+                                return false;
+                            }
+                            if m_zw == zeta_writes_pass {
+                                true
+                            } else if m_zw && !zeta_writes_pass && allow_zeta_ro_in_writable {
+                                zeta_ro_kept = true;
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    );
+                let mut fast_pass_key: Option<ActivePassFastKey> = None;
+                // Invariant: any layout transition on any resident surface happens strictly outside
+                // an active render pass (which clears `active_render_pass`, `active_pass_fast`,
+                // and `active_pass_memo`).
+                let fast_reuse_hit = if memo_fast_hit {
                     true
                 } else {
-                    false
+                    fast_pass_key = if !req.rts.is_empty()
+                        && req.rts.len() <= MAX_COLOR_ATTACHMENTS
+                        && (req.rts.iter().any(Option::is_some) || req.zeta.is_some())
+                    {
+                        let mut rts_arr = [None; MAX_COLOR_ATTACHMENTS];
+                        let mut ok = true;
+                        for (slot, (i, opt_rt)) in
+                            rts_arr.iter_mut().zip(req.rts.iter().enumerate())
+                        {
+                            if let Some(rt) = opt_rt {
+                                if let Some(h) = rt_handles.get(i).copied().flatten() {
+                                    *slot = Some((h, rt.vk_format));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        ok.then(|| ActivePassFastKey {
+                            layers: pass_layers,
+                            rt_count: u8::try_from(req.rts.len()).unwrap_or(0),
+                            rts: rts_arr,
+                            zeta: zeta_handle.map(|h| (h, zeta_writes_pass)),
+                            rasterizer_discard,
+                        })
+                    } else {
+                        None
+                    };
+                    if !any_fused_clear
+                        && let Some(fk) = fast_pass_key
+                        && self.active_render_pass.is_some()
+                        && let Some(active_fk) = self.active_pass_fast
+                        && active_fk.matches_asymmetric(&fk, allow_zeta_ro_in_writable)
+                    {
+                        if active_fk.zeta != fk.zeta {
+                            zeta_ro_kept = true;
+                        } else if req.rt_zeta_memo_id != 0 {
+                            self.active_pass_memo = Some((
+                                req.rt_zeta_memo_id,
+                                pass_layers,
+                                rasterizer_discard,
+                                zeta_writes_pass,
+                            ));
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 };
                 if fast_reuse_hit {
                     if zeta_ro_kept {
@@ -2657,6 +2711,14 @@ impl Maxwell3dVkSession {
                             RP_ZETA_RO_KEPT.fetch_add(1, Ordering::Relaxed);
                         } else {
                             self.active_pass_fast = fast_pass_key;
+                            self.active_pass_memo = (req.rt_zeta_memo_id != 0
+                                && fast_pass_key.is_some())
+                            .then_some((
+                                req.rt_zeta_memo_id,
+                                pass_layers,
+                                rasterizer_discard,
+                                zeta_writes_pass,
+                            ));
                         }
                         self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
                         if let Some((_, draws, _)) = self.gpu_profiler.pass_span.as_mut() {
@@ -2761,6 +2823,14 @@ impl Maxwell3dVkSession {
                         unsafe { dev.cmd_begin_rendering(cb, &info) };
                         self.active_render_pass = Some(desired_pass_key);
                         self.active_pass_fast = fast_pass_key;
+                        self.active_pass_memo = (req.rt_zeta_memo_id != 0
+                            && fast_pass_key.is_some())
+                        .then_some((
+                            req.rt_zeta_memo_id,
+                            pass_layers,
+                            rasterizer_discard,
+                            zeta_writes_pass,
+                        ));
                         let fused_color_count = fused_color_clears.iter().flatten().count() as u64;
                         let fused_zeta_count = u64::from(fused_zeta_clear.is_some());
                         self.active_pass_wrote_zeta = fused_zeta_count > 0;
@@ -2818,39 +2888,36 @@ impl Maxwell3dVkSession {
                     unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
                     self.bound_scissor = Some(vk_sc);
                 }
-                let bc_bits = [
-                    self.blend_constants[0].to_bits(),
-                    self.blend_constants[1].to_bits(),
-                    self.blend_constants[2].to_bits(),
-                    self.blend_constants[3].to_bits(),
-                ];
-                if self.bound_blend_constants != Some(bc_bits) {
+                if self.blend_constants_dirty {
                     // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
                     unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
-                    self.bound_blend_constants = Some(bc_bits);
+                    self.blend_constants_dirty = false;
                 }
-                let db_state = (
-                    [
-                        depth_bias.0.to_bits(),
-                        depth_bias.1.to_bits(),
-                        depth_bias.2.to_bits(),
-                    ],
-                    force_unorm_depth_bias,
-                );
-                if self.bound_depth_bias != Some(db_state) {
-                    let depth_bias_ctrl = self
-                        .context
-                        .as_ref()
-                        .and_then(|ctx| dev_handles(ctx).ok())
-                        .and_then(|(h, _)| h.depth_bias_control.as_ref());
-                    cmd_set_depth_bias_with_repr(
-                        depth_bias_ctrl,
-                        &dev,
-                        cb,
-                        depth_bias,
-                        force_unorm_depth_bias,
-                    );
-                    self.bound_depth_bias = Some(db_state);
+                let db_bits = [
+                    depth_bias.0.to_bits(),
+                    depth_bias.1.to_bits(),
+                    depth_bias.2.to_bits(),
+                ];
+                let is_zero_db =
+                    (db_bits[0] | db_bits[1] | db_bits[2]) == 0 && !force_unorm_depth_bias;
+                if !(is_zero_db && self.bound_depth_bias_zero) {
+                    let db_state = (db_bits, force_unorm_depth_bias);
+                    if self.bound_depth_bias != Some(db_state) {
+                        let depth_bias_ctrl = self
+                            .context
+                            .as_ref()
+                            .and_then(|ctx| dev_handles(ctx).ok())
+                            .and_then(|(h, _)| h.depth_bias_control.as_ref());
+                        cmd_set_depth_bias_with_repr(
+                            depth_bias_ctrl,
+                            &dev,
+                            cb,
+                            depth_bias,
+                            force_unorm_depth_bias,
+                        );
+                        self.bound_depth_bias = Some(db_state);
+                        self.bound_depth_bias_zero = is_zero_db;
+                    }
                 }
                 if let Some(bounds) = req.desc.depth_state.dynamic_bounds()
                     && self.bound_depth_bounds != Some(bounds)

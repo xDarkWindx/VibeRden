@@ -3,7 +3,6 @@
 //! A heap may name thousands of textures over as many surfaces, and a frame makes, drops or draws
 //! a few of those. Only the textures over their memory are looked at again.
 
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use viberden_gpu_core::maxwell::GpuMemoryBus;
@@ -97,103 +96,120 @@ impl SeenSurfaces {
         let mut changed: Vec<Arc<[(u64, u64)]>> = Vec::new();
         let mut any_clean_changed = false;
         let mut clean_slices_changed = false;
+        let mut matched_existing = 0_usize;
+        let mut inserted_new = 0_usize;
         for surface in surfaces.iter() {
             let ranges = &surface.key.phys_ranges;
             let drawn = surface.dirty_on_gpu;
             let partial = surface.is_partial();
-            match self.by_image.entry(surface.image_id) {
-                Entry::Occupied(mut seen) => {
-                    let seen = seen.get_mut();
-                    let usable = if partial {
-                        false
-                    } else if drawn {
-                        true
-                    } else if surface.page_stamps.is_empty() {
-                        false
-                    } else if !seen.drawn && !seen.usable {
-                        // Monotonic page epochs never move backwards: once a clean surface's
-                        // stamps are invalidated, it stays unusable until replaced or drawn again.
-                        false
-                    } else if armed_clean && !seen.drawn && seen.usable {
-                        // Already validated with RO stamps at the exact same armed/host epochs.
-                        true
-                    } else if !seen.drawn
-                        && seen.usable
-                        && cur_host == self.last_host_epoch
-                        && !seen.region_epochs.is_empty()
-                        && seen.region_epochs.is_valid(bus)
-                    {
-                        // None of this clean surface's 2 MiB regions suffered an armed disarm.
-                        true
-                    } else {
-                        bump_heap_follow_page_val();
-                        let ok = bus.validate_gpu_page_epochs(&surface.page_stamps);
-                        seen.region_epochs = if ok {
-                            ArmedRegionEpochs::capture(bus, &surface.page_stamps)
-                        } else {
-                            ArmedRegionEpochs::NONE
-                        };
-                        clean_slices_changed = true;
-                        ok
-                    };
-                    if (seen.drawn, seen.usable) != (drawn, usable)
-                        || seen.owned_rows != surface.owned_rows
-                    {
-                        changed.push(Arc::clone(ranges));
-                        if !drawn || !seen.drawn {
-                            any_clean_changed = true;
-                            clean_slices_changed = true;
-                        }
-                    }
-                    if drawn && !seen.drawn {
-                        seen.region_epochs = ArmedRegionEpochs::NONE;
-                    }
-                    seen.owned_rows.clone_from(&surface.owned_rows);
-                    (seen.drawn, seen.usable, seen.round) = (drawn, usable, round);
+            if let Some(seen) = self.by_image.get_mut(&surface.image_id) {
+                matched_existing = matched_existing.saturating_add(1);
+                if drawn
+                    && !partial
+                    && seen.drawn
+                    && seen.usable
+                    && seen.owned_rows.is_none()
+                    && surface.owned_rows.is_none()
+                {
+                    // Fast path for the dominant unchanged full dirty surface: zero Arc clones.
+                    seen.round = round;
+                    continue;
                 }
-                Entry::Vacant(place) => {
-                    let (usable, region_epochs) = if partial {
-                        (false, ArmedRegionEpochs::NONE)
-                    } else if drawn {
-                        (true, ArmedRegionEpochs::NONE)
-                    } else if surface.page_stamps.is_empty() {
-                        (false, ArmedRegionEpochs::NONE)
+                let usable = if partial {
+                    false
+                } else if drawn {
+                    true
+                } else if surface.page_stamps.is_empty() {
+                    false
+                } else if !seen.drawn && !seen.usable {
+                    // Monotonic page epochs never move backwards: once a clean surface's
+                    // stamps are invalidated, it stays unusable until replaced or drawn again.
+                    false
+                } else if armed_clean && !seen.drawn && seen.usable {
+                    // Already validated with RO stamps at the exact same armed/host epochs.
+                    true
+                } else if !seen.drawn
+                    && seen.usable
+                    && cur_host == self.last_host_epoch
+                    && !seen.region_epochs.is_empty()
+                    && seen.region_epochs.is_valid(bus)
+                {
+                    // None of this clean surface's 2 MiB regions suffered an armed disarm.
+                    true
+                } else {
+                    bump_heap_follow_page_val();
+                    let ok = bus.validate_gpu_page_epochs(&surface.page_stamps);
+                    seen.region_epochs = if ok {
+                        ArmedRegionEpochs::capture(bus, &surface.page_stamps)
                     } else {
-                        bump_heap_follow_page_val();
-                        let ok = bus.validate_gpu_page_epochs(&surface.page_stamps);
-                        let regs = if ok {
-                            ArmedRegionEpochs::capture(bus, &surface.page_stamps)
-                        } else {
-                            ArmedRegionEpochs::NONE
-                        };
-                        (ok, regs)
+                        ArmedRegionEpochs::NONE
                     };
+                    clean_slices_changed = true;
+                    ok
+                };
+                let owned_changed = seen.owned_rows != surface.owned_rows;
+                if (seen.drawn, seen.usable) != (drawn, usable) || owned_changed {
                     changed.push(Arc::clone(ranges));
-                    if !drawn {
+                    if !drawn || !seen.drawn {
                         any_clean_changed = true;
                         clean_slices_changed = true;
                     }
-                    place.insert(Seen {
+                    if owned_changed {
+                        seen.owned_rows.clone_from(&surface.owned_rows);
+                    }
+                }
+                if drawn && !seen.drawn {
+                    seen.region_epochs = ArmedRegionEpochs::NONE;
+                }
+                (seen.drawn, seen.usable, seen.round) = (drawn, usable, round);
+            } else {
+                let (usable, region_epochs) = if partial {
+                    (false, ArmedRegionEpochs::NONE)
+                } else if drawn {
+                    (true, ArmedRegionEpochs::NONE)
+                } else if surface.page_stamps.is_empty() {
+                    (false, ArmedRegionEpochs::NONE)
+                } else {
+                    bump_heap_follow_page_val();
+                    let ok = bus.validate_gpu_page_epochs(&surface.page_stamps);
+                    let regs = if ok {
+                        ArmedRegionEpochs::capture(bus, &surface.page_stamps)
+                    } else {
+                        ArmedRegionEpochs::NONE
+                    };
+                    (ok, regs)
+                };
+                changed.push(Arc::clone(ranges));
+                if !drawn {
+                    any_clean_changed = true;
+                    clean_slices_changed = true;
+                }
+                self.by_image.insert(
+                    surface.image_id,
+                    Seen {
                         ranges: Arc::clone(ranges),
                         owned_rows: surface.owned_rows.clone(),
                         drawn,
                         usable,
                         region_epochs,
                         round,
-                    });
-                }
+                    },
+                );
+                inserted_new = inserted_new.saturating_add(1);
             }
         }
-        self.by_image.retain(|_, seen| {
-            if seen.round != round {
-                changed.push(Arc::clone(&seen.ranges));
-                if !seen.drawn {
-                    any_clean_changed = true;
-                    clean_slices_changed = true;
+        if matched_existing.saturating_add(inserted_new) != self.by_image.len() {
+            self.by_image.retain(|_, seen| {
+                if seen.round != round {
+                    changed.push(Arc::clone(&seen.ranges));
+                    if !seen.drawn {
+                        any_clean_changed = true;
+                        clean_slices_changed = true;
+                    }
                 }
-            }
-            seen.round == round
-        });
+                seen.round == round
+            });
+        }
         if clean_slices_changed || cur_host != self.last_host_epoch {
             let mut untracked = false;
             let mut any_clean_regions = false;
@@ -348,51 +364,62 @@ impl CachedBindlessHeapState {
 
         // Textures put together from several. One of those surfaces may be another image with the
         // same key by now.
-        let usable: FxHashMap<&ResidentSurfaceKey, bool> = there
-            .iter()
-            .filter(|surface| !surface.is_partial())
-            .map(|surface| (&surface.key, self.seen_surfaces.is_usable(surface)))
-            .collect();
         let mut chains = Vec::new();
-        let mut place = 0_usize;
         let mip_chains_before = self.mip_chain_slots.len();
-        self.mip_chain_slots.retain(|chain| {
-            let mut changed = false;
-            let whole = chain.mips.iter().all(|slice| {
-                if slice.converted.is_some() {
-                    !slice.surfaces().any(|key| touched(&key.phys_ranges))
-                } else {
-                    !touched(&slice.surface.phys_ranges) || {
-                        changed = true;
-                        usable.get(&slice.surface).copied().unwrap_or(false)
+        if !self.mip_chain_slots.is_empty() {
+            let usable: FxHashMap<&ResidentSurfaceKey, bool> = there
+                .iter()
+                .filter(|surface| !surface.is_partial())
+                .map(|surface| (&surface.key, self.seen_surfaces.is_usable(surface)))
+                .collect();
+            let mut place = 0_usize;
+            self.mip_chain_slots.retain(|chain| {
+                let mut changed = false;
+                let whole = chain.mips.iter().all(|slice| {
+                    if slice.converted.is_some() {
+                        !slice.surfaces().any(|key| touched(&key.phys_ranges))
+                    } else {
+                        !touched(&slice.surface.phys_ranges) || {
+                            changed = true;
+                            usable.get(&slice.surface).copied().unwrap_or(false)
+                        }
                     }
+                });
+                let stays = whole && !has_slot(found, chain.slot);
+                if stays {
+                    mark_slot(found, chain.slot);
+                    if changed {
+                        chains.push(place);
+                    }
+                    place = place.saturating_add(1);
+                } else {
+                    again.push(chain.slot);
                 }
+                stays
             });
-            let stays = whole && !has_slot(found, chain.slot);
-            if stays {
-                mark_slot(found, chain.slot);
-                if changed {
-                    chains.push(place);
-                }
-                place = place.saturating_add(1);
-            } else {
-                again.push(chain.slot);
-            }
-            stays
-        });
+        }
         let mip_chains_removed = self.mip_chain_slots.len() != mip_chains_before;
 
         // Textures that wait for the surfaces of all their levels.
         self.last_drawn.clear();
         if !self.mip_chain_candidates.is_empty() {
-            for surface in surfaces.iter() {
-                let Some(&(first, _)) = surface.key.phys_ranges.first() else {
-                    continue;
-                };
-                for texture in self.mip_chain_candidates.starting_at(first) {
-                    let over_change = texture.phys_ranges.as_deref().is_none_or(&touched);
-                    if over_change && !has_slot(found, texture.slot) {
-                        again.push(texture.slot);
+            // Pre-filter candidates overlapping `changed`: avoids scanning all surfaces on every
+            // topology bump when zero mip-chain candidates overlap the touched physical range.
+            let any_mc_candidate_touched = self.mip_chain_candidates.all().iter().any(|texture| {
+                texture.first_slice_phys.is_some()
+                    && !has_slot(found, texture.slot)
+                    && texture.phys_ranges.as_deref().is_none_or(&touched)
+            });
+            if any_mc_candidate_touched {
+                for surface in surfaces.iter() {
+                    let Some(&(first, _)) = surface.key.phys_ranges.first() else {
+                        continue;
+                    };
+                    for texture in self.mip_chain_candidates.starting_at(first) {
+                        let over_change = texture.phys_ranges.as_deref().is_none_or(&touched);
+                        if over_change && !has_slot(found, texture.slot) {
+                            again.push(texture.slot);
+                        }
                     }
                 }
             }

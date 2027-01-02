@@ -34,6 +34,11 @@ impl<T: HeapTexture> HeapCandidates<T> {
     }
 
     #[inline]
+    pub(super) fn all(&self) -> &[T] {
+        &self.list
+    }
+
+    #[inline]
     pub(super) fn has_first_phys(&self, first: u64) -> bool {
         self.by_first_phys.contains_key(&first)
     }

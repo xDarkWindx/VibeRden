@@ -1183,7 +1183,12 @@ pub(super) fn fetch_maxwell_textures_2d_into(
                                         phys_ranges.as_deref(),
                                         rctx.topology_epoch,
                                         rctx.surfaces.list().is_empty(),
-                                        |fp| rctx.surfaces.starting_at(fp).next().is_none(),
+                                        |fp| {
+                                            !rctx
+                                                .surfaces
+                                                .starting_at(fp)
+                                                .any(|s| s.dirty_on_gpu)
+                                        },
                                         cur_dirty_gen,
                                         dirty_count,
                                         |pr| rctx.land_handle.overlaps_dirty_phys_ranges(pr),

@@ -3010,7 +3010,10 @@ mod tests {
     fn geom_buf_direct_cache_hits_and_invalidates_cleanly() {
         let mut cache = GeomBufDirectCache::default();
         let cid_a = GEOM_CONTENT_ID_BIT | 0x0001;
-        let cid_b = GEOM_CONTENT_ID_BIT | 0x0040; // collides with cid_a in slot_idx (both map to 1)
+        // Another ID in the same slot, whatever the number of slots.
+        let cid_b = (cid_a + 1..)
+            .find(|&cid| GeomBufDirectCache::slot_idx(cid) == GeomBufDirectCache::slot_idx(cid_a))
+            .unwrap();
         let buf_a = vk::Buffer::from_raw(0x1001);
         let buf_b = vk::Buffer::from_raw(0x2002);
 

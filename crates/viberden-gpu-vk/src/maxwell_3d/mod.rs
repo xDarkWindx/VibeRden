@@ -304,7 +304,7 @@ pub struct Maxwell3dDrawDesc<'a> {
     pub rasterizer_state: RasterizerState,
 }
 
-const RESIDENT_TEX_L1_SLOTS: usize = 512;
+const RESIDENT_TEX_L1_SLOTS: usize = 4096;
 const RESIDENT_TEX_L1_MASK: usize = RESIDENT_TEX_L1_SLOTS - 1;
 
 #[derive(Clone, Copy)]
@@ -331,7 +331,7 @@ pub(super) fn resident_tex_l1_idx(
         ^ u64::from(view_key.vk_format.as_raw().cast_unsigned())
             .wrapping_mul(0x517C_C1B7_2722_0A95)
         ^ u64::from(view_key.view_type.as_raw().cast_unsigned());
-    ((h >> 55) as usize) & RESIDENT_TEX_L1_MASK
+    ((h >> 52) as usize) & RESIDENT_TEX_L1_MASK
 }
 
 /// Configuration for creating a [`Maxwell3dVkSession`].
@@ -436,16 +436,21 @@ const fn finished_err() -> E {
 
 const LOCAL_PIPE_FAST_SLOTS: usize = 1024;
 const LOCAL_PIPE_FAST_MASK: usize = LOCAL_PIPE_FAST_SLOTS - 1;
-const SAMPLER_L1_SLOTS: usize = 64;
+const SAMPLER_L1_SLOTS: usize = 128;
 const MIP_CHAIN_L1_SLOTS: usize = 16;
 const VALIDATED_PREAMBLE_SLOTS: usize = 64;
 
-pub(super) const RESOLVED_NORM_TEX_BANK_SLOTS: usize = 1024;
+pub(super) const RESOLVED_NORM_TEX_BANK_SLOTS: usize = 8192;
 
 /// Cached immutable normal-texture bank (`VS` or `FS`) whose slots are still intact in
 /// `bound_textures` with no resident texture evictions since binding.
+///
+/// Stores the raw bank pointer and `resolved_norm_tex_banks` index (no per-draw `Arc::clone`/drop)
+/// and verifies live ownership via `Arc::ptr_eq` against the entry held in `resolved_norm_tex_banks`.
+#[derive(Clone, Copy)]
 pub(super) struct NormTexBankCacheEntry {
-    pub(super) bank: Arc<[crate::maxwell_3d_sink::DecodedTexture2d]>,
+    pub(super) bank_ptr: usize,
+    pub(super) resolved_idx: usize,
     pub(super) slot_mask: u128,
     pub(super) evict_gen: u64,
 }

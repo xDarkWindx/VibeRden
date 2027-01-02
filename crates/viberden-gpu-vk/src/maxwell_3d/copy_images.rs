@@ -425,6 +425,10 @@ impl Maxwell3dVkSession {
                 for slot in &mut self.mip_chain_l1 {
                     *slot = None;
                 }
+                for old in &evicted {
+                    let old_img = old.fb.image;
+                    self.bound_textures.retain(|_, b| b.image != old_img);
+                }
             }
             (self.perf.wk_mc_evicts).fetch_add(evicted.len() as u64, Ordering::Relaxed);
             (transient.pooled_feedback_images).extend(evicted.into_iter().map(|old| old.fb));

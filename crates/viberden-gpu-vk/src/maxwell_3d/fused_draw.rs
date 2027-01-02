@@ -2196,18 +2196,23 @@ impl Maxwell3dVkSession {
             if bank.is_empty() {
                 continue;
             }
-            if let Some(cached) = &self.last_norm_tex_banks[bank_idx]
-                && Arc::ptr_eq(&cached.bank, bank)
+            let bank_ptr_val = Arc::as_ptr(bank).cast::<()>() as usize;
+            if let Some(cached) = self.last_norm_tex_banks[bank_idx]
+                && cached.bank_ptr == bank_ptr_val
                 && cached.evict_gen == self.resident_texture_evict_gen
                 && (self.bound_textures.touched_since_bank(bank_idx) & cached.slot_mask) == 0
+                && self
+                    .resolved_norm_tex_banks
+                    .get(cached.resolved_idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| Arc::ptr_eq(&e.bank, bank))
             {
                 continue;
             }
             // L2 direct-mapped resolved bank cache: skips ResidentTextureKey, resident_tex_l1,
             // and 100-byte sampler hashing when draws alternate between materials.
-            let bank_ptr_val = Arc::as_ptr(bank).cast::<()>() as usize;
             let resolved_idx =
-                (bank_ptr_val.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize) >> 54)
+                (bank_ptr_val.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize) >> 51)
                     & (super::RESOLVED_NORM_TEX_BANK_SLOTS - 1);
             if let Some(Some(entry)) = self.resolved_norm_tex_banks.get(resolved_idx)
                 && Arc::ptr_eq(&entry.bank, bank)
@@ -2219,7 +2224,8 @@ impl Maxwell3dVkSession {
                 }
                 self.bound_textures.arm_bank_watch(bank_idx, entry.stage);
                 self.last_norm_tex_banks[bank_idx] = Some(super::NormTexBankCacheEntry {
-                    bank: Arc::clone(bank),
+                    bank_ptr: bank_ptr_val,
+                    resolved_idx,
                     slot_mask: entry.slot_mask,
                     evict_gen: entry.evict_gen,
                 });
@@ -2278,13 +2284,14 @@ impl Maxwell3dVkSession {
                         evict_gen: self.resident_texture_evict_gen,
                         slots: resolved_slots.into_boxed_slice(),
                     });
+                    self.bound_textures.arm_bank_watch(bank_idx, first_stage);
+                    self.last_norm_tex_banks[bank_idx] = Some(super::NormTexBankCacheEntry {
+                        bank_ptr: bank_ptr_val,
+                        resolved_idx,
+                        slot_mask,
+                        evict_gen: self.resident_texture_evict_gen,
+                    });
                 }
-                self.bound_textures.arm_bank_watch(bank_idx, first_stage);
-                self.last_norm_tex_banks[bank_idx] = Some(super::NormTexBankCacheEntry {
-                    bank: Arc::clone(bank),
-                    slot_mask,
-                    evict_gen: self.resident_texture_evict_gen,
-                });
             }
         }
         for tex in decoded_textures {

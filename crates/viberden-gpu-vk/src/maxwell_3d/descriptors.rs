@@ -46,9 +46,11 @@ const UNIFORM_KEEP_WAYS: usize = 4;
 pub(super) const PIPE_SET0_MAX_WHOLE_UBOS: usize = 4;
 pub(super) const PIPE_SET0_MAX_SSBOS: usize = 8;
 pub(super) const PIPE_SET0_MAX_IMGS: usize = 8;
-const PIPE_SET0_CACHE_SLOTS: usize = 256;
+const PIPE_SET0_CACHE_SLOTS: usize = 1024;
 const PIPE_SET0_CACHE_MASK: usize = PIPE_SET0_CACHE_SLOTS - 1;
 const PIPE_SET0_CACHE_WAYS: usize = 4;
+const FAST_SET0_L0_SLOTS: usize = 1024;
+const FAST_SET0_L0_MASK: usize = FAST_SET0_L0_SLOTS - 1;
 const DESC_FAST_L1_SLOTS: usize = 16_384;
 const DESC_FAST_L1_MASK: usize = DESC_FAST_L1_SLOTS - 1;
 
@@ -286,7 +288,7 @@ impl PipeSet0CacheEntry {
 
 #[inline]
 const fn pipe_set0_slot(layout_raw: u64) -> usize {
-    ((layout_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize) & PIPE_SET0_CACHE_MASK
+    ((layout_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize) & PIPE_SET0_CACHE_MASK
 }
 
 #[derive(Clone, Copy)]
@@ -337,7 +339,7 @@ pub(super) struct DescPrepScratch {
     pub(super) imgs: Vec<(u32, vk::DescriptorImageInfo)>,
     pub(super) texel_bufs: Vec<(u32, vk::BufferView)>,
     pub(super) dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
-    fast_set0_l0: Box<[LastFastSet0Ubos; 128]>,
+    fast_set0_l0: Box<[LastFastSet0Ubos]>,
     pipe_set0_cache: Box<[[PipeSet0CacheEntry; PIPE_SET0_CACHE_WAYS]]>,
 }
 
@@ -349,7 +351,7 @@ impl Default for DescPrepScratch {
             imgs: Vec::new(),
             texel_bufs: Vec::new(),
             dyn_offsets: [0; MAX_DYNAMIC_UBOS],
-            fast_set0_l0: Box::new([LastFastSet0Ubos::EMPTY; 128]),
+            fast_set0_l0: vec![LastFastSet0Ubos::EMPTY; FAST_SET0_L0_SLOTS].into_boxed_slice(),
             pipe_set0_cache: vec![
                 [PipeSet0CacheEntry::EMPTY; PIPE_SET0_CACHE_WAYS];
                 PIPE_SET0_CACHE_SLOTS
@@ -2897,11 +2899,11 @@ pub(super) fn prepare_descriptors(
             let cache_gen = cache.clear_gen();
             let ring_head = ring.head_abs();
             let static_head = ring.static_head_abs();
-            // Direct-mapped 128-slot L0 UBO shortcut indexed by `set_raw` (keeps full 16-cbuf
-            // coverage, ~30 KiB in L1/L2): O(1) 1-slot check with 4x fewer collisions across
-            // alternating draws hitting a cached set0, layout, and exact non-zero `cbuf_ids`.
-            let l0_idx = usize::try_from(set_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57)
-                .unwrap_or(0);
+            // Direct-mapped 1024-slot L0 UBO shortcut indexed by `set_raw` (~240 KiB in L2/L3):
+            // O(1) 1-slot check avoiding `UniformKeepCache` probes across alternating materials.
+            let l0_idx = usize::try_from(set_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54)
+                .unwrap_or(0)
+                & FAST_SET0_L0_MASK;
             let mut l0_partial_ok = false;
             if n_cbufs > 0 && n_cbufs <= 16 && cbuf_ids.len() >= n_cbufs {
                 let slot = &prep_scratch.fast_set0_l0[l0_idx];

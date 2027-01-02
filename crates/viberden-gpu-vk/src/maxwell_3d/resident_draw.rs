@@ -1123,6 +1123,8 @@ impl Maxwell3dVkSession {
                         (fb_img, fb_view)
                     } else {
                         if let Some(old) = self.feedback_copy_cache.remove(&cache_key) {
+                            let old_img = old.fb.image;
+                            self.bound_textures.retain(|_, b| b.image != old_img);
                             transient.pooled_feedback_images.push(old.fb);
                         }
                         let copy = CachedFeedbackImage {
@@ -1134,8 +1136,14 @@ impl Maxwell3dVkSession {
                         let heap = self.bindless_heap.as_ref();
                         let in_heap = |kept: &CachedFeedbackImage| is_in_heap(heap, &kept.fb);
                         let evicted = self.feedback_copy_cache.insert(cache_key, copy, in_heap);
-                        (transient.pooled_feedback_images)
-                            .extend(evicted.into_iter().map(|old| old.fb));
+                        if !evicted.is_empty() {
+                            for old in &evicted {
+                                let old_img = old.fb.image;
+                                self.bound_textures.retain(|_, b| b.image != old_img);
+                            }
+                            (transient.pooled_feedback_images)
+                                .extend(evicted.into_iter().map(|old| old.fb));
+                        }
                         self.note_kept_copies();
                         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                         let (_, dev) = dev_handles(ctx)?;
@@ -1166,7 +1174,6 @@ impl Maxwell3dVkSession {
                         ));
                         (fb_img, fb_view)
                     };
-                    scratch.transient_bound_keys.push(map_key);
                     self.bound_textures.insert(
                         map_key,
                         BoundTextureSlot {
@@ -1204,7 +1211,6 @@ impl Maxwell3dVkSession {
                         transient,
                         &mut *mip_chain_copies,
                     )?;
-                    scratch.transient_bound_keys.push(map_key);
                     self.bound_textures.insert(
                         map_key,
                         BoundTextureSlot {

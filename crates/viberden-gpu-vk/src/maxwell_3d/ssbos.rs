@@ -625,15 +625,22 @@ impl BatchBufUsage {
 
     #[inline]
     pub(super) fn mark_range(&mut self, buf: vk::Buffer, start: u64, end: u64) {
+        let _ = self.mark_range_check_whole(buf, start, end);
+    }
+
+    /// Marks `[start, end)` on `buf` as touched in this batch and returns `true` if `buf` is now
+    /// conservatively marked `whole` (all byte ranges covered for the remainder of the batch).
+    #[inline]
+    pub(super) fn mark_range_check_whole(&mut self, buf: vk::Buffer, start: u64, end: u64) -> bool {
         if start >= end {
-            return;
+            return false;
         }
         let raw = vk::Handle::as_raw(buf);
         let mut match_idx: Option<usize> = None;
         for (i, &(r, s, e)) in self.l0.iter().enumerate() {
             if r == raw {
                 if start >= s && end <= e {
-                    return;
+                    return s == 0 && e == u64::MAX;
                 }
                 match_idx = Some(i);
             }
@@ -647,15 +654,19 @@ impl BatchBufUsage {
         });
         if entry.whole {
             self.l0[slot_idx] = (raw, 0, u64::MAX);
-        } else if let Some((_, cur_s, cur_e)) = self.l0.get_mut(slot_idx)
-            && match_idx.is_some()
-            && start <= *cur_e
-            && end >= *cur_s
-        {
-            *cur_s = (*cur_s).min(start);
-            *cur_e = (*cur_e).max(end);
+            true
         } else {
-            self.l0[slot_idx] = (raw, start, end);
+            if let Some((_, cur_s, cur_e)) = self.l0.get_mut(slot_idx)
+                && match_idx.is_some()
+                && start <= *cur_e
+                && end >= *cur_s
+            {
+                *cur_s = (*cur_s).min(start);
+                *cur_e = (*cur_e).max(end);
+            } else {
+                self.l0[slot_idx] = (raw, start, end);
+            }
+            false
         }
     }
 
@@ -667,6 +678,70 @@ impl BatchBufUsage {
         self.by_buf
             .get(&vk::Handle::as_raw(buf))
             .is_some_and(|e| e.overlaps(start, end))
+    }
+}
+
+const GEOM_BATCH_MEMO_SLOTS: usize = 512;
+const GEOM_BATCH_MEMO_MASK: usize = GEOM_BATCH_MEMO_SLOTS - 1;
+
+#[derive(Clone, Copy)]
+struct GeomBatchMemoSlot {
+    batch_gen: u64,
+    content_id: u64,
+    marked_start: u64,
+    marked_end: u64,
+    cap: u64,
+    buf: vk::Buffer,
+}
+
+impl GeomBatchMemoSlot {
+    const EMPTY: Self = Self {
+        batch_gen: 0,
+        content_id: 0,
+        marked_start: 0,
+        marked_end: 0,
+        cap: 0,
+        buf: vk::Buffer::null(),
+    };
+}
+
+struct GeomBatchMemo {
+    slots: Box<[GeomBatchMemoSlot]>,
+    batch_gen: u64,
+}
+
+impl Default for GeomBatchMemo {
+    fn default() -> Self {
+        Self {
+            slots: vec![GeomBatchMemoSlot::EMPTY; GEOM_BATCH_MEMO_SLOTS].into_boxed_slice(),
+            batch_gen: 1,
+        }
+    }
+}
+
+impl GeomBatchMemo {
+    #[inline]
+    const fn slot_idx(content_id: u64) -> usize {
+        ((content_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize & GEOM_BATCH_MEMO_MASK
+    }
+
+    #[inline]
+    fn clear_batch(&mut self) {
+        self.batch_gen = self.batch_gen.wrapping_add(1);
+        if self.batch_gen == 0 {
+            self.batch_gen = 1;
+            self.slots.fill(GeomBatchMemoSlot::EMPTY);
+        }
+    }
+
+    #[inline]
+    fn invalidate(&mut self, content_id: u64) {
+        let idx = Self::slot_idx(content_id);
+        if let Some(slot) = self.slots.get_mut(idx)
+            && slot.content_id == content_id
+        {
+            slot.content_id = 0;
+        }
     }
 }
 
@@ -713,10 +788,9 @@ pub(crate) struct ResidentSsboBuffers {
     /// 256-slot direct-mapped L1 cache `(content_id, vk::Buffer, size_bytes)` fronting
     /// `self.buffers` for both resident SSBOs and geometry buffers.
     geom_buf_cache: GeomBufDirectCache,
-    /// 16-slot batch-local memo `(content_id, start_off, end_off, vk::Buffer)` skipping both
-    /// `geom_buf_cache` lookup and `main_buf_usage.mark_range` on repeated VB/IB bindings inside
-    /// the same command buffer batch.
-    geom_batch_memo: [(u64, u64, u64, vk::Buffer); 16],
+    /// 512-slot batch-local memo keyed by `content_id` skipping `geom_buf_cache` lookups and
+    /// repeated `main_buf_usage.mark_range` calls on resident VB/IB bindings inside the same batch.
+    geom_batch_memo: GeomBatchMemo,
     /// Reusable `HOST_CACHED` staging buffer for DMA readbacks of `DEVICE_LOCAL` dirty SSBOs.
     readback_staging: Option<VkBufferEntry>,
     /// Non-blocking eager readback copies already submitted on the GPU for history-predicted SSBOs.
@@ -868,7 +942,7 @@ impl ResidentSsboBuffers {
         self.main_buf_usage.clear();
         self.main_buf_writes.clear();
         self.upload_buf_usage.clear();
-        self.geom_batch_memo = [(0, 0, 0, vk::Buffer::null()); 16];
+        self.geom_batch_memo.clear_batch();
         self.draw_ssbo_dirty = true;
         self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
     }
@@ -1084,11 +1158,7 @@ impl ResidentSsboBuffers {
                     self.draw_ssbo_dirty = true;
                     self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
                     self.geom_buf_cache.invalidate(*content_id);
-                    for m in &mut self.geom_batch_memo {
-                        if m.0 == *content_id {
-                            m.0 = 0;
-                        }
-                    }
+                    self.geom_batch_memo.invalidate(*content_id);
                     self.drop_early_copy(*content_id, transient);
                     if let Some(removed) = self.buffers.remove(content_id) {
                         self.total_bytes =
@@ -1104,11 +1174,7 @@ impl ResidentSsboBuffers {
                     self.draw_ssbo_dirty = true;
                     self.draw_ssbo_gen = self.draw_ssbo_gen.wrapping_add(1).max(1);
                     self.geom_buf_cache.invalidate(*content_id);
-                    for m in &mut self.geom_batch_memo {
-                        if m.0 == *content_id {
-                            m.0 = 0;
-                        }
-                    }
+                    self.geom_batch_memo.invalidate(*content_id);
                     self.drop_early_copy(*content_id, transient);
                     if let Some(prev) = self.buffers.remove(content_id) {
                         self.total_bytes = self.total_bytes.saturating_sub(prev.entry.size_bytes);
@@ -1392,35 +1458,66 @@ impl ResidentSsboBuffers {
         offset: u64,
         size_bytes: u64,
     ) -> Option<(vk::Buffer, u64, u64)> {
-        let end = offset.checked_add(size_bytes)?;
-        let slot_idx = ((content_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (offset >> 10)) >> 60)
-            as usize
-            & 15;
-        let memo = self.geom_batch_memo[slot_idx];
-        if memo.0 == content_id && content_id != 0 && memo.1 <= offset && memo.2 >= end {
-            return Some((memo.3, offset, size_bytes));
-        }
-        if let Some((buf, cap)) = self.geom_buf_cache.get(content_id) {
-            if cap >= end {
-                self.main_buf_usage.mark_range(buf, offset, end);
-                self.geom_batch_memo[slot_idx] = (content_id, offset, end, buf);
-                return Some((buf, offset, size_bytes));
-            }
+        if content_id == 0 {
             return None;
         }
-        let seq = self.seq;
-        let buf = self.buffers.get_mut(&content_id)?;
-        if buf.entry.size_bytes >= end {
+        let end = offset.checked_add(size_bytes)?;
+        let slot_idx = GeomBatchMemo::slot_idx(content_id);
+        let cur_gen = self.geom_batch_memo.batch_gen;
+        if let Some(slot) = self.geom_batch_memo.slots.get_mut(slot_idx)
+            && slot.batch_gen == cur_gen
+            && slot.content_id == content_id
+        {
+            if end > slot.cap {
+                return None;
+            }
+            if offset >= slot.marked_start && end <= slot.marked_end {
+                return Some((slot.buf, offset, size_bytes));
+            }
+            let buf = slot.buf;
+            let whole = self.main_buf_usage.mark_range_check_whole(buf, offset, end);
+            if whole {
+                slot.marked_start = 0;
+                slot.marked_end = u64::MAX;
+            } else if offset <= slot.marked_end && end >= slot.marked_start {
+                slot.marked_start = slot.marked_start.min(offset);
+                slot.marked_end = slot.marked_end.max(end);
+            } else {
+                slot.marked_start = offset;
+                slot.marked_end = end;
+            }
+            return Some((buf, offset, size_bytes));
+        }
+        let (vk_buf, cap) = if let Some((buf, cap)) = self.geom_buf_cache.get(content_id) {
+            if cap < end {
+                return None;
+            }
+            (buf, cap)
+        } else {
+            let seq = self.seq;
+            let buf = self.buffers.get_mut(&content_id)?;
+            if buf.entry.size_bytes < end {
+                return None;
+            }
             buf.last_used = seq;
             let vk_buf = buf.entry.buffer;
             let cap = buf.entry.size_bytes;
             self.geom_buf_cache.put(content_id, vk_buf, cap);
-            self.main_buf_usage.mark_range(vk_buf, offset, end);
-            self.geom_batch_memo[slot_idx] = (content_id, offset, end, vk_buf);
-            Some((vk_buf, offset, size_bytes))
-        } else {
-            None
+            (vk_buf, cap)
+        };
+        let whole = self.main_buf_usage.mark_range_check_whole(vk_buf, offset, end);
+        let (marked_start, marked_end) = if whole { (0, u64::MAX) } else { (offset, end) };
+        if let Some(slot) = self.geom_batch_memo.slots.get_mut(slot_idx) {
+            *slot = GeomBatchMemoSlot {
+                batch_gen: cur_gen,
+                content_id,
+                marked_start,
+                marked_end,
+                cap,
+                buf: vk_buf,
+            };
         }
+        Some((vk_buf, offset, size_bytes))
     }
 
     pub(super) fn buffer_range_by_content_id(
@@ -1682,7 +1779,7 @@ impl ResidentSsboBuffers {
         self.asked_early.clear();
         self.pending_cb_dirty_ssbos.clear();
         self.geom_buf_cache.clear();
-        self.geom_batch_memo = [(0, 0, 0, vk::Buffer::null()); 16];
+        self.geom_batch_memo.clear_batch();
         self.draw_resident_bindings.clear();
         self.prev_draw_resident_bindings.clear();
         self.draw_ssbo_dirty = true;

@@ -2263,7 +2263,10 @@ impl ImageStage {
                     false
                 };
                 if coherent {
-                    self.perf.tex_memo_hits.fetch_add(1, Ordering::Relaxed);
+                    self.local_tex_memo_hits = self.local_tex_memo_hits.wrapping_add(1);
+                    if self.local_tex_memo_hits & 255 == 0 {
+                        self.perf.tex_memo_hits.fetch_add(256, Ordering::Relaxed);
+                    }
                     m.last_used_draw = cur_draw_seq;
                     if allow_bank_arc {
                         if m.all_uploaded {
@@ -2399,6 +2402,11 @@ impl ImageStage {
             {
                 let max_diff = (bindings.len() / 2).clamp(1, 4);
                 let mut delta_patch: Option<([usize; 4], usize)> = None;
+                let mut delta_bank_arc: Option<(
+                    Arc<[DecodedTexture2d]>,
+                    [u32; 4],
+                    usize,
+                )> = None;
                 for prev_mh in prev_mhs {
                     if prev_mh == 0 {
                         continue;
@@ -2572,27 +2580,73 @@ impl ImageStage {
                             {
                                 m.last_used_draw = cur_draw_seq;
                                 m.seen_changes = Some(changes.now());
-                                for t in m.normal_textures.iter() {
-                                    if !active_diff_slots.contains(&t.slot) {
-                                        normal_textures.push(t.clone());
+                                // Zero-clone bank-Arc delta reuse: when the base bank has standard
+                                // normalized float textures with no texel windows, no writable
+                                // SSBOs needing greedy range trimming, and ZERO overlap with the
+                                // 1..=4 changed slots (avoiding double-bind + `touched_since_bank`
+                                // poisoning on `vk-worker`), pass `m.normal_textures` straight to
+                                // `vk-worker`'s O(1) `resolved_norm_tex_banks` cache.
+                                let can_reuse_norm_bank = allow_bank_arc
+                                    && fetched_ssbos.written.is_empty()
+                                    && !m.normal_textures.is_empty()
+                                    && m.unnorm_mask == 0
+                                    && m.uint_mask == 0
+                                    && m.sint_mask == 0
+                                    && m.sampled_buffer_mask == 0
+                                    && m.sample_grid.is_none()
+                                    && m.normal_textures.iter().all(|t| {
+                                        t.texel_window.is_none()
+                                            && !active_diff_slots.contains(&t.slot)
+                                    });
+                                if can_reuse_norm_bank {
+                                    delta_bank_arc = Some((
+                                        Arc::clone(&m.normal_textures),
+                                        diff_slots,
+                                        diff_cnt,
+                                    ));
+                                } else {
+                                    for t in m.normal_textures.iter() {
+                                        if !active_diff_slots.contains(&t.slot) {
+                                            normal_textures.push(t.clone());
+                                        }
                                     }
                                 }
-                                let mut kept_any_res = false;
-                                for (rb, norm) in m
-                                    .resident_bindings
-                                    .iter()
-                                    .zip(m.resident_normalized.iter().copied())
-                                {
-                                    if !active_diff_slots.contains(&rb.slot) {
-                                        res_tex_ctx.out_bindings.push(rb.clone());
-                                        res_tex_ctx.out_normalized.push(norm);
-                                        kept_any_res = true;
+                                let can_reuse_res_bank = allow_bank_arc
+                                    && fetched_ssbos.written.is_empty()
+                                    && !m.resident_bindings.is_empty()
+                                    && m.resident_bindings
+                                        .iter()
+                                        .all(|rb| !active_diff_slots.contains(&rb.slot));
+                                if can_reuse_res_bank {
+                                    bank.resident_textures =
+                                        Some(Arc::clone(&m.resident_bindings));
+                                    bank.unnorm_mask |= m.res_unnorm_mask;
+                                    bank.uint_mask |= m.res_uint_mask;
+                                    bank.sint_mask |= m.res_sint_mask;
+                                    bank.sample_grid =
+                                        common_sample_grid([bank.sample_grid, m.res_sample_grid])?;
+                                    if !m.resident_guest_ranges.is_empty() {
+                                        bank.resident_guest_ranges =
+                                            Some(Arc::clone(&m.resident_guest_ranges));
                                     }
-                                }
-                                if kept_any_res && !m.resident_guest_ranges.is_empty() {
-                                    res_tex_ctx
-                                        .out_guest_ranges
-                                        .extend(m.resident_guest_ranges.iter().copied());
+                                } else {
+                                    let mut kept_any_res = false;
+                                    for (rb, norm) in m
+                                        .resident_bindings
+                                        .iter()
+                                        .zip(m.resident_normalized.iter().copied())
+                                    {
+                                        if !active_diff_slots.contains(&rb.slot) {
+                                            res_tex_ctx.out_bindings.push(rb.clone());
+                                            res_tex_ctx.out_normalized.push(norm);
+                                            kept_any_res = true;
+                                        }
+                                    }
+                                    if kept_any_res && !m.resident_guest_ranges.is_empty() {
+                                        res_tex_ctx
+                                            .out_guest_ranges
+                                            .extend(m.resident_guest_ranges.iter().copied());
+                                    }
                                 }
                                 delta_patch = Some((diff_idxs, diff_cnt));
                                 break;
@@ -2627,6 +2681,18 @@ impl ImageStage {
                             false,
                             &mut normal_textures,
                         )?;
+                    }
+                    if let Some((base_norm_arc, d_slots, d_cnt)) = delta_bank_arc {
+                        if self.texture_cache.eviction_gen == cur_evict_gen {
+                            bank.textures = Some(base_norm_arc);
+                        } else {
+                            let active_d = &d_slots[..d_cnt];
+                            for t in base_norm_arc.iter() {
+                                if !active_d.contains(&t.slot) {
+                                    normal_textures.push(t.clone());
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -4480,8 +4546,13 @@ impl ImageStage {
         let mut zeta_miss_read_ms = 0_u64;
         let (cached_rt_zeta, resident_zeta, memo_hit_all_dirty) =
             if let Some((cached_reqs, hit_count, _)) = cached_rt_zeta_hit {
-                self.resident_rt_hits
-                    .fetch_add(hit_count, Ordering::Relaxed);
+                self.local_resident_rt_hits =
+                    self.local_resident_rt_hits.saturating_add(hit_count);
+                if self.local_resident_rt_hits >= 256 {
+                    self.resident_rt_hits
+                        .fetch_add(self.local_resident_rt_hits, Ordering::Relaxed);
+                    self.local_resident_rt_hits = 0;
+                }
                 (Some(cached_reqs), None, true)
             } else {
                 for opt_rt_key in &rt_keys {
@@ -5440,13 +5511,21 @@ impl ImageStage {
                 )?;
             }
         }
-        self.perf.img_dep_draws.fetch_add(1, Ordering::Relaxed);
+        self.local_img_dep_draws = self.local_img_dep_draws.wrapping_add(1);
+        if self.local_img_dep_draws & 255 == 0 {
+            self.perf.img_dep_draws.fetch_add(256, Ordering::Relaxed);
+        }
         if !req.resident_textures.is_empty()
             || req.resident_tex_banks.iter().any(Option::is_some)
             || !req.resident_storage_images.is_empty()
             || req.heap.as_ref().is_some_and(|h| !h.resident.is_empty())
         {
-            self.perf.img_dep_crossings.fetch_add(1, Ordering::Relaxed);
+            self.local_img_dep_crossings = self.local_img_dep_crossings.wrapping_add(1);
+            if self.local_img_dep_crossings & 255 == 0 {
+                self.perf
+                    .img_dep_crossings
+                    .fetch_add(256, Ordering::Relaxed);
+            }
         }
         let can_try_async_draw = !is_verify
             && fetched_ssbos.writebacks.is_empty()

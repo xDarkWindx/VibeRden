@@ -319,6 +319,10 @@ pub(super) struct ImageStage {
     pub(super) partial_clean_watches:
         FxHashMap<ResidentSurfaceKey, super::draw::PartialCleanSurfaceWatch>,
     pub(super) draw_seq: u64,
+    pub(super) local_tex_memo_hits: u64,
+    pub(super) local_resident_rt_hits: u64,
+    pub(super) local_img_dep_draws: u64,
+    pub(super) local_img_dep_crossings: u64,
     pub(super) stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
     /// Most recently valid `StageTexBankMemo` hashes per shader (4-slot MRU) for 1..=4-slot
     /// delta-patch reuse.
@@ -1024,6 +1028,27 @@ impl ImageStage {
 
 impl Drop for ImageStage {
     fn drop(&mut self) {
+        let tm_rem = self.local_tex_memo_hits & 255;
+        if tm_rem != 0 {
+            self.perf.tex_memo_hits.fetch_add(tm_rem, Ordering::Relaxed);
+        }
+        if self.local_resident_rt_hits != 0 {
+            self.resident_rt_hits
+                .fetch_add(self.local_resident_rt_hits, Ordering::Relaxed);
+            self.local_resident_rt_hits = 0;
+        }
+        let draw_rem = self.local_img_dep_draws & 255;
+        if draw_rem != 0 {
+            self.perf
+                .img_dep_draws
+                .fetch_add(draw_rem, Ordering::Relaxed);
+        }
+        let cross_rem = self.local_img_dep_crossings & 255;
+        if cross_rem != 0 {
+            self.perf
+                .img_dep_crossings
+                .fetch_add(cross_rem, Ordering::Relaxed);
+        }
         self.shutdown_worker();
     }
 }

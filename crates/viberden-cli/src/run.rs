@@ -29752,6 +29752,42 @@ fn finish_run_session_artifacts(
                 fpb[0], fpb[1], fpb[2], fpb[3], fpb[4], fpb[5], fpb[6], fpb[7], fpb[8],
             ))?;
         }
+        let f3f = viberden_gpu_core::maxwell::pipeline_queue::global_front_3f_diag();
+        if f3f.iter().any(|&v| v > 0) {
+            let ms = |ns: u64| (ns as f64) / 1_000_000.0;
+            writer.write_config_line(&format!(
+                "[Stop] front_3f_diag: single={:.1}ms({}) macro={:.1}ms cbuf={:.1}ms reg={:.1}ms(gen={:.1}ms/{}) burst_ops={} drain={:.1}ms ca={:.1}ms(inl={:.1}ms/{} drw={:.1}ms/{} l0={} rd_chg={} rd_same={} dsub={} ps_ok={} c_lt2={} st0={}) rc={:.1}ms comp={:.1}ms({}) oth={:.1}ms({})",
+                ms(f3f[0]),
+                f3f[9],
+                ms(f3f[1]),
+                ms(f3f[2]),
+                ms(f3f[3]),
+                ms(f3f[23]),
+                f3f[24],
+                f3f[10],
+                ms(f3f[4]),
+                ms(f3f[7]),
+                ms(f3f[13]),
+                f3f[14],
+                ms(f3f[15]),
+                f3f[16],
+                f3f[17],
+                f3f[18],
+                f3f[19],
+                f3f[20],
+                f3f[21],
+                f3f[25],
+                f3f[22],
+                ms(f3f[8]),
+                ms(f3f[5]),
+                f3f[11],
+                ms(f3f[6]),
+                f3f[12],
+            ))?;
+        }
+        if let Some(mme_diag) = viberden_gpu_core::maxwell::format_global_turing_mme_diag() {
+            writer.write_config_line(&format!("[Stop] mme_turing_diag: {mme_diag}"))?;
+        }
         if vk_perf.written_ssbo_empty_early_calls > 0 {
             writer.write_config_line(&format!(
                 "[Stop] written_ssbo_diag: empty_early_calls={} empty_early_ms={:.2}",

@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 use viberden_types::GpuVAddr;
 
-use super::mme_turing_hle::{NativeMacroHleId, match_turing_macro, try_run_native_macro_hle};
+use super::mme_turing_hle::{
+    NativeMacroHleId, hash_turing_macro, match_turing_macro_hash, try_run_native_macro_hle,
+};
 use super::{
     GpuMemoryReader, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
     LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MmeEmittedMethod,
@@ -499,6 +501,153 @@ impl TuringMmeInstruction {
 
 static NEXT_MME_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Default)]
+struct GlobalTuringMmeDiag {
+    hle_hits: u64,
+    memo_hits: u64,
+    bytecode_runs: u64,
+    bytecode_steps: u64,
+    /// `(bytecode_hash, start_pc) -> (calls, steps)` for unmatched Turing MME64 bytecode runs.
+    by_hash: std::collections::HashMap<(u64, u32), (u64, u64)>,
+}
+
+static GLOBAL_TURING_MME_DIAG: std::sync::OnceLock<std::sync::Mutex<GlobalTuringMmeDiag>> =
+    std::sync::OnceLock::new();
+
+fn global_turing_mme_diag_lock() -> &'static std::sync::Mutex<GlobalTuringMmeDiag> {
+    GLOBAL_TURING_MME_DIAG.get_or_init(|| std::sync::Mutex::new(GlobalTuringMmeDiag::default()))
+}
+
+/// Formats cumulative Turing MME64 HLE/memo/bytecode stats and top-8 bytecode-fallback macro hashes.
+#[must_use]
+pub fn format_global_turing_mme_diag() -> Option<String> {
+    let guard = global_turing_mme_diag_lock().lock().ok()?;
+    if guard.hle_hits == 0 && guard.memo_hits == 0 && guard.bytecode_runs == 0 {
+        return None;
+    }
+    let mut top: Vec<(u64, u32, u64, u64)> = guard
+        .by_hash
+        .iter()
+        .map(|(&(h, pc), &(c, s))| (h, pc, c, s))
+        .collect();
+    top.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)));
+    let mut out = format!(
+        "hle={} memo={} bc={} bc_steps={} top=[",
+        guard.hle_hits, guard.memo_hits, guard.bytecode_runs, guard.bytecode_steps
+    );
+    for (i, (h, pc, c, s)) in top.into_iter().take(8).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let avg = s.checked_div(c).unwrap_or(0);
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!("0x{h:016x}@pc0x{pc:x}:{c}x/{s}st({avg})"),
+        );
+    }
+    out.push(']');
+    Some(out)
+}
+
+#[derive(Debug, Clone)]
+struct TuringMmeLocalDiag {
+    hle_hits: u64,
+    memo_hits: u64,
+    bytecode_runs: u64,
+    bytecode_steps: u64,
+    pending_flushes: u32,
+    slot_calls: Box<[u64]>,
+    slot_steps: Box<[u64]>,
+    slot_hashes: Box<[u64]>,
+    slot_pcs: Box<[u32]>,
+}
+
+impl Default for TuringMmeLocalDiag {
+    fn default() -> Self {
+        Self {
+            hle_hits: 0,
+            memo_hits: 0,
+            bytecode_runs: 0,
+            bytecode_steps: 0,
+            pending_flushes: 0,
+            slot_calls: vec![0_u64; TURING_MME_MACRO_COUNT].into_boxed_slice(),
+            slot_steps: vec![0_u64; TURING_MME_MACRO_COUNT].into_boxed_slice(),
+            slot_hashes: vec![0_u64; TURING_MME_MACRO_COUNT].into_boxed_slice(),
+            slot_pcs: vec![0_u32; TURING_MME_MACRO_COUNT].into_boxed_slice(),
+        }
+    }
+}
+
+impl TuringMmeLocalDiag {
+    #[cold]
+    fn flush_to_global(&mut self) {
+        if self.hle_hits == 0 && self.memo_hits == 0 && self.bytecode_runs == 0 {
+            return;
+        }
+        if let Ok(mut g) = global_turing_mme_diag_lock().lock() {
+            g.hle_hits = g.hle_hits.saturating_add(self.hle_hits);
+            g.memo_hits = g.memo_hits.saturating_add(self.memo_hits);
+            g.bytecode_runs = g.bytecode_runs.saturating_add(self.bytecode_runs);
+            g.bytecode_steps = g.bytecode_steps.saturating_add(self.bytecode_steps);
+            for i in 0..TURING_MME_MACRO_COUNT {
+                let calls = self.slot_calls.get(i).copied().unwrap_or(0);
+                if calls > 0 {
+                    let steps = self.slot_steps.get(i).copied().unwrap_or(0);
+                    let hash = self.slot_hashes.get(i).copied().unwrap_or(0);
+                    let pc = self.slot_pcs.get(i).copied().unwrap_or(0);
+                    let entry = g.by_hash.entry((hash, pc)).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(calls);
+                    entry.1 = entry.1.saturating_add(steps);
+                    if let Some(s) = self.slot_calls.get_mut(i) {
+                        *s = 0;
+                    }
+                    if let Some(s) = self.slot_steps.get_mut(i) {
+                        *s = 0;
+                    }
+                }
+            }
+        }
+        self.hle_hits = 0;
+        self.memo_hits = 0;
+        self.bytecode_runs = 0;
+        self.bytecode_steps = 0;
+        self.pending_flushes = 0;
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) {
+        self.pending_flushes = self.pending_flushes.wrapping_add(1);
+        if self.pending_flushes >= 4096 {
+            self.flush_to_global();
+        }
+    }
+
+    #[inline]
+    fn note_bytecode(&mut self, macro_index: usize, hash: u64, pc: u32, steps: u64) {
+        self.bytecode_runs = self.bytecode_runs.saturating_add(1);
+        self.bytecode_steps = self.bytecode_steps.saturating_add(steps);
+        if let Some(c) = self.slot_calls.get_mut(macro_index) {
+            *c = c.saturating_add(1);
+        }
+        if let Some(s) = self.slot_steps.get_mut(macro_index) {
+            *s = s.saturating_add(steps);
+        }
+        if let Some(h) = self.slot_hashes.get_mut(macro_index) {
+            *h = hash;
+        }
+        if let Some(p) = self.slot_pcs.get_mut(macro_index) {
+            *p = pc;
+        }
+        self.maybe_flush();
+    }
+}
+
+impl Drop for TuringMmeLocalDiag {
+    fn drop(&mut self) {
+        self.flush_to_global();
+    }
+}
+
 /// Immutable snapshot of a [`TuringMmeProgramStore`] cached lock-free by engines.
 #[derive(Debug)]
 pub struct TuringMmeProgramSnapshot {
@@ -508,6 +657,7 @@ pub struct TuringMmeProgramSnapshot {
     macro_has_state_read: [bool; TURING_MME_MACRO_COUNT],
     macro_has_dram_read: [bool; TURING_MME_MACRO_COUNT],
     macro_hle: [NativeMacroHleId; TURING_MME_MACRO_COUNT],
+    macro_hashes: [u64; TURING_MME_MACRO_COUNT],
 }
 
 impl TuringMmeProgramSnapshot {
@@ -553,6 +703,7 @@ impl TuringMmeProgramSnapshot {
         let mut macro_has_state_read = [false; TURING_MME_MACRO_COUNT];
         let mut macro_has_dram_read = [false; TURING_MME_MACRO_COUNT];
         let mut macro_hle = [NativeMacroHleId::None; TURING_MME_MACRO_COUNT];
+        let mut macro_hashes = [0_u64; TURING_MME_MACRO_COUNT];
         for (slot_idx, pos_opt) in store.positions.iter().enumerate() {
             if let Some(start_pc) = *pos_opt {
                 let (reads_state, reads_dram) =
@@ -563,8 +714,12 @@ impl TuringMmeProgramSnapshot {
                 if let Some(flag) = macro_has_dram_read.get_mut(slot_idx) {
                     *flag = reads_dram;
                 }
+                let hash = hash_turing_macro(&store.code_ram, start_pc);
+                if let Some(h_slot) = macro_hashes.get_mut(slot_idx) {
+                    *h_slot = hash;
+                }
                 if let Some(hle_slot) = macro_hle.get_mut(slot_idx) {
-                    *hle_slot = match_turing_macro(&store.code_ram, start_pc);
+                    *hle_slot = match_turing_macro_hash(hash);
                 }
             }
         }
@@ -575,6 +730,7 @@ impl TuringMmeProgramSnapshot {
             macro_has_state_read,
             macro_has_dram_read,
             macro_hle,
+            macro_hashes,
         }
     }
 }
@@ -1294,6 +1450,8 @@ pub struct TuringMmeInterpreter {
     memo: TuringMacroMemo,
     #[state(skip, reason = "room for work")]
     memo_rec_scratch: TuringMmeMemoRecorder,
+    #[state(skip, reason = "cold-path per-engine MME64 HLE/fallback diagnostic counters")]
+    diag: Box<TuringMmeLocalDiag>,
 }
 
 impl Default for TuringMmeInterpreter {
@@ -1307,6 +1465,7 @@ impl Default for TuringMmeInterpreter {
             dma_raw_bytes_scratch: Vec::new(),
             memo: TuringMacroMemo::default(),
             memo_rec_scratch: TuringMmeMemoRecorder::default(),
+            diag: Box::default(),
         }
     }
 }
@@ -1324,6 +1483,7 @@ impl TuringMmeInterpreter {
             dma_raw_bytes_scratch: Vec::new(),
             memo: TuringMacroMemo::default(),
             memo_rec_scratch: TuringMmeMemoRecorder::default(),
+            diag: Box::default(),
         })
     }
 
@@ -1359,6 +1519,8 @@ impl TuringMmeInterpreter {
             .methods_emitted
             .saturating_add(u64::try_from(methods_emitted).unwrap_or(u64::MAX));
         self.counters.fifo_dma_reads = self.counters.fifo_dma_reads.saturating_add(fifo_dma_reads);
+        self.diag.hle_hits = self.diag.hle_hits.saturating_add(1);
+        self.diag.maybe_flush();
     }
 
     /// Executes the macro bound at `macro_index` in `store` with `params`, transactional register
@@ -1438,6 +1600,8 @@ impl TuringMmeInterpreter {
                 .counters
                 .fifo_dma_reads
                 .saturating_add(outcome.fifo_dma_reads);
+            self.diag.hle_hits = self.diag.hle_hits.saturating_add(1);
+            self.diag.maybe_flush();
             return Ok(TuringMmeExecReport {
                 pc: start_pc,
                 consumed_params: outcome.consumed_params,
@@ -1445,6 +1609,7 @@ impl TuringMmeInterpreter {
                 methods_emitted: outcome.methods_emitted,
             });
         }
+        let macro_hash = snap.macro_hashes.get(macro_index).copied().unwrap_or(0);
         let track_provisional = snap.macro_reads_state(macro_index);
         let try_memo = !track_provisional && params.len() <= MAX_MEMO_PARAMS;
         if try_memo {
@@ -1463,6 +1628,8 @@ impl TuringMmeInterpreter {
                     .counters
                     .methods_emitted
                     .saturating_add(u64::try_from(report.methods_emitted).unwrap_or(u64::MAX));
+                self.diag.memo_hits = self.diag.memo_hits.saturating_add(1);
+                self.diag.maybe_flush();
                 return Ok(report);
             }
             let start_out = out.len();
@@ -1477,24 +1644,31 @@ impl TuringMmeInterpreter {
                 false,
                 true,
             );
-            if let Ok(report) = res
-                && !self.memo_rec_scratch.disabled
-                && report.methods_emitted <= MAX_MEMO_METHODS
-                && let Some(emitted_slice) = out.get(start_out..)
-            {
-                self.memo.insert(
+            if let Ok(report) = res {
+                self.diag.note_bytecode(
                     macro_index,
+                    macro_hash,
                     start_pc,
-                    params,
-                    report,
-                    &self.memo_rec_scratch.reads,
-                    &self.memo_rec_scratch.writes,
-                    emitted_slice,
+                    u64::from(report.steps_executed),
                 );
+                if !self.memo_rec_scratch.disabled
+                    && report.methods_emitted <= MAX_MEMO_METHODS
+                    && let Some(emitted_slice) = out.get(start_out..)
+                {
+                    self.memo.insert(
+                        macro_index,
+                        start_pc,
+                        params,
+                        report,
+                        &self.memo_rec_scratch.reads,
+                        &self.memo_rec_scratch.writes,
+                        emitted_slice,
+                    );
+                }
             }
             return res;
         }
-        self.execute_at_pc_inner(
+        let res = self.execute_at_pc_inner(
             &snap.decoded,
             start_pc,
             params,
@@ -1503,7 +1677,16 @@ impl TuringMmeInterpreter {
             out,
             track_provisional,
             false,
-        )
+        );
+        if let Ok(report) = res {
+            self.diag.note_bytecode(
+                macro_index,
+                macro_hash,
+                start_pc,
+                u64::from(report.steps_executed),
+            );
+        }
+        res
     }
 
     /// Executes decoded MME64 instructions starting at instruction PC `start_pc`.

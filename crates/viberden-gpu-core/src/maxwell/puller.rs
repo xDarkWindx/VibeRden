@@ -965,9 +965,15 @@ impl Puller {
                         // Fall through to single-word path so error reporting matches exactly.
                     } else if pending.method >= puller_method::NON_PULLER_METHODS
                         && let Ok(Some(class)) = self.subchannel_class(pending.subchannel)
-                        && class.is_3d()
+                        && (class.is_3d()
+                            || matches!(
+                                class,
+                                MaxwellEngineClass::MaxwellCompute
+                                    | MaxwellEngineClass::AmpereCompute
+                            ))
                     {
                         let ends_packet = take == usize::from(pending.remaining_words);
+                        let orig_subchannel = pending.subchannel;
                         let orig_method = pending.method;
                         let orig_inc_once = pending.incremented_once;
                         let next_emitted = emitted_this_push.saturating_add(take);
@@ -987,17 +993,30 @@ impl Puller {
                                 self.counters.methods_dispatched.saturating_add(take_u64);
                             self.pending = if ends_packet { None } else { Some(pending) };
                             idx = idx.saturating_add(take);
-                            let ctrl = on_event(PullerStreamEvent::Engine3dBurst {
-                                first_pos,
-                                channel,
-                                class,
-                                mode: pending.mode,
-                                method: orig_method,
-                                incremented_once: orig_inc_once,
-                                ends_packet,
-                                words: slice,
-                            })
-                            .map_err(StreamWordsError::Callback)?;
+                            let event = if class.is_3d() {
+                                PullerStreamEvent::Engine3dBurst {
+                                    first_pos,
+                                    channel,
+                                    class,
+                                    mode: pending.mode,
+                                    method: orig_method,
+                                    incremented_once: orig_inc_once,
+                                    ends_packet,
+                                    words: slice,
+                                }
+                            } else {
+                                PullerStreamEvent::ComputeBurst {
+                                    subchannel: orig_subchannel,
+                                    class,
+                                    mode: pending.mode,
+                                    method: orig_method,
+                                    incremented_once: orig_inc_once,
+                                    ends_packet,
+                                    native_ampere_mode: self.native_ampere_mode,
+                                    words: slice,
+                                }
+                            };
+                            let ctrl = on_event(event).map_err(StreamWordsError::Callback)?;
                             if let StreamControl::ParkSemaphore(op) = ctrl {
                                 if let Some(rest) = words.get(idx..)
                                     && !rest.is_empty()
@@ -1017,7 +1036,11 @@ impl Puller {
                 && self.subdevice_mask & 1 != 0
                 && header.method >= puller_method::NON_PULLER_METHODS
                 && let Ok(Some(class)) = self.subchannel_class(header.subchannel)
-                && class.is_3d()
+                && (class.is_3d()
+                    || matches!(
+                        class,
+                        MaxwellEngineClass::MaxwellCompute | MaxwellEngineClass::AmpereCompute
+                    ))
             {
                 if header.mode == SubmissionMode::Inline {
                     let next_emitted = emitted_this_push.saturating_add(1);
@@ -1032,15 +1055,26 @@ impl Puller {
                         self.counters.methods_dispatched =
                             self.counters.methods_dispatched.saturating_add(1);
                         idx = idx.saturating_add(1);
-                        let ctrl = on_event(PullerStreamEvent::Engine3dSingle {
-                            pos,
-                            channel,
-                            class,
-                            method: header.method,
-                            argument: u32::from(header.arg_or_count),
-                            is_last_call: true,
-                        })
-                        .map_err(StreamWordsError::Callback)?;
+                        let event = if class.is_3d() {
+                            PullerStreamEvent::Engine3dSingle {
+                                pos,
+                                channel,
+                                class,
+                                method: header.method,
+                                argument: u32::from(header.arg_or_count),
+                                is_last_call: true,
+                            }
+                        } else {
+                            PullerStreamEvent::ComputeSingle {
+                                subchannel: header.subchannel,
+                                class,
+                                method: header.method,
+                                argument: u32::from(header.arg_or_count),
+                                is_last_call: true,
+                                native_ampere_mode: self.native_ampere_mode,
+                            }
+                        };
+                        let ctrl = on_event(event).map_err(StreamWordsError::Callback)?;
                         if let StreamControl::ParkSemaphore(op) = ctrl {
                             if let Some(rest) = words.get(idx..)
                                 && !rest.is_empty()
@@ -1101,17 +1135,30 @@ impl Puller {
                             self.counters.methods_dispatched.saturating_add(take_u64);
                         self.pending = if ends_packet { None } else { Some(pending) };
                         idx = payload_start.saturating_add(take);
-                        let ctrl = on_event(PullerStreamEvent::Engine3dBurst {
-                            first_pos,
-                            channel,
-                            class,
-                            mode: header.mode,
-                            method: header.method,
-                            incremented_once: false,
-                            ends_packet,
-                            words: slice,
-                        })
-                        .map_err(StreamWordsError::Callback)?;
+                        let event = if class.is_3d() {
+                            PullerStreamEvent::Engine3dBurst {
+                                first_pos,
+                                channel,
+                                class,
+                                mode: header.mode,
+                                method: header.method,
+                                incremented_once: false,
+                                ends_packet,
+                                words: slice,
+                            }
+                        } else {
+                            PullerStreamEvent::ComputeBurst {
+                                subchannel: header.subchannel,
+                                class,
+                                mode: header.mode,
+                                method: header.method,
+                                incremented_once: false,
+                                ends_packet,
+                                native_ampere_mode: self.native_ampere_mode,
+                                words: slice,
+                            }
+                        };
+                        let ctrl = on_event(event).map_err(StreamWordsError::Callback)?;
                         if let StreamControl::ParkSemaphore(op) = ctrl {
                             if let Some(rest) = words.get(idx..)
                                 && !rest.is_empty()
@@ -1194,6 +1241,24 @@ pub(crate) enum PullerStreamEvent<'a> {
         method: u16,
         incremented_once: bool,
         ends_packet: bool,
+        words: &'a [u32],
+    },
+    ComputeSingle {
+        subchannel: u8,
+        class: MaxwellEngineClass,
+        method: u16,
+        argument: u32,
+        is_last_call: bool,
+        native_ampere_mode: bool,
+    },
+    ComputeBurst {
+        subchannel: u8,
+        class: MaxwellEngineClass,
+        mode: SubmissionMode,
+        method: u16,
+        incremented_once: bool,
+        ends_packet: bool,
+        native_ampere_mode: bool,
         words: &'a [u32],
     },
 }

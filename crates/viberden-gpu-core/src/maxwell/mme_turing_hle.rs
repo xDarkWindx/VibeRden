@@ -49,6 +49,10 @@ pub(crate) enum NativeMacroHleId {
     BitMaskSelect,
     ViewportGuardV2,
     ModeSwitchNoOpGuard,
+    ModeSwitchFull,
+    ComputeI2mUpload,
+    ComputeLoadInlineQmd,
+    ComputeDispatchQmd,
     ClearSurfaceBankLoop,
     ClearSurfaceRegLoop,
     ClearSurfaceCountLoop,
@@ -100,7 +104,10 @@ const MACRO_TABLE: &[(u64, NativeMacroHleId)] = &[
     (0x2e38_ecca_e827_f4f1, NativeMacroHleId::BitMaskSelect),
     (0xd5af_a936_2c2c_f09e, NativeMacroHleId::ViewportGuardV2),
     (0xa525_5355_4ad2_8d1f, NativeMacroHleId::ModeSwitchNoOpGuard),
-    (0xb5e7_cfc1_34c6_4633, NativeMacroHleId::ModeSwitchNoOpGuard),
+    (0xb5e7_cfc1_34c6_4633, NativeMacroHleId::ModeSwitchFull),
+    (0x0aa6_fdf3_f9ba_1875, NativeMacroHleId::ComputeI2mUpload),
+    (0x81f0_0e28_7fba_a120, NativeMacroHleId::ComputeLoadInlineQmd),
+    (0x8548_10ac_c07b_156f, NativeMacroHleId::ComputeDispatchQmd),
     (
         0x36e0_ae59_ed7e_a4c4,
         NativeMacroHleId::ClearSurfaceBankLoop,
@@ -132,10 +139,9 @@ fn fnv_mix_u32(mut hash: u64, word: u32) -> u64 {
     hash
 }
 
-/// Computes the 64-bit FNV-1a hash of the Turing MME64 bytecode starting at `start_pc` and
-/// returns the matching [`NativeMacroHleId`], or [`NativeMacroHleId::None`] if unmatched.
+/// Computes the 64-bit FNV-1a hash of the Turing MME64 bytecode starting at `start_pc`.
 #[must_use]
-pub(crate) fn match_turing_macro(code_ram: &[u32], start_pc: u32) -> NativeMacroHleId {
+pub(crate) fn hash_turing_macro(code_ram: &[u32], start_pc: u32) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
     let mut count: u32 = 0;
     let mut end_next = false;
@@ -159,13 +165,26 @@ pub(crate) fn match_turing_macro(code_ram: &[u32], start_pc: u32) -> NativeMacro
         end_next = (w2 & 1) != 0;
         pc = pc.wrapping_add(1);
     }
-    hash = fnv_mix_u32(hash, count);
+    fnv_mix_u32(hash, count)
+}
+
+/// Looks up a precomputed Turing MME64 bytecode hash in [`MACRO_TABLE`].
+#[must_use]
+pub(crate) fn match_turing_macro_hash(hash: u64) -> NativeMacroHleId {
     for &(entry_hash, id) in MACRO_TABLE {
         if entry_hash == hash {
             return id;
         }
     }
     NativeMacroHleId::None
+}
+
+/// Computes the 64-bit FNV-1a hash of the Turing MME64 bytecode starting at `start_pc` and
+/// returns the matching [`NativeMacroHleId`], or [`NativeMacroHleId::None`] if unmatched.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn match_turing_macro(code_ram: &[u32], start_pc: u32) -> NativeMacroHleId {
+    match_turing_macro_hash(hash_turing_macro(code_ram, start_pc))
 }
 
 /// Summary of one completed HLE execution.
@@ -247,6 +266,89 @@ fn emit_arrays_draw_loop(
             emit_one(out, 0x0585, 0);
         }
     }
+}
+
+fn emit_mode_switch_stage_count(dram: &[u32], base: usize) -> Option<usize> {
+    Some(if dram_get(dram, base)? == 0 { 1 } else { 9 })
+}
+
+fn emit_mode_switch_stage(
+    dram: &[u32],
+    base: usize,
+    disable_method: u16,
+    disable_arg: u32,
+    out: &mut Vec<MmeEmittedMethod>,
+) -> Option<()> {
+    if dram_get(dram, base)? == 0 {
+        emit_one(out, disable_method, disable_arg);
+        return Some(());
+    }
+    let r5 = dram_get(dram, base.saturating_add(1))?;
+    let r4 = dram_get(dram, base.saturating_add(2))?;
+    let r2 = dram_get(dram, base.saturating_add(3))?;
+    let stage_hi = ((r2.wrapping_shr(24)) & 7).wrapping_shl(4);
+    let m_805 = u32_to_u16_method(0x0805_u32 | stage_hi)?;
+    let m_806 = u32_to_u16_method(0x0806_u32 | stage_hi)?;
+    let m_807 = u32_to_u16_method(0x0807_u32 | stage_hi)?;
+    let m_904 = u32_to_u16_method(0x0904_u32 | (((r2.wrapping_shr(28)) & 7).wrapping_shl(3)))?;
+    let m_803 = u32_to_u16_method(0x0803_u32 | stage_hi)?;
+    let m_800 = u32_to_u16_method(0x0800_u32 | stage_hi)?;
+    emit_one(out, m_805, r5.wrapping_shr(24));
+    emit_one(out, m_806, (r5 & 0x00FF_FFFF).wrapping_shl(8));
+    emit_one(out, m_807, (r2.wrapping_shr(9)) & 0x7F);
+    emit_one(out, 0x08E0, 0x1_0000);
+    emit_one(out, 0x08E1, r4.wrapping_shr(24));
+    emit_one(out, 0x08E2, (r4 & 0x00FF_FFFF).wrapping_shl(8));
+    emit_one(out, m_904, 0x11);
+    emit_one(out, m_803, r2 & 0x1FF);
+    emit_one(out, m_800, 1_u32 | stage_hi);
+    Some(())
+}
+
+fn emit_mode_switch_cbufs_count(dram: &[u32], bank_off: usize) -> Option<usize> {
+    let mut n = 4_usize;
+    let mut r5 = 0x481_usize.saturating_add(bank_off);
+    for _ in 0..14_usize {
+        let r2 = dram_get(dram, r5)?;
+        r5 = r5.saturating_add(2);
+        let size = (r2.wrapping_shr(12)) & 0x000F_FFFF;
+        n = n.saturating_add(if size != 0 { 4 } else { 1 });
+    }
+    Some(n)
+}
+
+fn emit_mode_switch_cbufs(
+    dram: &[u32],
+    size_word: u32,
+    cache_addr: u32,
+    bank_off: usize,
+    bind_method: u16,
+    out: &mut Vec<MmeEmittedMethod>,
+) -> Option<()> {
+    emit_one(out, 0x08E0, size_word);
+    emit_one(out, 0x08E1, cache_addr.wrapping_shr(24));
+    emit_one(out, 0x08E2, (cache_addr & 0x00FF_FFFF).wrapping_shl(8));
+    emit_one(out, bind_method, 0x21);
+    let mut r5 = 0x481_usize.saturating_add(bank_off);
+    let mut r6 = 0x480_usize.saturating_add(bank_off);
+    let mut r0 = 0x30_u32;
+    for _ in 0..14_usize {
+        let r2 = dram_get(dram, r5)?;
+        let r3 = dram_get(dram, r6)?;
+        r5 = r5.saturating_add(2);
+        r6 = r6.saturating_add(2);
+        r0 &= !0xF_u32;
+        let size = (r2.wrapping_shr(12)) & 0x000F_FFFF;
+        if size != 0 {
+            r0 |= 1;
+            emit_one(out, 0x08E0, size);
+            emit_one(out, 0x08E1, r2 & 0xFF);
+            emit_one(out, 0x08E2, r3);
+        }
+        emit_one(out, bind_method, r0);
+        r0 = r0.wrapping_add(0x10);
+    }
+    Some(())
 }
 
 /// Runs bytecode-matched HLE replacement `id`. Returns `None` without side effects if any
@@ -890,6 +992,233 @@ pub(crate) fn try_run_native_macro_hle<R: MmeRegisterFile>(
                 return None;
             }
             consumed = 1;
+        }
+
+        NativeMacroHleId::ModeSwitchFull => {
+            let &p0 = params.first()?;
+            if p0 == dram_get(dram, 0x52D)? {
+                consumed = 1;
+            } else {
+                let r7 = dram_get(dram, 0x543)?;
+                let (r2_base, r0_base, r1_base, r6_off, r8_off, r11_addr, r9_addr, vp_on, need) =
+                    if p0 == 0 {
+                        let vp_on = (dram_get(dram, 0x52E)? & 1) != 0;
+                        let r11 = dram_get(dram, 0x53C)?;
+                        let r9 = dram_get(dram, 0x53E)?;
+                        let n = 1_usize
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x500)?)
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x508)?)
+                            .saturating_add(if vp_on { 9 } else { 1 })
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x504)?)
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x510)?)
+                            .saturating_add(emit_mode_switch_cbufs_count(dram, 0x00)?)
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x50C)?)
+                            .saturating_add(emit_mode_switch_cbufs_count(dram, 0x40)?);
+                        (0x504, 0x510, 0x50C, 0x00, 0x40, r11, r9, vp_on, n)
+                    } else if p0 == 2 {
+                        let r11 = dram_get(dram, 0x542)?;
+                        let n = 13_usize
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x520)?)
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x524)?)
+                            .saturating_add(emit_mode_switch_cbufs_count(dram, 0x60)?);
+                        (0x520, 0x524, 0, 0x60, 0, r11, 0, false, n)
+                    } else {
+                        let r11 = dram_get(dram, 0x541)?;
+                        let r9 = dram_get(dram, 0x542)?;
+                        let n = 12_usize
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x518)?)
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x524)?)
+                            .saturating_add(emit_mode_switch_cbufs_count(dram, 0x20)?)
+                            .saturating_add(emit_mode_switch_stage_count(dram, 0x51C)?)
+                            .saturating_add(emit_mode_switch_cbufs_count(dram, 0x60)?);
+                        (0x518, 0x524, 0x51C, 0x20, 0x60, r11, r9, false, n)
+                    };
+                if need > max_emitted_methods {
+                    return None;
+                }
+                out.reserve(need);
+                let _ = dram_set(dram, 0x52D, p0);
+                if p0 == 0 {
+                    emit_one(out, 0x0453, 0);
+                    let _ = dram_set(dram, 0x52C, 0x3F);
+                    let _ = dram_set(dram, 0x528, 0);
+                    let _ = dram_set(dram, 0x52A, 2);
+                    let _ = dram_set(dram, 0x529, 0xF);
+                    let _ = dram_set(dram, 0x52B, 0xF);
+                    emit_mode_switch_stage(dram, 0x500, 0x0800, 0x00, out)?;
+                    emit_mode_switch_stage(dram, 0x508, 0x0820, 0x20, out)?;
+                    if vp_on {
+                        emit_one(out, 0x0082, 1);
+                        for i in 0..8_u16 {
+                            let v = dram_get(dram, 0x52F_usize.saturating_add(usize::from(i)))?;
+                            emit_one(out, 0x0490_u16.saturating_add(i), v);
+                        }
+                    } else {
+                        emit_one(out, 0x0082, 0);
+                    }
+                } else if p0 == 2 {
+                    emit_one(out, 0x0453, 1);
+                    let _ = dram_set(dram, 0x52C, 0x320);
+                    let _ = dram_set(dram, 0x528, 0xF);
+                    let _ = dram_set(dram, 0x52A, 0xF);
+                    let _ = dram_set(dram, 0x529, 0xF);
+                    let _ = dram_set(dram, 0x52B, 0);
+                    emit_one(out, 0x0830, 0x30);
+                    emit_one(out, 0x0800, 0);
+                    emit_one(out, 0x0820, 0x20);
+                    emit_one(out, 0x0082, 1);
+                    for i in 0..8_u16 {
+                        emit_one(out, 0x0490_u16.saturating_add(i), 0);
+                    }
+                } else {
+                    emit_one(out, 0x0453, 1);
+                    let _ = dram_set(dram, 0x52C, 0x2E0);
+                    let _ = dram_set(dram, 0x528, 0xF);
+                    let _ = dram_set(dram, 0x52A, 0xF);
+                    let _ = dram_set(dram, 0x529, 0);
+                    let _ = dram_set(dram, 0x52B, 2);
+                    emit_one(out, 0x0800, 0);
+                    emit_one(out, 0x0820, 0x20);
+                    emit_one(out, 0x0082, 1);
+                    for i in 0..8_u16 {
+                        emit_one(out, 0x0490_u16.saturating_add(i), 0);
+                    }
+                }
+                emit_mode_switch_stage(dram, r2_base, 0x0810, 0x10, out)?;
+                emit_mode_switch_stage(dram, r0_base, 0x0840, 0x40, out)?;
+                emit_mode_switch_cbufs(dram, r7, r11_addr, r6_off, 0x0904, out)?;
+                if p0 != 2 {
+                    emit_mode_switch_stage(dram, r1_base, 0x0830, 0x30, out)?;
+                    emit_mode_switch_cbufs(dram, r7, r9_addr, r8_off, 0x0914, out)?;
+                }
+                consumed = 1;
+            }
+        }
+
+        NativeMacroHleId::ComputeI2mUpload => {
+            let (&p0, &p1, &p2) = (params.first()?, params.get(1)?, params.get(2)?);
+            let pair_count = usize::try_from(p0.wrapping_shr(3) & 0x1FFF).ok()?;
+            let tail_words = pair_count.checked_mul(2)?;
+            let needed_params = 3_usize.checked_add(tail_words)?;
+            if params.len() < needed_params {
+                return None;
+            }
+            let needed_emits = 9_usize.checked_add(tail_words)?;
+            if needed_emits > max_emitted_methods {
+                return None;
+            }
+            let d20 = dram_get(dram, 0x20)?;
+            let d21 = dram_get(dram, 0x21)?;
+            let d22 = dram_get(dram, 0x22)?;
+            let line_len = (p0.wrapping_shr(3) & 0x1FFF)
+                .wrapping_add(2)
+                .wrapping_shl(3);
+            out.reserve(needed_emits);
+            emit_one(out, 0x0060, line_len);
+            emit_one(out, 0x0061, 1);
+            emit_one(out, 0x0062, p1);
+            emit_one(out, 0x0063, p2);
+            emit_one(out, 0x006C, 0x41);
+            emit_one(out, 0x006D, p0.wrapping_shr(16) & 0xFFFF);
+            emit_one(out, 0x006D, d20);
+            emit_one(out, 0x006D, d21);
+            emit_one(out, 0x006D, d22);
+            if let Some(tail) = params.get(3..needed_params) {
+                for &w in tail {
+                    emit_one(out, 0x006D, w);
+                }
+            }
+            consumed = needed_params;
+        }
+
+        NativeMacroHleId::ComputeLoadInlineQmd => {
+            if params.len() < 53 || max_emitted_methods < 65 {
+                return None;
+            }
+            let r3 = dram_get(dram, 0x2C)?;
+            // Instruction `0x3f` uses predicate `TTUU` on `r3`: ALU0 (`r2 = 0`) executes when
+            // `r3 == 0` (`mask_false`) and is suppressed when `r3 != 0` (`mask_true`).
+            let r2 = if r3 == 0 { 0 } else { dram_get(dram, 0x20)? };
+            let r1 = dram_get(dram, 0x21)?;
+            let r0 = dram_get(dram, 0x22)?;
+            let d23 = dram_get(dram, 0x23)?;
+            let d24 = dram_get(dram, 0x24)?;
+            let d25 = dram_get(dram, 0x25)?;
+            let d26 = dram_get(dram, 0x26)?;
+            out.reserve(65);
+            let mut m: u16 = 0x00C7;
+            for &w in params.get(0..13)? {
+                emit_one(out, m, w);
+                m = m.saturating_add(1);
+            }
+            emit_one(out, 0x00D4, r2);
+            emit_one(out, 0x00D5, r1);
+            emit_one(out, 0x00D6, r0);
+            emit_one(out, 0x00D7, *params.get(13)?);
+            m = 0x00D8;
+            for &w in params.get(14..26)? {
+                emit_one(out, m, w);
+                m = m.saturating_add(1);
+            }
+            emit_one(out, 0x00E4, d23);
+            emit_one(out, 0x00E5, d24);
+            emit_one(out, 0x00E6, d25);
+            emit_one(out, 0x00E7, d26);
+            m = 0x00E8;
+            for &w in params.get(26..50)? {
+                emit_one(out, m, w);
+                m = m.saturating_add(1);
+            }
+            emit_one(out, 0x0100, *params.get(50)?);
+            emit_one(out, 0x0101, 0);
+            emit_one(out, 0x0102, 0);
+            emit_one(out, 0x0103, 0);
+            emit_one(out, 0x0104, 0);
+            emit_one(out, 0x0105, 0);
+            emit_one(out, 0x0106, *params.get(51)?);
+            emit_one(out, 0x0107, *params.get(52)?);
+            consumed = 53;
+        }
+
+        NativeMacroHleId::ComputeDispatchQmd => {
+            if params.len() < 4 || max_emitted_methods < 18 {
+                return None;
+            }
+            let (&p0, &p1, &p2, &p3) = (
+                params.first()?,
+                params.get(1)?,
+                params.get(2)?,
+                params.get(3)?,
+            );
+            let r5 = dram_get(dram, 0x27)?;
+            let r1 = (p2 & 0xFF)
+                | ((p2.wrapping_shr(24) & 0x7F).wrapping_shl(20))
+                | ((p2.wrapping_shr(31) & 1).wrapping_shl(30));
+            let r4 = (p2.wrapping_shr(8) & 0xFF).wrapping_add(r5);
+            let r3 = (p2.wrapping_shr(16) & 0xFF).wrapping_add(r5);
+            let r4_hi = r4.wrapping_shr(24);
+            let r4_lo_shifted = (r4 & 0x00FF_FFFF).wrapping_shl(8);
+            out.reserve(18);
+            emit_one(out, 0x0060, 4);
+            emit_one(out, 0x0061, 1);
+            emit_one(out, 0x0062, r4_hi);
+            emit_one(out, 0x0063, 0x68 | r4_lo_shifted);
+            emit_one(out, 0x006C, 0x1041);
+            emit_one(out, 0x006D, p0);
+            emit_one(out, 0x0060, 0xC);
+            emit_one(out, 0x0061, 1);
+            emit_one(out, 0x0062, r4_hi);
+            emit_one(out, 0x0063, 0xD0 | r4_lo_shifted);
+            emit_one(out, 0x006C, 0x1041);
+            emit_one(out, 0x006D, p1);
+            emit_one(out, 0x006D, r1);
+            emit_one(out, 0x006D, p3);
+            emit_one(out, 0x00AD, r3);
+            emit_one(out, 0x00B0, 3);
+            emit_one(out, 0x00AD, r4);
+            let _ = dram_set(dram, 0x390, r3);
+            emit_one(out, 0x00B0, 7);
+            consumed = 4;
         }
 
         NativeMacroHleId::ClearSurfaceBankLoop => {

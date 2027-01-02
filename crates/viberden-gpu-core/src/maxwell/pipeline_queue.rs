@@ -795,6 +795,26 @@ static FRONT_PB_DMA_K_I2M: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static FRONT_PB_DMA_K_COPY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FRONT_PB_DMA_K_CLEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FRONT_PB_DMA_K_2D: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_3F_DIAG: [std::sync::atomic::AtomicU64; 26] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 26];
+
+/// Records timing-gated (`--stats full`) `GPUFront` sub-phase duration/count into slot `0..26`.
+#[inline]
+pub(crate) fn add_front_3f_diag(slot: usize, delta: u64) {
+    if let Some(atom) = FRONT_3F_DIAG.get(slot) {
+        atom.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Returns timing-gated `GPUFront` sub-phase counters:
+/// `[single_ns, macro_ns, cbuf_ns, reg_ns, drain_ns, comp_ns, oth_ns, ca_ns, rc_ns,
+///   single_ops, burst_ops, comp_ops, oth_ops,
+///   ca_inl_ns, ca_inl_n, ca_drw_ns, ca_drw_n, ca_l0, ca_rd_chg, ca_rd_same,
+///   ca_rd_dsub, ca_rd_ps_ok, ca_rd_st0, gen_burst_ns, gen_burst_n, ca_rd_c1]`.
+#[must_use]
+pub fn global_front_3f_diag() -> [u64; 26] {
+    std::array::from_fn(|i| FRONT_3F_DIAG[i].load(std::sync::atomic::Ordering::Relaxed))
+}
 
 #[inline]
 fn record_front_pb_dma_kind(kind: u8) {
@@ -1528,6 +1548,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         let op_seq = *self.seq;
         self.track_pushed_op(&op, op_seq);
         if let BackOp::RenderCondition { addr, test } = &op {
+            let t_rc = self.timing_enabled.then(std::time::Instant::now);
             let len = test.byte_len();
             let mut raw = [0_u8; super::render_condition::RENDER_REPORT_BYTES];
             let likely_false = if len > 0
@@ -1545,13 +1566,22 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                 false
             };
             self.pools.front_cond_likely_false = likely_false;
+            if let Some(t) = t_rc {
+                add_front_3f_diag(8, u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
         }
         let skip_cond_lookup = self.pools.front_cond_likely_false;
+        let t_ca = self.timing_enabled.then(std::time::Instant::now);
         let constants = &mut self.pools.constants;
+        let mut ca_kind = 0_u8;
         match &mut op {
-            BackOp::InlineCbufBatch(batch) => constants.note_inline(batch, op_seq, self.bridge),
+            BackOp::InlineCbufBatch(batch) => {
+                constants.note_inline(batch, op_seq, self.bridge);
+                ca_kind = 1;
+            }
             BackOp::DrawBase(base) => {
                 constants.for_base_with_skip(base, base.conditional && skip_cond_lookup, self.bridge);
+                ca_kind = 2;
             }
             BackOp::DrawDelta(delta) => {
                 constants.for_delta_with_skip(
@@ -1559,8 +1589,20 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                     delta.conditional && skip_cond_lookup,
                     self.bridge,
                 );
+                ca_kind = 2;
             }
             _ => {}
+        }
+        if ca_kind != 0 && let Some(t) = t_ca {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            add_front_3f_diag(7, ns);
+            if ca_kind == 1 {
+                add_front_3f_diag(13, ns);
+                add_front_3f_diag(14, 1);
+            } else {
+                add_front_3f_diag(15, ns);
+                add_front_3f_diag(16, 1);
+            }
         }
         self.pending_ops.push(op);
         self.diag.ops_enqueued = self.diag.ops_enqueued.saturating_add(1);
@@ -1591,6 +1633,111 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             self.last_primer_seq = self.last_flushed_seq;
         }
         Ok(op_seq)
+    }
+
+    fn push_compute_plain_burst(
+        &mut self,
+        subchannel: u8,
+        class: viberden_hw_spec::maxwell::MaxwellEngineClass,
+        mode: viberden_hw_spec::maxwell::SubmissionMode,
+        method: u16,
+        incremented_once: bool,
+        words: &[u32],
+        is_last_call_flag: bool,
+        turing_gob_swap: bool,
+        may_write: bool,
+    ) -> Result<u64, GpuExecError> {
+        use viberden_hw_spec::maxwell::SubmissionMode;
+        if words.is_empty() {
+            return Ok(*self.seq);
+        }
+        self.cpu_sync_pending = false;
+        let mut cur_method = method;
+        let mut inc_once = incremented_once;
+        let mut idx = 0_usize;
+        let advance = |m: &mut u16, io: &mut bool| match mode {
+            SubmissionMode::Increasing | SubmissionMode::IncreasingOld => {
+                *m = m.wrapping_add(1);
+            }
+            SubmissionMode::IncreasingOnce => {
+                if !*io {
+                    *m = m.wrapping_add(1);
+                    *io = true;
+                }
+            }
+            SubmissionMode::NonIncreasing
+            | SubmissionMode::NonIncreasingOld
+            | SubmissionMode::Inline => {}
+        };
+
+        // First try appending into an already-queued tail `BackOp::ComputeMethods` run.
+        if let Some(BackOp::ComputeMethods(run)) = self.pending_ops.last_mut()
+            && run.matches_header(subchannel, class, turing_gob_swap)
+        {
+            let take = run.remaining_cap().min(words.len());
+            if take > 0
+                && let Some(slice) = words.get(..take)
+            {
+                for &w in slice {
+                    run.push_write(cur_method, w);
+                    advance(&mut cur_method, &mut inc_once);
+                }
+                idx = take;
+                if may_write {
+                    self.pools.writes.last_unknown_mem_write_seq = *self.seq;
+                }
+            }
+        }
+
+        while idx < words.len() {
+            let chunk = (words.len().saturating_sub(idx)).min(super::ComputeMethodRun::MAX_WRITES);
+            let Some(&first_arg) = words.get(idx) else {
+                break;
+            };
+            let first = super::EngineMethodDispatch {
+                subchannel,
+                class,
+                method: cur_method,
+                argument: first_arg,
+                is_last_call: is_last_call_flag,
+            };
+            let mut run = super::ComputeMethodRun::take_or_new(
+                &mut self.pools.compute_runs,
+                first,
+                turing_gob_swap,
+                chunk,
+            );
+            if let Some(slice) = words.get(idx..idx.saturating_add(chunk)) {
+                for &w in slice {
+                    run.push_write(cur_method, w);
+                    advance(&mut cur_method, &mut inc_once);
+                }
+            }
+            idx = idx.saturating_add(chunk);
+            *self.seq = self.seq.saturating_add(1);
+            let op_seq = *self.seq;
+            self.pools.writes.last_unknown_mem_write_seq = op_seq;
+            self.pending_ops.push(BackOp::ComputeMethods(run));
+            self.diag.ops_enqueued = self.diag.ops_enqueued.saturating_add(1);
+            let pending_len = self.pending_ops.len();
+            if pending_len >= self.batch_limit {
+                self.flush_pending()?;
+                const MAX_FRONT_LEAD: u64 = 512;
+                const TARGET_FRONT_LEAD: u64 = 384;
+                let data_consumed = self.bridge.data_consumed_seq();
+                if op_seq.saturating_sub(data_consumed) > MAX_FRONT_LEAD {
+                    let target = op_seq.saturating_sub(TARGET_FRONT_LEAD);
+                    self.bridge.wait_for_data_seq(target)?;
+                }
+            } else if self.last_flushed_seq != self.last_primer_seq
+                && pending_len >= (self.batch_limit / 16).clamp(1, 4)
+                && self.bridge.back_consumed_seq() >= self.last_flushed_seq
+            {
+                self.flush_pending()?;
+                self.last_primer_seq = self.last_flushed_seq;
+            }
+        }
+        Ok(*self.seq)
     }
 
     #[inline]

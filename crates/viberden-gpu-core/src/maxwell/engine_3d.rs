@@ -3521,33 +3521,131 @@ impl Maxwell3dEngine {
     }
 
     /// Attempts to apply a contiguous `CONST_BUFFER_DATA` (`0x08E4..=0x08F3`) burst directly,
-    /// returning `Some((write_va, byte_len))` if all `words` fit the configured constant buffer
-    /// and shadow RAM is not in `Replay` mode. On `None`, caller falls back word-by-word.
+    /// including NVN's `IncreasingOnce` `(CONST_BUFFER_OFFSET, data...)` and `Increasing`
+    /// `(0x08E0..=0x08E3, data...)` forms, returning `Some((write_va, data_start_idx))` if all
+    /// data words fit the configured constant buffer and shadow RAM is not in `Replay` mode.
+    /// On `None`, caller falls back word-by-word without side effects.
     pub(crate) fn try_apply_const_buffer_burst(
         &mut self,
         class: MaxwellEngineClass,
         mode: SubmissionMode,
         method: u16,
+        incremented_once: bool,
         words: &[u32],
-    ) -> Option<GpuVAddr> {
+    ) -> Option<(GpuVAddr, usize)> {
         if words.is_empty()
             || self.pending_macro.is_some()
             || self.regs.shadow_control() == ShadowRamControl::Replay
         {
             return None;
         }
-        let is_cbuf_range = match mode {
-            SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld => {
-                (maxwell3d_reg::CONST_BUFFER_DATA_FIRST..=maxwell3d_reg::CONST_BUFFER_DATA_LAST)
-                    .contains(&method)
+        // Form A: `IncreasingOnce` starting at `CONST_BUFFER_OFFSET` (`0x08E3`), where word 0
+        // updates the offset and words `1..` stream into `CONST_BUFFER_DATA_FIRST` (`0x08E4`).
+        if mode == SubmissionMode::IncreasingOnce
+            && !incremented_once
+            && method == maxwell3d_reg::CONST_BUFFER_OFFSET
+            && words.len() >= 2
+        {
+            let data = words.get(1..)?;
+            let base_addr = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+                "maxwell3d_const_buffer",
+            )
+            .ok()?;
+            if base_addr.get() == 0 {
+                return None;
             }
-            SubmissionMode::Increasing | SubmissionMode::IncreasingOld => {
-                let last_step = u16::try_from(words.len().saturating_sub(1)).ok()?;
-                let end_method = method.checked_add(last_step)?;
-                method >= maxwell3d_reg::CONST_BUFFER_DATA_FIRST
-                    && end_method <= maxwell3d_reg::CONST_BUFFER_DATA_LAST
+            let size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+            let offset = *words.first()?;
+            let byte_len_u32 = u32::try_from(data.len().checked_mul(4)?).ok()?;
+            let end_offset = offset.checked_add(byte_len_u32)?;
+            if end_offset > size {
+                return None;
             }
-            SubmissionMode::IncreasingOnce | SubmissionMode::Inline => false,
+            let write_va = base_addr.get().checked_add(u64::from(offset))?;
+            self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
+            let _ = self.regs.write(maxwell3d_reg::CONST_BUFFER_OFFSET, offset).ok()?;
+            if let Some(&last_word) = data.last() {
+                let _ = self
+                    .regs
+                    .write(maxwell3d_reg::CONST_BUFFER_DATA_FIRST, last_word)
+                    .ok()?;
+            }
+            self.regs
+                .write_direct(maxwell3d_reg::CONST_BUFFER_OFFSET, end_offset)
+                .ok()?;
+            return Some((GpuVAddr::new(write_va), 1));
+        }
+
+        // Form B: `Increasing` starting at `0x08E0..=0x08E3` spilling into `0x08E4..=0x08F3`.
+        if matches!(mode, SubmissionMode::Increasing | SubmissionMode::IncreasingOld)
+            && (maxwell3d_reg::CONST_BUFFER_SIZE..=maxwell3d_reg::CONST_BUFFER_OFFSET)
+                .contains(&method)
+        {
+            let last_step = u16::try_from(words.len().saturating_sub(1)).ok()?;
+            let end_method = method.checked_add(last_step)?;
+            if end_method < maxwell3d_reg::CONST_BUFFER_DATA_FIRST
+                || end_method > maxwell3d_reg::CONST_BUFFER_DATA_LAST
+            {
+                return None;
+            }
+            let data_start = usize::from(maxwell3d_reg::CONST_BUFFER_DATA_FIRST.saturating_sub(method));
+            let data = words.get(data_start..)?;
+            if data.is_empty() {
+                return None;
+            }
+            let mut size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+            let mut addr_hi = self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH);
+            let mut addr_lo = self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW);
+            let mut offset = self.regs.read(maxwell3d_reg::CONST_BUFFER_OFFSET);
+            for (i, &w) in words.get(..data_start)?.iter().enumerate() {
+                let m = method.wrapping_add(u16::try_from(i).ok()?);
+                match m {
+                    maxwell3d_reg::CONST_BUFFER_SIZE => size = w,
+                    maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH => addr_hi = w,
+                    maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW => addr_lo = w,
+                    maxwell3d_reg::CONST_BUFFER_OFFSET => offset = w,
+                    _ => return None,
+                }
+            }
+            let base_addr = combine_gpu_va_40(addr_hi, addr_lo, "maxwell3d_const_buffer").ok()?;
+            if base_addr.get() == 0 {
+                return None;
+            }
+            let byte_len_u32 = u32::try_from(data.len().checked_mul(4)?).ok()?;
+            let end_offset = offset.checked_add(byte_len_u32)?;
+            if end_offset > size {
+                return None;
+            }
+            let write_va = base_addr.get().checked_add(u64::from(offset))?;
+            self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
+            for (i, &w) in words.iter().enumerate() {
+                let step = u16::try_from(i).ok()?;
+                let _ = self.regs.write(method.wrapping_add(step), w).ok()?;
+            }
+            self.regs
+                .write_direct(maxwell3d_reg::CONST_BUFFER_OFFSET, end_offset)
+                .ok()?;
+            return Some((GpuVAddr::new(write_va), data_start));
+        }
+
+        // Form C: direct `CONST_BUFFER_DATA_FIRST..=LAST` burst (`NonIncreasing`, `Increasing`,
+        // or continuation of `IncreasingOnce` after the initial step).
+        let is_non_inc = matches!(
+            mode,
+            SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld
+        ) || (mode == SubmissionMode::IncreasingOnce && incremented_once);
+        let is_cbuf_range = if is_non_inc {
+            (maxwell3d_reg::CONST_BUFFER_DATA_FIRST..=maxwell3d_reg::CONST_BUFFER_DATA_LAST)
+                .contains(&method)
+        } else if matches!(mode, SubmissionMode::Increasing | SubmissionMode::IncreasingOld) {
+            let last_step = u16::try_from(words.len().saturating_sub(1)).ok()?;
+            let end_method = method.checked_add(last_step)?;
+            method >= maxwell3d_reg::CONST_BUFFER_DATA_FIRST
+                && end_method <= maxwell3d_reg::CONST_BUFFER_DATA_LAST
+        } else {
+            false
         };
         if !is_cbuf_range {
             return None;
@@ -3570,44 +3668,71 @@ impl Maxwell3dEngine {
             return None;
         }
         let write_va = base_addr.get().checked_add(u64::from(offset))?;
-        match mode {
-            SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld => {
-                if let Some(&last_word) = words.last() {
-                    let _ = self.regs.write(method, last_word).ok()?;
-                }
+        if is_non_inc {
+            if let Some(&last_word) = words.last() {
+                let _ = self.regs.write(method, last_word).ok()?;
             }
-            SubmissionMode::Increasing | SubmissionMode::IncreasingOld => {
-                for (i, &w) in words.iter().enumerate() {
-                    let step = u16::try_from(i).ok()?;
-                    let _ = self.regs.write(method.wrapping_add(step), w).ok()?;
-                }
+        } else {
+            for (i, &w) in words.iter().enumerate() {
+                let step = u16::try_from(i).ok()?;
+                let _ = self.regs.write(method.wrapping_add(step), w).ok()?;
             }
-            SubmissionMode::IncreasingOnce | SubmissionMode::Inline => return None,
         }
         self.regs
             .write_direct(maxwell3d_reg::CONST_BUFFER_OFFSET, end_offset)
             .ok()?;
-        Some(GpuVAddr::new(write_va))
+        Some((GpuVAddr::new(write_va), 0))
     }
 
-    /// Attempts to apply a contiguous `NonIncreasing` `SET_ROOT_TABLE_DATA` burst on Ampere 3D.
+    /// Attempts to apply a contiguous `SET_ROOT_TABLE_DATA` burst (or `IncreasingOnce`
+    /// `(SET_ROOT_TABLE_SELECTOR, data...)` burst) on Ampere 3D.
     pub(crate) fn try_apply_root_table_burst(
         &mut self,
         class: MaxwellEngineClass,
         mode: SubmissionMode,
         method: u16,
+        incremented_once: bool,
         words: &[u32],
     ) -> bool {
         if words.is_empty()
             || class != MaxwellEngineClass::Ampere3d
-            || method != maxwell3d_reg::SET_ROOT_TABLE_DATA
-            || !matches!(
-                mode,
-                SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld
-            )
             || self.pending_macro.is_some()
             || self.regs.shadow_control() == ShadowRamControl::Replay
         {
+            return false;
+        }
+        if method == maxwell3d_reg::SET_ROOT_TABLE_SELECTOR
+            && mode == SubmissionMode::IncreasingOnce
+            && !incremented_once
+            && words.len() >= 2
+        {
+            let Some(&sel) = words.first() else {
+                return false;
+            };
+            let Some(data) = words.get(1..) else {
+                return false;
+            };
+            let offset = ((sel >> 8) & 0xFF) as usize;
+            let byte_len = data.len().saturating_mul(4);
+            if !offset.is_multiple_of(4) || offset.saturating_add(byte_len) > 256 {
+                return false;
+            }
+            self.ampere_mode = true;
+            let _ = self.regs.write(maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, sel);
+            self.native_root_tables.select(sel);
+            if !self.native_root_tables.load_slice(data) {
+                return false;
+            }
+            if let Some(&last_word) = data.last() {
+                let _ = self.regs.write(maxwell3d_reg::SET_ROOT_TABLE_DATA, last_word);
+            }
+            return true;
+        }
+        let is_non_inc = matches!(
+            mode,
+            SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld
+        ) || (mode == SubmissionMode::IncreasingOnce && incremented_once);
+        if method != maxwell3d_reg::SET_ROOT_TABLE_DATA || !is_non_inc {
             return false;
         }
         self.ampere_mode = true;
@@ -3629,6 +3754,7 @@ impl Maxwell3dEngine {
         class: MaxwellEngineClass,
         mode: SubmissionMode,
         method: u16,
+        incremented_once: bool,
         words: &[u32],
     ) -> bool {
         if words.is_empty()
@@ -3676,7 +3802,48 @@ impl Maxwell3dEngine {
                 self.regs.write_non_increasing_plain_slice(start, words);
                 true
             }
-            SubmissionMode::IncreasingOnce | SubmissionMode::Inline => false,
+            SubmissionMode::IncreasingOnce => {
+                if incremented_once || words.len() == 1 {
+                    if start >= MAXWELL_3D_REG_COUNT || is_special_3d_method(method) {
+                        return false;
+                    }
+                    if self.list_draw_front.busy()
+                        && (method == maxwell3d_reg::VERTEX_BUFFER_FIRST
+                            || method == maxwell3d_reg::VERTEX_BUFFER_COUNT
+                            || method == 0x05F7
+                            || method == 0x05F8)
+                    {
+                        return false;
+                    }
+                    self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
+                    self.regs.write_non_increasing_plain_slice(start, words);
+                    return true;
+                }
+                let next_method = method.wrapping_add(1);
+                let next = start.saturating_add(1);
+                if next >= usize::from(maxwell3d_reg::MACRO_REGISTERS_START)
+                    || next >= MAXWELL_3D_REG_COUNT
+                    || is_special_3d_method(method)
+                    || is_special_3d_method(next_method)
+                {
+                    return false;
+                }
+                if self.list_draw_front.busy()
+                    && ((start <= usize::from(maxwell3d_reg::VERTEX_BUFFER_COUNT)
+                        && next >= usize::from(maxwell3d_reg::VERTEX_BUFFER_FIRST))
+                        || (start <= 0x05F8 && next >= 0x05F7))
+                {
+                    return false;
+                }
+                let (Some(&first), Some(rest)) = (words.first(), words.get(1..)) else {
+                    return false;
+                };
+                self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
+                self.regs.write_non_increasing_plain_slice(start, &[first]);
+                self.regs.write_non_increasing_plain_slice(next, rest);
+                true
+            }
+            SubmissionMode::Inline => false,
         }
     }
 
@@ -5852,7 +6019,7 @@ impl Maxwell3dEngine {
                 true
             }
 
-            NativeMacroHleId::ModeSwitchNoOpGuard => {
+            NativeMacroHleId::ModeSwitchNoOpGuard | NativeMacroHleId::ModeSwitchFull => {
                 let Some(&p0) = params.first() else {
                     return false;
                 };
@@ -6162,6 +6329,9 @@ impl Maxwell3dEngine {
             NativeMacroHleId::ClearSurfaceBankLoop
             | NativeMacroHleId::ClearSurfaceRegLoop
             | NativeMacroHleId::ClearSurfaceCountLoop
+            | NativeMacroHleId::ComputeI2mUpload
+            | NativeMacroHleId::ComputeLoadInlineQmd
+            | NativeMacroHleId::ComputeDispatchQmd
             | NativeMacroHleId::None => false,
         }
     }

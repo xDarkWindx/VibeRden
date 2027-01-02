@@ -27,7 +27,8 @@ use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, 
 
 use super::{
     AcquireWaiters, BackDrawBase, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp,
-    DmaCopyOp, DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
+    DmaCopyOp, DmaOperandLayout, DmaRemapPayload, DrawStateGens, EngineMethodDispatch,
+    FailClosed3dSink, Fermi2dEngine,
     Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, InlineCbufBatch,
     KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dCounter,
     Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dReport, Maxwell3dReportValue,
@@ -3205,6 +3206,20 @@ impl MaxwellFrontExecutor {
                             decoded.clear();
                             let channel = self.channel;
                             let mut unmet = (0, 0);
+                            let timed = self.timing_enabled;
+                            let mut f3d_single_ns = 0_u64;
+                            let mut f3d_macro_ns = 0_u64;
+                            let mut f3d_cbuf_ns = 0_u64;
+                            let mut f3d_reg_ns = 0_u64;
+                            let mut f3d_drain_ns = 0_u64;
+                            let mut f_comp_ns = 0_u64;
+                            let mut f_oth_ns = 0_u64;
+                            let mut f_single_ops = 0_u64;
+                            let mut f_burst_ops = 0_u64;
+                            let mut f_comp_ops = 0_u64;
+                            let mut f_oth_ops = 0_u64;
+                            let mut f_gen_burst_ns = 0_u64;
+                            let mut f_gen_burst_ops = 0_u64;
                             let stream_res = puller.stream_words(
                                 channel,
                                 work_seq,
@@ -3221,6 +3236,10 @@ impl MaxwellFrontExecutor {
                                             argument,
                                             is_last_call,
                                         } => {
+                                            let t0 = timed.then(std::time::Instant::now);
+                                            if timed {
+                                                f_single_ops = f_single_ops.saturating_add(1);
+                                            }
                                             if class == MaxwellEngineClass::Ampere3d {
                                                 self.native_ampere_seen = true;
                                             }
@@ -3230,6 +3249,12 @@ impl MaxwellFrontExecutor {
                                             {
                                                 self.last_op_tag = "engine_3d_method";
                                                 plain_res.map_err(GpuExecError::from)?;
+                                                if let Some(t) = t0 {
+                                                    f3d_single_ns = f3d_single_ns.saturating_add(
+                                                        u64::try_from(t.elapsed().as_nanos())
+                                                            .unwrap_or(u64::MAX),
+                                                    );
+                                                }
                                                 return Ok(StreamControl::Continue);
                                             }
                                             self.last_op_tag = "engine_3d_method";
@@ -3257,7 +3282,14 @@ impl MaxwellFrontExecutor {
                                                 }
                                             };
                                             call_res?;
+                                            if let Some(t) = t0 {
+                                                f3d_single_ns = f3d_single_ns.saturating_add(
+                                                    u64::try_from(t.elapsed().as_nanos())
+                                                        .unwrap_or(u64::MAX),
+                                                );
+                                            }
                                             if !ops_3d.is_empty() {
+                                                let td = timed.then(std::time::Instant::now);
                                                 let gob_swap = self.native_ampere_seen
                                                     || self.maxwell_3d.is_ampere_mode();
                                                 self.drain_3d_ops(
@@ -3267,6 +3299,12 @@ impl MaxwellFrontExecutor {
                                                     sink,
                                                     stats,
                                                 )?;
+                                                if let Some(t) = td {
+                                                    f3d_drain_ns = f3d_drain_ns.saturating_add(
+                                                        u64::try_from(t.elapsed().as_nanos())
+                                                            .unwrap_or(u64::MAX),
+                                                    );
+                                                }
                                             }
                                             Ok(StreamControl::Continue)
                                         }
@@ -3280,6 +3318,10 @@ impl MaxwellFrontExecutor {
                                             ends_packet,
                                             words,
                                         } => {
+                                            let t0 = timed.then(std::time::Instant::now);
+                                            if timed {
+                                                f_burst_ops = f_burst_ops.saturating_add(1);
+                                            }
                                             if class == MaxwellEngineClass::Ampere3d {
                                                 self.native_ampere_seen = true;
                                             }
@@ -3323,6 +3365,167 @@ impl MaxwellFrontExecutor {
                                                     }
                                                 }?;
                                                 if handled {
+                                                    if let Some(t) = t0 {
+                                                        f3d_macro_ns = f3d_macro_ns.saturating_add(
+                                                            u64::try_from(t.elapsed().as_nanos())
+                                                                .unwrap_or(u64::MAX),
+                                                        );
+                                                    }
+                                                    if !ops_3d.is_empty() {
+                                                        let td =
+                                                            timed.then(std::time::Instant::now);
+                                                        let gob_swap = self.native_ampere_seen
+                                                            || self.maxwell_3d.is_ampere_mode();
+                                                        self.drain_3d_ops(
+                                                            &mut ops_3d,
+                                                            &mut pending_cbuf,
+                                                            gob_swap,
+                                                            sink,
+                                                            stats,
+                                                        )?;
+                                                        if let Some(t) = td {
+                                                            f3d_drain_ns =
+                                                                f3d_drain_ns.saturating_add(
+                                                                    u64::try_from(
+                                                                        t.elapsed().as_nanos(),
+                                                                    )
+                                                                    .unwrap_or(u64::MAX),
+                                                                );
+                                                        }
+                                                    }
+                                                    return Ok(StreamControl::Continue);
+                                                }
+                                            } else if (crate::maxwell3d_reg::CONST_BUFFER_SIZE
+                                                ..=crate::maxwell3d_reg::CONST_BUFFER_DATA_LAST)
+                                                .contains(&method)
+                                                && (method
+                                                    >= crate::maxwell3d_reg::CONST_BUFFER_DATA_FIRST
+                                                    || (mode == SubmissionMode::IncreasingOnce
+                                                        && !incremented_once
+                                                        && method
+                                                            == crate::maxwell3d_reg::CONST_BUFFER_OFFSET
+                                                        && words.len() >= 2)
+                                                    || (matches!(
+                                                        mode,
+                                                        SubmissionMode::Increasing
+                                                            | SubmissionMode::IncreasingOld
+                                                    ) && usize::from(method)
+                                                        .saturating_add(words.len())
+                                                        > usize::from(
+                                                            crate::maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+                                                        )))
+                                            {
+                                                if let Some((write_va, data_start)) =
+                                                    self.maxwell_3d.try_apply_const_buffer_burst(
+                                                        class,
+                                                        mode,
+                                                        method,
+                                                        incremented_once,
+                                                        words,
+                                                    )
+                                                    && let Some(data_words) = words.get(data_start..)
+                                                {
+                                                    self.last_op_tag = "3d_cbuf_update";
+                                                    pending_cbuf.push_words(
+                                                        write_va, data_words, sink,
+                                                    )?;
+                                                    stats.cbuf_updates =
+                                                        stats.cbuf_updates.saturating_add(
+                                                            u64::try_from(data_words.len())
+                                                                .unwrap_or(0),
+                                                        );
+                                                    if let Some(t) = t0 {
+                                                        f3d_cbuf_ns = f3d_cbuf_ns.saturating_add(
+                                                            u64::try_from(t.elapsed().as_nanos())
+                                                                .unwrap_or(u64::MAX),
+                                                        );
+                                                    }
+                                                    return Ok(StreamControl::Continue);
+                                                }
+                                            } else if method
+                                                == crate::maxwell3d_reg::SET_ROOT_TABLE_DATA
+                                                || (method
+                                                    == crate::maxwell3d_reg::SET_ROOT_TABLE_SELECTOR
+                                                    && mode == SubmissionMode::IncreasingOnce
+                                                    && !incremented_once
+                                                    && words.len() >= 2)
+                                            {
+                                                if self.maxwell_3d.try_apply_root_table_burst(
+                                                    class,
+                                                    mode,
+                                                    method,
+                                                    incremented_once,
+                                                    words,
+                                                ) {
+                                                    self.last_op_tag = "engine_3d_method";
+                                                    if let Some(t) = t0 {
+                                                        f3d_reg_ns = f3d_reg_ns.saturating_add(
+                                                            u64::try_from(t.elapsed().as_nanos())
+                                                                .unwrap_or(u64::MAX),
+                                                        );
+                                                    }
+                                                    return Ok(StreamControl::Continue);
+                                                }
+                                            } else if self.maxwell_3d.try_apply_plain_reg_burst(
+                                                class,
+                                                mode,
+                                                method,
+                                                incremented_once,
+                                                words,
+                                            ) {
+                                                self.last_op_tag = "engine_3d_method";
+                                                if let Some(t) = t0 {
+                                                    f3d_reg_ns = f3d_reg_ns.saturating_add(
+                                                        u64::try_from(t.elapsed().as_nanos())
+                                                            .unwrap_or(u64::MAX),
+                                                    );
+                                                }
+                                                return Ok(StreamControl::Continue);
+                                            }
+                                            // General 3D burst loop (plain words bypass `LazyFlushMacroBus`
+                                            // and `ops_3d` completely).
+                                            self.last_op_tag = "engine_3d_method";
+                                            let mut cur_method = method;
+                                            let mut inc_once = incremented_once;
+                                            let last_idx = words.len().saturating_sub(1);
+                                            for (i, &w) in words.iter().enumerate() {
+                                                if let Some(plain_res) = self
+                                                    .maxwell_3d
+                                                    .try_write_plain_single(class, cur_method, w)
+                                                {
+                                                    plain_res.map_err(GpuExecError::from)?;
+                                                } else {
+                                                    let pos = WritePos::new(
+                                                        first_pos.work_seq,
+                                                        first_pos.op_ordinal.saturating_add(
+                                                            u32::try_from(i).unwrap_or(u32::MAX),
+                                                        ),
+                                                    );
+                                                    let is_last = ends_packet && i == last_idx;
+                                                    ops_3d.clear();
+                                                    {
+                                                        let mut lazy_bus = LazyFlushMacroBus::new(
+                                                            sink,
+                                                            &mut pending_cbuf,
+                                                        );
+                                                        let r = self.maxwell_3d.call_single_3d_fast(
+                                                            pos,
+                                                            channel,
+                                                            class,
+                                                            cur_method,
+                                                            w,
+                                                            is_last,
+                                                            Some(&mut lazy_bus),
+                                                            &mut ops_3d,
+                                                        );
+                                                        stats.macro_reads = stats
+                                                            .macro_reads
+                                                            .saturating_add(lazy_bus.macro_reads);
+                                                        if let Some(err) = lazy_bus.flush_err {
+                                                            return Err(err);
+                                                        }
+                                                        r?;
+                                                    }
                                                     if !ops_3d.is_empty() {
                                                         let gob_swap = self.native_ampere_seen
                                                             || self.maxwell_3d.is_ampere_mode();
@@ -3334,89 +3537,6 @@ impl MaxwellFrontExecutor {
                                                             stats,
                                                         )?;
                                                     }
-                                                    return Ok(StreamControl::Continue);
-                                                }
-                                            } else if (crate::maxwell3d_reg::CONST_BUFFER_DATA_FIRST
-                                                ..=crate::maxwell3d_reg::CONST_BUFFER_DATA_LAST)
-                                                .contains(&method)
-                                            {
-                                                if let Some(write_va) =
-                                                    self.maxwell_3d.try_apply_const_buffer_burst(
-                                                        class, mode, method, words,
-                                                    )
-                                                {
-                                                    self.last_op_tag = "3d_cbuf_update";
-                                                    pending_cbuf.push_words(
-                                                        write_va, words, sink,
-                                                    )?;
-                                                    stats.cbuf_updates =
-                                                        stats.cbuf_updates.saturating_add(
-                                                            u64::try_from(words.len()).unwrap_or(0),
-                                                        );
-                                                    return Ok(StreamControl::Continue);
-                                                }
-                                            } else if method
-                                                == crate::maxwell3d_reg::SET_ROOT_TABLE_DATA
-                                            {
-                                                if self.maxwell_3d.try_apply_root_table_burst(
-                                                    class, mode, method, words,
-                                                ) {
-                                                    self.last_op_tag = "engine_3d_method";
-                                                    return Ok(StreamControl::Continue);
-                                                }
-                                            } else if self.maxwell_3d.try_apply_plain_reg_burst(
-                                                class, mode, method, words,
-                                            ) {
-                                                self.last_op_tag = "engine_3d_method";
-                                                return Ok(StreamControl::Continue);
-                                            }
-                                            // General 3D burst loop.
-                                            self.last_op_tag = "engine_3d_method";
-                                            let mut cur_method = method;
-                                            let mut inc_once = incremented_once;
-                                            let last_idx = words.len().saturating_sub(1);
-                                            for (i, &w) in words.iter().enumerate() {
-                                                let pos = WritePos::new(
-                                                    first_pos.work_seq,
-                                                    first_pos.op_ordinal.saturating_add(
-                                                        u32::try_from(i).unwrap_or(u32::MAX),
-                                                    ),
-                                                );
-                                                let is_last = ends_packet && i == last_idx;
-                                                ops_3d.clear();
-                                                {
-                                                    let mut lazy_bus = LazyFlushMacroBus::new(
-                                                        sink,
-                                                        &mut pending_cbuf,
-                                                    );
-                                                    let r = self.maxwell_3d.call_single_3d_fast(
-                                                        pos,
-                                                        channel,
-                                                        class,
-                                                        cur_method,
-                                                        w,
-                                                        is_last,
-                                                        Some(&mut lazy_bus),
-                                                        &mut ops_3d,
-                                                    );
-                                                    stats.macro_reads = stats
-                                                        .macro_reads
-                                                        .saturating_add(lazy_bus.macro_reads);
-                                                    if let Some(err) = lazy_bus.flush_err {
-                                                        return Err(err);
-                                                    }
-                                                    r?;
-                                                }
-                                                if !ops_3d.is_empty() {
-                                                    let gob_swap = self.native_ampere_seen
-                                                        || self.maxwell_3d.is_ampere_mode();
-                                                    self.drain_3d_ops(
-                                                        &mut ops_3d,
-                                                        &mut pending_cbuf,
-                                                        gob_swap,
-                                                        sink,
-                                                        stats,
-                                                    )?;
                                                 }
                                                 match mode {
                                                     SubmissionMode::Increasing
@@ -3434,12 +3554,103 @@ impl MaxwellFrontExecutor {
                                                     | SubmissionMode::Inline => {}
                                                 }
                                             }
+                                            if let Some(t) = t0 {
+                                                let ns = u64::try_from(t.elapsed().as_nanos())
+                                                    .unwrap_or(u64::MAX);
+                                                f3d_reg_ns = f3d_reg_ns.saturating_add(ns);
+                                                f_gen_burst_ns = f_gen_burst_ns.saturating_add(ns);
+                                                f_gen_burst_ops = f_gen_burst_ops.saturating_add(1);
+                                            }
+                                            Ok(StreamControl::Continue)
+                                        }
+                                        PullerStreamEvent::ComputeSingle {
+                                            subchannel,
+                                            class,
+                                            method,
+                                            argument,
+                                            is_last_call,
+                                            native_ampere_mode,
+                                        } => {
+                                            let t0 = timed.then(std::time::Instant::now);
+                                            if native_ampere_mode {
+                                                self.native_ampere_seen = true;
+                                            }
+                                            pending_cbuf.flush(sink)?;
+                                            let gob_swap =
+                                                native_ampere_mode || self.native_ampere_seen;
+                                            self.emit_compute_dispatch(
+                                                EngineMethodDispatch {
+                                                    subchannel,
+                                                    class,
+                                                    method,
+                                                    argument,
+                                                    is_last_call,
+                                                },
+                                                gob_swap,
+                                                sink,
+                                            )?;
+                                            if let Some(t) = t0 {
+                                                f_comp_ops = f_comp_ops.saturating_add(1);
+                                                f_comp_ns = f_comp_ns.saturating_add(
+                                                    u64::try_from(t.elapsed().as_nanos())
+                                                        .unwrap_or(u64::MAX),
+                                                );
+                                            }
+                                            Ok(StreamControl::Continue)
+                                        }
+                                        PullerStreamEvent::ComputeBurst {
+                                            subchannel,
+                                            class,
+                                            mode,
+                                            method,
+                                            incremented_once,
+                                            ends_packet,
+                                            native_ampere_mode,
+                                            words,
+                                        } => {
+                                            let t0 = timed.then(std::time::Instant::now);
+                                            if native_ampere_mode {
+                                                self.native_ampere_seen = true;
+                                            }
+                                            pending_cbuf.flush(sink)?;
+                                            let gob_swap =
+                                                native_ampere_mode || self.native_ampere_seen;
+                                            self.emit_compute_burst(
+                                                subchannel,
+                                                class,
+                                                mode,
+                                                method,
+                                                incremented_once,
+                                                ends_packet,
+                                                words,
+                                                gob_swap,
+                                                sink,
+                                            )?;
+                                            if let Some(t) = t0 {
+                                                f_comp_ops = f_comp_ops.saturating_add(
+                                                    u64::try_from(words.len()).unwrap_or(0),
+                                                );
+                                                f_comp_ns = f_comp_ns.saturating_add(
+                                                    u64::try_from(t.elapsed().as_nanos())
+                                                        .unwrap_or(u64::MAX),
+                                                );
+                                            }
                                             Ok(StreamControl::Continue)
                                         }
                                         PullerStreamEvent::Op {
                                             op,
                                             native_ampere_mode,
                                         } => {
+                                            let t0 = timed.then(std::time::Instant::now);
+                                            let is_comp = matches!(
+                                                op.kind,
+                                                MaxwellOpKind::EngineMethod(d)
+                                                    if matches!(
+                                                        d.class,
+                                                        MaxwellEngineClass::MaxwellCompute
+                                                            | MaxwellEngineClass::AmpereCompute
+                                                    )
+                                            );
                                             if native_ampere_mode {
                                                 self.native_ampere_seen = true;
                                             }
@@ -3462,6 +3673,13 @@ impl MaxwellFrontExecutor {
                                                     unmet = (word, consumed);
                                                     return Ok(StreamControl::ParkSemaphore(op));
                                                 }
+                                                if let Some(t) = t0 {
+                                                    f_oth_ops = f_oth_ops.saturating_add(1);
+                                                    f_oth_ns = f_oth_ns.saturating_add(
+                                                        u64::try_from(t.elapsed().as_nanos())
+                                                            .unwrap_or(u64::MAX),
+                                                    );
+                                                }
                                                 return Ok(StreamControl::Continue);
                                             }
                                             self.emit_op(
@@ -3472,11 +3690,37 @@ impl MaxwellFrontExecutor {
                                                 sink,
                                                 stats,
                                             )?;
+                                            if let Some(t) = t0 {
+                                                let ns = u64::try_from(t.elapsed().as_nanos())
+                                                    .unwrap_or(u64::MAX);
+                                                if is_comp {
+                                                    f_comp_ops = f_comp_ops.saturating_add(1);
+                                                    f_comp_ns = f_comp_ns.saturating_add(ns);
+                                                } else {
+                                                    f_oth_ops = f_oth_ops.saturating_add(1);
+                                                    f_oth_ns = f_oth_ns.saturating_add(ns);
+                                                }
+                                            }
                                             Ok(StreamControl::Continue)
                                         }
                                     }
                                 },
                             );
+                            if timed {
+                                super::pipeline_queue::add_front_3f_diag(0, f3d_single_ns);
+                                super::pipeline_queue::add_front_3f_diag(1, f3d_macro_ns);
+                                super::pipeline_queue::add_front_3f_diag(2, f3d_cbuf_ns);
+                                super::pipeline_queue::add_front_3f_diag(3, f3d_reg_ns);
+                                super::pipeline_queue::add_front_3f_diag(4, f3d_drain_ns);
+                                super::pipeline_queue::add_front_3f_diag(5, f_comp_ns);
+                                super::pipeline_queue::add_front_3f_diag(6, f_oth_ns);
+                                super::pipeline_queue::add_front_3f_diag(9, f_single_ops);
+                                super::pipeline_queue::add_front_3f_diag(10, f_burst_ops);
+                                super::pipeline_queue::add_front_3f_diag(11, f_comp_ops);
+                                super::pipeline_queue::add_front_3f_diag(12, f_oth_ops);
+                                super::pipeline_queue::add_front_3f_diag(23, f_gen_burst_ns);
+                                super::pipeline_queue::add_front_3f_diag(24, f_gen_burst_ops);
+                            }
                             match stream_res {
                                 Ok(Some(unmet_op)) => {
                                     if let Some(tb) = t_batch {
@@ -4077,297 +4321,7 @@ impl MaxwellFrontExecutor {
                     Ok(())
                 }
                 MaxwellEngineClass::MaxwellCompute | MaxwellEngineClass::AmpereCompute => {
-                    self.last_op_tag = "compute_method";
-                    let mut mme_snapshot = None;
-                    let mut front_snap = None;
-                    let mut front_applied_mme_upload = false;
-                    let mut macro_ready: Option<u16> = None;
-                    let mut macro_malformed = false;
-                    if dispatch.class == MaxwellEngineClass::AmpereCompute {
-                        if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
-                            self.compute_in_macro = !dispatch.is_last_call;
-                            let active_method = match self.front_compute_pending_macro {
-                                None => {
-                                    if (dispatch.method & 1) == 0 {
-                                        self.front_compute_pending_macro = Some(dispatch.method);
-                                        Some(dispatch.method)
-                                    } else {
-                                        macro_malformed = true;
-                                        None
-                                    }
-                                }
-                                Some(active) => {
-                                    if dispatch.method == active
-                                        || dispatch.method == active.wrapping_add(1)
-                                    {
-                                        Some(active)
-                                    } else {
-                                        self.front_compute_pending_macro = None;
-                                        self.front_compute_macro_params.clear();
-                                        macro_malformed = true;
-                                        None
-                                    }
-                                }
-                            };
-                            if let Some(active) = active_method {
-                                if self.front_compute_macro_params.len() < MAX_COMPUTE_MACRO_PARAMS
-                                {
-                                    self.front_compute_macro_params.push(dispatch.argument);
-                                    if dispatch.is_last_call {
-                                        self.front_compute_pending_macro = None;
-                                        macro_ready = Some(active);
-                                    }
-                                } else {
-                                    self.front_compute_pending_macro = None;
-                                    self.front_compute_macro_params.clear();
-                                    macro_malformed = true;
-                                }
-                            } else if dispatch.is_last_call {
-                                self.front_compute_pending_macro = None;
-                                self.front_compute_macro_params.clear();
-                            }
-                            if dispatch.is_last_call {
-                                let snap = self.capture_compute_mme_snapshot()?;
-                                front_snap = Some(Arc::clone(&snap));
-                                mme_snapshot = Some(snap);
-                                if (!self.is_front_qmd_current() || !self.front_compute_state_valid)
-                                    && sink.data_consumed_seq() >= sink.current_seq()
-                                {
-                                    self.try_retake_front_qmd_scheduler();
-                                }
-                            }
-                        } else {
-                            if self.compute_in_macro {
-                                self.compute_in_macro = false;
-                                self.front_compute_pending_macro = None;
-                                self.front_compute_macro_params.clear();
-                            }
-                            if matches!(
-                                dispatch.method,
-                                ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER
-                                    | ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM
-                                    | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER
-                                    | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM
-                            ) {
-                                let mut ctx = self.turing_shared.lock().map_err(|_| {
-                                    GpuExecError::InvalidSurface(
-                                        "Turing MME64 shared context lock poisoned",
-                                    )
-                                })?;
-                                ctx.write_compute_upload_method(dispatch.method, dispatch.argument)
-                                    .map_err(MaxwellFrontError::from)?;
-                                front_applied_mme_upload = true;
-                            }
-                            if (!self.is_front_qmd_current() || !self.front_compute_state_valid)
-                                && sink.data_consumed_seq() >= sink.current_seq()
-                            {
-                                self.try_retake_front_qmd_scheduler();
-                            }
-                        }
-                    }
-                    let mut carried_compute_emits: Option<Vec<TaggedWrite>> = None;
-                    let mut carried_releases: Vec<u16> = Vec::new();
-                    let mut dispatch = dispatch;
-                    if dispatch.class == MaxwellEngineClass::AmpereCompute
-                        && self.list_compute_front.busy()
-                        && !macro_malformed
-                        && let (Some(macro_method), Some(snap), Some(table)) =
-                            (macro_ready, front_snap.as_ref(), self.list_slots.clone())
-                    {
-                        let offset = usize::from(
-                            macro_method.wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START),
-                        );
-                        let macro_index = offset.wrapping_shr(1) % TURING_MME_MACRO_COUNT;
-                        let mut emits_buf = std::mem::take(&mut self.list_emits_scratch);
-                        emits_buf.clear();
-                        let run_res = self.list_compute_front.run_macro(
-                            snap,
-                            macro_index,
-                            &self.front_compute_macro_params,
-                            self.front_compute_turing_mme.data_ram_mut(),
-                            &self.front_compute_regs,
-                            &table,
-                            &mut emits_buf,
-                            &mut carried_releases,
-                        );
-                        match run_res {
-                            Ok(true) => {
-                                self.front_compute_macro_params.clear();
-                                carried_compute_emits = Some(emits_buf);
-                            }
-                            Ok(false) => {
-                                emits_buf.clear();
-                                self.list_emits_scratch = emits_buf;
-                            }
-                            Err(slots) => {
-                                emits_buf.clear();
-                                self.list_emits_scratch = emits_buf;
-                                // The last parameter goes with the call at hand.
-                                self.settle_list_dispatches(&slots, &table, 1, sink)?;
-                                if let Some(&last_param) = self.front_compute_macro_params.last() {
-                                    dispatch.argument = last_param;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(mut emits_buf) = carried_compute_emits {
-                        let dram_stores = self.list_compute_front.last_dram_stores();
-                        let _ = sink.push_op(BackOp::PatchComputeListState(Box::new(
-                            ComputeListPatches {
-                                dram: dram_stores,
-                                regs: Vec::new(),
-                                clear_pending_macro: true,
-                                macro_params_prefix: Vec::new(),
-                            },
-                        )))?;
-                        let mut all_ok = true;
-                        let mut last_op_seq = sink.current_seq();
-                        for &tw in &emits_buf {
-                            if tw.address >= maxwell_compute_reg::MACRO_REGISTERS_START {
-                                self.mark_front_qmd_stale();
-                                sink.note_qmd_diag(4);
-                                all_ok = false;
-                                break;
-                            }
-                            if tw.address != UPLOAD_DATA
-                                && !self.pending_compute_owed_lands.is_empty()
-                                && self.front_compute_i2m.active_progress().is_none()
-                            {
-                                let _ = self.flush_pending_compute_owed_lands(sink)?;
-                            }
-                            if tw.tagged
-                                && tw.address == UPLOAD_DATA
-                                && let Some(dst_va) = self.front_compute_i2m.next_linear_word_va()
-                            {
-                                self.pending_compute_owed_lands.push((
-                                    dst_va,
-                                    u16::try_from(placeholder_slot(tw.value)).unwrap_or(0),
-                                    u8::try_from(placeholder_word(tw.value)).unwrap_or(0),
-                                ));
-                            }
-                            last_op_seq = sink.push_op(BackOp::ComputeMethod {
-                                dispatch: super::puller::EngineMethodDispatch {
-                                    method: tw.address,
-                                    argument: tw.value,
-                                    is_last_call: true,
-                                    ..dispatch
-                                },
-                                mme_snapshot: None,
-                                front_applied_mme_upload: false,
-                                turing_gob_swap: native_ampere_mode,
-                            })?;
-                            // Never `break` when front QMD mirroring misses: `GPUBack` still needs
-                            // every remaining emit in `emits_buf` (including dispatches and QMD
-                            // semaphore releases).
-                            if !self.apply_front_ampere_method(
-                                tw.address,
-                                tw.value,
-                                true,
-                                last_op_seq,
-                                sink,
-                            ) {
-                                all_ok = false;
-                            }
-                            if !self.pending_compute_owed_lands.is_empty()
-                                && self.front_compute_i2m.active_progress().is_none()
-                                && let Some(seq) = self.flush_pending_compute_owed_lands(sink)?
-                            {
-                                last_op_seq = seq;
-                            }
-                        }
-                        emits_buf.clear();
-                        self.list_emits_scratch = emits_buf;
-                        if !self.pending_compute_owed_lands.is_empty()
-                            && self.front_compute_i2m.active_progress().is_none()
-                            && let Some(seq) = self.flush_pending_compute_owed_lands(sink)?
-                        {
-                            last_op_seq = seq;
-                        }
-                        for rel_slot in carried_releases.drain(..) {
-                            self.push_or_defer_compute_release(rel_slot, sink)?;
-                        }
-                        if all_ok {
-                            sink.note_qmd_diag(0);
-                        }
-                        sink.finish_compute_release_tracking(last_op_seq, all_ok);
-                        return Ok(());
-                    }
-                    let op_seq = sink.push_op(BackOp::ComputeMethod {
-                        dispatch,
-                        mme_snapshot,
-                        front_applied_mme_upload,
-                        turing_gob_swap: native_ampere_mode,
-                    })?;
-                    let may_write = MaxwellComputeEngine::method_may_write_memory(dispatch);
-                    if dispatch.class == MaxwellEngineClass::AmpereCompute {
-                        if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
-                            if may_write {
-                                let noted = if !macro_malformed
-                                    && let (Some(macro_method), Some(snap)) =
-                                        (macro_ready, front_snap.as_ref())
-                                {
-                                    self.execute_front_ampere_macro(
-                                        macro_method,
-                                        snap,
-                                        op_seq,
-                                        sink,
-                                    )
-                                } else {
-                                    self.mark_front_qmd_stale();
-                                    self.invalidate_front_compute_state(sink);
-                                    sink.note_qmd_diag(1);
-                                    false
-                                };
-                                if !self.pending_compute_owed_lands.is_empty()
-                                    && self.front_compute_i2m.active_progress().is_none()
-                                {
-                                    let _ = self.flush_pending_compute_owed_lands(sink)?;
-                                }
-                                for rel_slot in carried_releases.drain(..) {
-                                    self.push_or_defer_compute_release(rel_slot, sink)?;
-                                }
-                                sink.finish_compute_release_tracking(op_seq, noted);
-                            }
-                        } else {
-                            let ok = self.apply_front_ampere_method(
-                                dispatch.method,
-                                dispatch.argument,
-                                false,
-                                op_seq,
-                                sink,
-                            );
-                            if !self.pending_compute_owed_lands.is_empty()
-                                && (self.front_compute_i2m.active_progress().is_none() || !ok)
-                            {
-                                let _ = self.flush_pending_compute_owed_lands(sink)?;
-                            }
-                            if self.list_compute_front.busy()
-                                && let Some(table) = self.list_slots.clone()
-                            {
-                                self.list_releases_scratch.clear();
-                                self.list_compute_front.prune_all(
-                                    self.front_compute_turing_mme.data_ram(),
-                                    &self.front_compute_regs,
-                                    &table,
-                                    &mut self.list_releases_scratch,
-                                );
-                                let releases = std::mem::take(&mut self.list_releases_scratch);
-                                for rel_slot in releases {
-                                    self.push_or_defer_compute_release(rel_slot, sink)?;
-                                }
-                            }
-                            if may_write {
-                                if ok {
-                                    sink.note_qmd_diag(0);
-                                }
-                                sink.finish_compute_release_tracking(op_seq, ok);
-                            }
-                        }
-                    } else if may_write {
-                        sink.note_qmd_diag(4);
-                        sink.finish_compute_release_tracking(op_seq, false);
-                    }
-                    Ok(())
+                    self.emit_compute_dispatch(dispatch, native_ampere_mode, sink)
                 }
                 MaxwellEngineClass::Nv01Timer | MaxwellEngineClass::AmpereChannelGpfifo => Ok(()),
                 _ => Err(GpuExecError::UnsupportedOp {
@@ -4375,6 +4329,549 @@ impl MaxwellFrontExecutor {
                 }),
             },
         }
+    }
+
+    /// Processes a contiguous compute method burst without per-word `Puller::process_word` or
+    /// `MaxwellOp` overhead, fast-pathing macro parameter prefixes and plain register/upload runs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched compute burst mirrors PullerStreamEvent::ComputeBurst fields directly"
+    )]
+    fn emit_compute_burst<S: BackOpSink>(
+        &mut self,
+        subchannel: u8,
+        class: MaxwellEngineClass,
+        mode: SubmissionMode,
+        method: u16,
+        incremented_once: bool,
+        ends_packet: bool,
+        words: &[u32],
+        native_ampere_mode: bool,
+        sink: &mut S,
+    ) -> Result<(), GpuExecError> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        self.last_op_tag = "compute_method";
+
+        // Fast path A: Ampere Compute macro parameter burst (all prefix words have
+        // `is_last_call == false` and go into one `ComputeMethods` batch + slice append).
+        if class == MaxwellEngineClass::AmpereCompute
+            && method >= maxwell_compute_reg::MACRO_REGISTERS_START
+        {
+            let matched_active = match (self.front_compute_pending_macro, mode) {
+                (None, SubmissionMode::IncreasingOnce)
+                    if !incremented_once && (method & 1) == 0 =>
+                {
+                    Some(method)
+                }
+                (None, _) if words.len() == 1 && (method & 1) == 0 => Some(method),
+                (
+                    Some(active),
+                    SubmissionMode::NonIncreasing
+                    | SubmissionMode::NonIncreasingOld
+                    | SubmissionMode::IncreasingOnce,
+                ) if (mode != SubmissionMode::IncreasingOnce || incremented_once)
+                    && (method == active || method == active.wrapping_add(1)) =>
+                {
+                    Some(active)
+                }
+                _ => None,
+            };
+            if let Some(active) = matched_active
+                && self
+                    .front_compute_macro_params
+                    .len()
+                    .saturating_add(words.len())
+                    <= MAX_COMPUTE_MACRO_PARAMS
+            {
+                let prefix_len = if ends_packet {
+                    words.len().saturating_sub(1)
+                } else {
+                    words.len()
+                };
+                if prefix_len > 0
+                    && let Some(prefix) = words.get(..prefix_len)
+                {
+                    self.front_compute_pending_macro = Some(active);
+                    self.compute_in_macro = true;
+                    self.front_compute_macro_params.extend_from_slice(prefix);
+                    let _ = sink.push_compute_plain_burst(
+                        subchannel,
+                        class,
+                        mode,
+                        method,
+                        incremented_once,
+                        prefix,
+                        false,
+                        native_ampere_mode,
+                        false,
+                    )?;
+                }
+                if ends_packet && let Some(&last_arg) = words.get(prefix_len) {
+                    let last_method = if mode == SubmissionMode::IncreasingOnce
+                        && !incremented_once
+                        && prefix_len > 0
+                    {
+                        method.wrapping_add(1)
+                    } else {
+                        method
+                    };
+                    self.emit_compute_dispatch(
+                        EngineMethodDispatch {
+                            subchannel,
+                            class,
+                            method: last_method,
+                            argument: last_arg,
+                            is_last_call: true,
+                        },
+                        native_ampere_mode,
+                        sink,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+
+        // Fast path B: Ampere Compute plain non-macro bursts (I2M `LOAD_INLINE_DATA` or
+        // contiguous `Increasing` register writes such as `LOAD_INLINE_QMD_DATA_FIRST..LAST`).
+        if class == MaxwellEngineClass::AmpereCompute
+            && method < maxwell_compute_reg::MACRO_REGISTERS_START
+            && !self.compute_in_macro
+            && !self.list_compute_front.busy()
+            && self.pending_compute_owed_lands.is_empty()
+        {
+            let is_non_inc = matches!(
+                mode,
+                SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld
+            ) || (mode == SubmissionMode::IncreasingOnce && incremented_once);
+            if is_non_inc && method == viberden_hw_spec::maxwell::i2m_reg::LOAD_INLINE_DATA {
+                if (!self.is_front_qmd_current() || !self.front_compute_state_valid)
+                    && sink.data_consumed_seq() >= sink.current_seq()
+                {
+                    self.try_retake_front_qmd_scheduler();
+                }
+                let op_seq = sink.push_compute_plain_burst(
+                    subchannel,
+                    class,
+                    mode,
+                    method,
+                    incremented_once,
+                    words,
+                    false,
+                    native_ampere_mode,
+                    true,
+                )?;
+                let mut all_ok = true;
+                for &w in words {
+                    if !self.apply_front_ampere_method(method, w, false, op_seq, sink) {
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    sink.note_qmd_diag(0);
+                }
+                sink.finish_compute_release_tracking(op_seq, all_ok);
+                return Ok(());
+            }
+            if matches!(mode, SubmissionMode::Increasing | SubmissionMode::IncreasingOld)
+                && let Ok(step) = u16::try_from(words.len().saturating_sub(1))
+                && let Some(end_method) = method.checked_add(step)
+                && end_method < maxwell_compute_reg::MACRO_REGISTERS_START
+                && usize::from(end_method) < self.front_compute_regs.len()
+            {
+                let has_mme_upload =
+                    method <= ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM
+                        && end_method >= ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER;
+                let has_i2m = method <= viberden_hw_spec::maxwell::i2m_reg::LOAD_INLINE_DATA
+                    && end_method >= viberden_hw_spec::maxwell::i2m_reg::LINE_LENGTH_IN;
+                if !has_mme_upload && !has_i2m {
+                    // Check whether only the final word (or none) may write memory (covers
+                    // 64-word `LOAD_INLINE_QMD_DATA_FIRST..=LAST` bursts in one shot).
+                    let last_writes = MaxwellComputeEngine::method_may_write_memory(
+                        EngineMethodDispatch {
+                            subchannel,
+                            class,
+                            method: end_method,
+                            argument: 0,
+                            is_last_call: ends_packet,
+                        },
+                    );
+                    let plain_len = if last_writes {
+                        words.len().saturating_sub(1)
+                    } else {
+                        words.len()
+                    };
+                    let plain_ok = (0..plain_len).all(|i| {
+                        let m = method.wrapping_add(u16::try_from(i).unwrap_or(0));
+                        !MaxwellComputeEngine::method_may_write_memory(EngineMethodDispatch {
+                            subchannel,
+                            class,
+                            method: m,
+                            argument: 0,
+                            is_last_call: false,
+                        })
+                    });
+                    if plain_ok && plain_len > 0 {
+                        if (!self.is_front_qmd_current() || !self.front_compute_state_valid)
+                            && sink.data_consumed_seq() >= sink.current_seq()
+                        {
+                            self.try_retake_front_qmd_scheduler();
+                        }
+                        if let Some(plain_words) = words.get(..plain_len) {
+                            let _ = sink.push_compute_plain_burst(
+                                subchannel,
+                                class,
+                                mode,
+                                method,
+                                incremented_once,
+                                plain_words,
+                                false,
+                                native_ampere_mode,
+                                false,
+                            )?;
+                            let start = usize::from(method);
+                            if let Some(dst) = self
+                                .front_compute_regs
+                                .get_mut(start..start.saturating_add(plain_len))
+                            {
+                                dst.copy_from_slice(plain_words);
+                            }
+                        }
+                        if last_writes && let Some(&last_arg) = words.get(plain_len) {
+                            self.emit_compute_dispatch(
+                                EngineMethodDispatch {
+                                    subchannel,
+                                    class,
+                                    method: end_method,
+                                    argument: last_arg,
+                                    is_last_call: ends_packet,
+                                },
+                                native_ampere_mode,
+                                sink,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // General compute burst loop (still bypasses `Puller::process_word` and `MaxwellOp`).
+        let mut cur_method = method;
+        let mut inc_once = incremented_once;
+        let last_idx = words.len().saturating_sub(1);
+        for (i, &w) in words.iter().enumerate() {
+            let is_last = ends_packet && i == last_idx;
+            self.emit_compute_dispatch(
+                EngineMethodDispatch {
+                    subchannel,
+                    class,
+                    method: cur_method,
+                    argument: w,
+                    is_last_call: is_last,
+                },
+                native_ampere_mode,
+                sink,
+            )?;
+            match mode {
+                SubmissionMode::Increasing | SubmissionMode::IncreasingOld => {
+                    cur_method = cur_method.wrapping_add(1);
+                }
+                SubmissionMode::IncreasingOnce => {
+                    if !inc_once {
+                        cur_method = cur_method.wrapping_add(1);
+                        inc_once = true;
+                    }
+                }
+                SubmissionMode::NonIncreasing
+                | SubmissionMode::NonIncreasingOld
+                | SubmissionMode::Inline => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass Ampere/Maxwell compute front mirroring and carried-macro handling"
+    )]
+    fn emit_compute_dispatch<S: BackOpSink>(
+        &mut self,
+        dispatch: EngineMethodDispatch,
+        native_ampere_mode: bool,
+        sink: &mut S,
+    ) -> Result<(), GpuExecError> {
+        self.last_op_tag = "compute_method";
+        let mut mme_snapshot = None;
+        let mut front_snap = None;
+        let mut front_applied_mme_upload = false;
+        let mut macro_ready: Option<u16> = None;
+        let mut macro_malformed = false;
+        if dispatch.class == MaxwellEngineClass::AmpereCompute {
+            if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
+                self.compute_in_macro = !dispatch.is_last_call;
+                let active_method = match self.front_compute_pending_macro {
+                    None => {
+                        if (dispatch.method & 1) == 0 {
+                            self.front_compute_pending_macro = Some(dispatch.method);
+                            Some(dispatch.method)
+                        } else {
+                            macro_malformed = true;
+                            None
+                        }
+                    }
+                    Some(active) => {
+                        if dispatch.method == active || dispatch.method == active.wrapping_add(1) {
+                            Some(active)
+                        } else {
+                            self.front_compute_pending_macro = None;
+                            self.front_compute_macro_params.clear();
+                            macro_malformed = true;
+                            None
+                        }
+                    }
+                };
+                if let Some(active) = active_method {
+                    if self.front_compute_macro_params.len() < MAX_COMPUTE_MACRO_PARAMS {
+                        self.front_compute_macro_params.push(dispatch.argument);
+                        if dispatch.is_last_call {
+                            self.front_compute_pending_macro = None;
+                            macro_ready = Some(active);
+                        }
+                    } else {
+                        self.front_compute_pending_macro = None;
+                        self.front_compute_macro_params.clear();
+                        macro_malformed = true;
+                    }
+                } else if dispatch.is_last_call {
+                    self.front_compute_pending_macro = None;
+                    self.front_compute_macro_params.clear();
+                }
+                if dispatch.is_last_call {
+                    let snap = self.capture_compute_mme_snapshot()?;
+                    front_snap = Some(Arc::clone(&snap));
+                    mme_snapshot = Some(snap);
+                    if (!self.is_front_qmd_current() || !self.front_compute_state_valid)
+                        && sink.data_consumed_seq() >= sink.current_seq()
+                    {
+                        self.try_retake_front_qmd_scheduler();
+                    }
+                }
+            } else {
+                if self.compute_in_macro {
+                    self.compute_in_macro = false;
+                    self.front_compute_pending_macro = None;
+                    self.front_compute_macro_params.clear();
+                }
+                if matches!(
+                    dispatch.method,
+                    ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER
+                        | ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM
+                        | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER
+                        | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM
+                ) {
+                    let mut ctx = self.turing_shared.lock().map_err(|_| {
+                        GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
+                    })?;
+                    ctx.write_compute_upload_method(dispatch.method, dispatch.argument)
+                        .map_err(MaxwellFrontError::from)?;
+                    front_applied_mme_upload = true;
+                }
+                if (!self.is_front_qmd_current() || !self.front_compute_state_valid)
+                    && sink.data_consumed_seq() >= sink.current_seq()
+                {
+                    self.try_retake_front_qmd_scheduler();
+                }
+            }
+        }
+        let mut carried_compute_emits: Option<Vec<TaggedWrite>> = None;
+        let mut carried_releases: Vec<u16> = Vec::new();
+        let mut dispatch = dispatch;
+        if dispatch.class == MaxwellEngineClass::AmpereCompute
+            && self.list_compute_front.busy()
+            && !macro_malformed
+            && let (Some(macro_method), Some(snap), Some(table)) =
+                (macro_ready, front_snap.as_ref(), self.list_slots.clone())
+        {
+            let offset =
+                usize::from(macro_method.wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START));
+            let macro_index = offset.wrapping_shr(1) % TURING_MME_MACRO_COUNT;
+            let mut emits_buf = std::mem::take(&mut self.list_emits_scratch);
+            emits_buf.clear();
+            let run_res = self.list_compute_front.run_macro(
+                snap,
+                macro_index,
+                &self.front_compute_macro_params,
+                self.front_compute_turing_mme.data_ram_mut(),
+                &self.front_compute_regs,
+                &table,
+                &mut emits_buf,
+                &mut carried_releases,
+            );
+            match run_res {
+                Ok(true) => {
+                    self.front_compute_macro_params.clear();
+                    carried_compute_emits = Some(emits_buf);
+                }
+                Ok(false) => {
+                    emits_buf.clear();
+                    self.list_emits_scratch = emits_buf;
+                }
+                Err(slots) => {
+                    emits_buf.clear();
+                    self.list_emits_scratch = emits_buf;
+                    // The last parameter goes with the call at hand.
+                    self.settle_list_dispatches(&slots, &table, 1, sink)?;
+                    if let Some(&last_param) = self.front_compute_macro_params.last() {
+                        dispatch.argument = last_param;
+                    }
+                }
+            }
+        }
+        if let Some(mut emits_buf) = carried_compute_emits {
+            let dram_stores = self.list_compute_front.last_dram_stores();
+            let _ = sink.push_op(BackOp::PatchComputeListState(Box::new(
+                ComputeListPatches {
+                    dram: dram_stores,
+                    regs: Vec::new(),
+                    clear_pending_macro: true,
+                    macro_params_prefix: Vec::new(),
+                },
+            )))?;
+            let mut all_ok = true;
+            let mut last_op_seq = sink.current_seq();
+            for &tw in &emits_buf {
+                if tw.address >= maxwell_compute_reg::MACRO_REGISTERS_START {
+                    self.mark_front_qmd_stale();
+                    sink.note_qmd_diag(4);
+                    all_ok = false;
+                    break;
+                }
+                if tw.address != UPLOAD_DATA
+                    && !self.pending_compute_owed_lands.is_empty()
+                    && self.front_compute_i2m.active_progress().is_none()
+                {
+                    let _ = self.flush_pending_compute_owed_lands(sink)?;
+                }
+                if tw.tagged
+                    && tw.address == UPLOAD_DATA
+                    && let Some(dst_va) = self.front_compute_i2m.next_linear_word_va()
+                {
+                    self.pending_compute_owed_lands.push((
+                        dst_va,
+                        u16::try_from(placeholder_slot(tw.value)).unwrap_or(0),
+                        u8::try_from(placeholder_word(tw.value)).unwrap_or(0),
+                    ));
+                }
+                last_op_seq = sink.push_op(BackOp::ComputeMethod {
+                    dispatch: super::puller::EngineMethodDispatch {
+                        method: tw.address,
+                        argument: tw.value,
+                        is_last_call: true,
+                        ..dispatch
+                    },
+                    mme_snapshot: None,
+                    front_applied_mme_upload: false,
+                    turing_gob_swap: native_ampere_mode,
+                })?;
+                if !self.apply_front_ampere_method(tw.address, tw.value, true, last_op_seq, sink) {
+                    all_ok = false;
+                }
+                if !self.pending_compute_owed_lands.is_empty()
+                    && self.front_compute_i2m.active_progress().is_none()
+                    && let Some(seq) = self.flush_pending_compute_owed_lands(sink)?
+                {
+                    last_op_seq = seq;
+                }
+            }
+            emits_buf.clear();
+            self.list_emits_scratch = emits_buf;
+            if !self.pending_compute_owed_lands.is_empty()
+                && self.front_compute_i2m.active_progress().is_none()
+                && let Some(seq) = self.flush_pending_compute_owed_lands(sink)?
+            {
+                last_op_seq = seq;
+            }
+            for rel_slot in carried_releases.drain(..) {
+                self.push_or_defer_compute_release(rel_slot, sink)?;
+            }
+            if all_ok {
+                sink.note_qmd_diag(0);
+            }
+            sink.finish_compute_release_tracking(last_op_seq, all_ok);
+            return Ok(());
+        }
+        let op_seq = sink.push_op(BackOp::ComputeMethod {
+            dispatch,
+            mme_snapshot,
+            front_applied_mme_upload,
+            turing_gob_swap: native_ampere_mode,
+        })?;
+        let may_write = MaxwellComputeEngine::method_may_write_memory(dispatch);
+        if dispatch.class == MaxwellEngineClass::AmpereCompute {
+            if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
+                if may_write {
+                    let noted = if !macro_malformed
+                        && let (Some(macro_method), Some(snap)) = (macro_ready, front_snap.as_ref())
+                    {
+                        self.execute_front_ampere_macro(macro_method, snap, op_seq, sink)
+                    } else {
+                        self.mark_front_qmd_stale();
+                        self.invalidate_front_compute_state(sink);
+                        sink.note_qmd_diag(1);
+                        false
+                    };
+                    if !self.pending_compute_owed_lands.is_empty()
+                        && self.front_compute_i2m.active_progress().is_none()
+                    {
+                        let _ = self.flush_pending_compute_owed_lands(sink)?;
+                    }
+                    for rel_slot in carried_releases.drain(..) {
+                        self.push_or_defer_compute_release(rel_slot, sink)?;
+                    }
+                    sink.finish_compute_release_tracking(op_seq, noted);
+                }
+            } else {
+                let ok = self.apply_front_ampere_method(
+                    dispatch.method,
+                    dispatch.argument,
+                    false,
+                    op_seq,
+                    sink,
+                );
+                if !self.pending_compute_owed_lands.is_empty()
+                    && (self.front_compute_i2m.active_progress().is_none() || !ok)
+                {
+                    let _ = self.flush_pending_compute_owed_lands(sink)?;
+                }
+                if self.list_compute_front.busy()
+                    && let Some(table) = self.list_slots.clone()
+                {
+                    self.list_releases_scratch.clear();
+                    self.list_compute_front.prune_all(
+                        self.front_compute_turing_mme.data_ram(),
+                        &self.front_compute_regs,
+                        &table,
+                        &mut self.list_releases_scratch,
+                    );
+                    let releases = std::mem::take(&mut self.list_releases_scratch);
+                    for rel_slot in releases {
+                        self.push_or_defer_compute_release(rel_slot, sink)?;
+                    }
+                }
+                if may_write {
+                    if ok {
+                        sink.note_qmd_diag(0);
+                    }
+                    sink.finish_compute_release_tracking(op_seq, ok);
+                }
+            }
+        } else if may_write {
+            sink.note_qmd_diag(4);
+            sink.finish_compute_release_tracking(op_seq, false);
+        }
+        Ok(())
     }
 
     /// Only before the next operation is pushed: with it, the state of `GPUBack` may have it, too.

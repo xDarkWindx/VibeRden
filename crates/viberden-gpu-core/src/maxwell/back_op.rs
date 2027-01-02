@@ -508,7 +508,54 @@ pub struct ComputeMethodRun {
 
 impl ComputeMethodRun {
     /// The back has something to do meanwhile, and the front does not hold back too much.
-    const MAX_WRITES: usize = 1024;
+    pub(super) const MAX_WRITES: usize = 1024;
+
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled ComputeMethodRun boxes keep inner writes Vec capacity warm across bursts"
+    )]
+    pub(super) fn take_or_new(
+        pool: &mut Vec<Box<Self>>,
+        first: EngineMethodDispatch,
+        turing_gob_swap: bool,
+        reserve_len: usize,
+    ) -> Box<Self> {
+        if let Some(mut recycled) = pool.pop() {
+            recycled.first = first;
+            recycled.turing_gob_swap = turing_gob_swap;
+            recycled.writes.clear();
+            recycled.writes.reserve(reserve_len);
+            recycled
+        } else {
+            Box::new(Self {
+                first,
+                turing_gob_swap,
+                writes: Vec::with_capacity(reserve_len.max(64)),
+            })
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches_header(
+        &self,
+        subchannel: u8,
+        class: viberden_hw_spec::maxwell::MaxwellEngineClass,
+        turing_gob_swap: bool,
+    ) -> bool {
+        self.first.subchannel == subchannel
+            && self.first.class == class
+            && self.turing_gob_swap == turing_gob_swap
+    }
+
+    #[inline]
+    pub(super) fn remaining_cap(&self) -> usize {
+        Self::MAX_WRITES.saturating_sub(self.writes.len())
+    }
+
+    #[inline]
+    pub(super) fn push_write(&mut self, method: u16, argument: u32) {
+        self.writes.push((method, argument));
+    }
 
     /// The methods in the order of the stream.
     pub fn dispatches(&self) -> impl Iterator<Item = EngineMethodDispatch> + '_ {
@@ -720,6 +767,60 @@ impl AcquireCheck {
 pub trait BackOpSink {
     /// Emits a single [`BackOp`] in stream order and returns its monotonic sequence number (`>= 1`).
     fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError>;
+
+    /// Emits a contiguous slice of plain (non-macro-terminating, non-MME-upload) compute method
+    /// words directly into the queue, avoiding per-word `BackOp` construction and coalescing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched plain compute burst avoids per-word BackOp enum construction"
+    )]
+    fn push_compute_plain_burst(
+        &mut self,
+        subchannel: u8,
+        class: viberden_hw_spec::maxwell::MaxwellEngineClass,
+        mode: viberden_hw_spec::maxwell::SubmissionMode,
+        method: u16,
+        incremented_once: bool,
+        words: &[u32],
+        is_last_call_flag: bool,
+        turing_gob_swap: bool,
+        may_write: bool,
+    ) -> Result<u64, GpuExecError> {
+        let _ = may_write;
+        let mut cur_method = method;
+        let mut inc_once = incremented_once;
+        let mut last_seq = self.current_seq();
+        for &argument in words {
+            last_seq = self.push_op(BackOp::ComputeMethod {
+                dispatch: EngineMethodDispatch {
+                    subchannel,
+                    class,
+                    method: cur_method,
+                    argument,
+                    is_last_call: is_last_call_flag,
+                },
+                mme_snapshot: None,
+                front_applied_mme_upload: false,
+                turing_gob_swap,
+            })?;
+            match mode {
+                viberden_hw_spec::maxwell::SubmissionMode::Increasing
+                | viberden_hw_spec::maxwell::SubmissionMode::IncreasingOld => {
+                    cur_method = cur_method.wrapping_add(1);
+                }
+                viberden_hw_spec::maxwell::SubmissionMode::IncreasingOnce => {
+                    if !inc_once {
+                        cur_method = cur_method.wrapping_add(1);
+                        inc_once = true;
+                    }
+                }
+                viberden_hw_spec::maxwell::SubmissionMode::NonIncreasing
+                | viberden_hw_spec::maxwell::SubmissionMode::NonIncreasingOld
+                | viberden_hw_spec::maxwell::SubmissionMode::Inline => {}
+            }
+        }
+        Ok(last_seq)
+    }
 
     /// Returns the sequence number of the most recently pushed [`BackOp`] (`0` if none yet).
     fn current_seq(&self) -> u64;

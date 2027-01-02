@@ -328,8 +328,78 @@ pub(super) struct GeomBufferEntry {
     volatile_strikes: u8,
     unbounded_probe: bool,
     unbounded_hit_cap: bool,
-    last_max_index: (u64, u64, u8, bool, Option<u32>),
-    max_index_cache: FxHashMap<(u64, u64, u8, bool), Option<u32>>,
+    last_max_index: (u64, u64, Option<u32>),
+    max_index_cache: FxHashMap<(u64, u64), Option<u32>>,
+}
+
+#[inline]
+const fn pack_max_index_key(
+    abs_start: u64,
+    slice_bytes: u64,
+    format_bytes: u8,
+    restart: bool,
+) -> (u64, u64) {
+    // `format_bytes` is 2 (U16) or 4 (U32), occupying 3 bits; `restart` occupies 1 bit.
+    // `slice_bytes` is bounded by guest buffer size (<= 16 GiB << 2^60), so shifting by 4
+    // is lossless for all valid index slices and guarantees non-zero `meta` for non-zero slices.
+    let meta = (slice_bytes << 4)
+        | (((format_bytes & 0x7) as u64) << 1)
+        | (restart as u64);
+    (abs_start, meta)
+}
+
+/// Inline small set of geometry content IDs pinned by the current draw (typically 1..=8),
+/// avoiding heap pointer indirection on the 100M+ per-draw VB/IB pin calls while spilling cleanly
+/// if a draw ever binds > 16 distinct buffers.
+pub(super) struct PinnedDrawCids {
+    inline: [u64; 16],
+    len: u8,
+    overflow: Vec<u64>,
+}
+
+impl Default for PinnedDrawCids {
+    fn default() -> Self {
+        Self {
+            inline: [0; 16],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+}
+
+impl PinnedDrawCids {
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if !self.overflow.is_empty() {
+            self.overflow.clear();
+        }
+    }
+
+    #[inline]
+    fn contains(&self, cid: u64) -> bool {
+        let n = usize::from(self.len);
+        self.inline[..n].contains(&cid) || (!self.overflow.is_empty() && self.overflow.contains(&cid))
+    }
+
+    #[inline]
+    fn pin(&mut self, cid: u64) {
+        let n = usize::from(self.len);
+        if n > 0 && self.inline[n - 1] == cid {
+            return;
+        }
+        if self.inline[..n].contains(&cid) {
+            return;
+        }
+        if n < self.inline.len() {
+            self.inline[n] = cid;
+            self.len = (n + 1) as u8;
+            return;
+        }
+        if !self.overflow.contains(&cid) {
+            self.overflow.push(cid);
+        }
+    }
 }
 
 pub(super) struct GeomBufferCache {
@@ -360,11 +430,11 @@ pub(super) struct GeomBufferCache {
     pub(super) seq: u64,
     pub(super) next_id: u64,
     pub(super) mutation_gen: u64,
-    pub(super) vb_memo: Box<[Option<VbBindMemo>; 32]>,
-    pub(super) ib_memo: Option<IbBindMemo>,
+    pub(super) vb_memo: Box<[[Option<VbBindMemo>; 2]; 32]>,
+    pub(super) ib_memo: [Option<IbBindMemo>; 4],
     pub(super) indirect_ib_memo: Option<VbBindMemo>,
     pub(super) pending_updates: Vec<ResidentSsboUpdate>,
-    pub(super) pinned_draw_cids: Vec<u64>,
+    pub(super) pinned_draw_cids: PinnedDrawCids,
     pub(super) deferred_evictions: Vec<u64>,
     pub(super) phys_index: super::image_writes::PhysChunkIndex<u64>,
     pub(super) inval_scratch: Vec<u64>,
@@ -401,11 +471,11 @@ impl Default for GeomBufferCache {
             seq: 0,
             next_id: 0,
             mutation_gen: 1,
-            vb_memo: Box::new(std::array::from_fn(|_| None)),
-            ib_memo: None,
+            vb_memo: Box::new(std::array::from_fn(|_| [None, None])),
+            ib_memo: [None, None, None, None],
             indirect_ib_memo: None,
             pending_updates: Vec::new(),
-            pinned_draw_cids: Vec::new(),
+            pinned_draw_cids: PinnedDrawCids::default(),
             deferred_evictions: Vec::new(),
             phys_index: super::image_writes::PhysChunkIndex::new(),
             inval_scratch: Vec::new(),
@@ -684,14 +754,12 @@ impl GeomBufferCache {
 
     #[inline]
     fn pin_draw_cid(&mut self, cid: u64) {
-        if !self.pinned_draw_cids.contains(&cid) {
-            self.pinned_draw_cids.push(cid);
-        }
+        self.pinned_draw_cids.pin(cid);
     }
 
     #[inline]
     fn queue_evict(&mut self, cid: u64) {
-        if self.pinned_draw_cids.contains(&cid) {
+        if self.pinned_draw_cids.contains(cid) {
             self.deferred_evictions.push(cid);
         } else {
             self.pending_updates
@@ -779,7 +847,7 @@ impl GeomBufferCache {
                 .iter()
                 .filter_map(|(&k, &slot)| {
                     let v = self.slab.get(slot)?.as_ref()?;
-                    (k != keep_base && !self.pinned_draw_cids.contains(&v.content_id))
+                    (k != keep_base && !self.pinned_draw_cids.contains(v.content_id))
                         .then_some((k, v.last_used))
                 })
                 .min_by_key(|&(_, last_used)| last_used)
@@ -853,28 +921,27 @@ impl GeomBufferCache {
     }
 
     #[inline]
-    fn try_get_vb_memo(
-        &mut self,
-        binding: usize,
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validates one VB bind memo candidate without borrowing whole cache"
+    )]
+    fn try_match_vb_memo(
+        slab: &[Option<GeomBufferEntry>],
+        memo: &mut VbBindMemo,
         gpu_va: u64,
         len: u64,
+        mutation_gen: u64,
+        cur_gmmu: u64,
+        cur_global: u64,
+        cur_submit_seq: u64,
+        cur_inline_gen: u64,
         epochs: GeomEpochSnapshot,
         require_clean: bool,
         bus: &dyn GpuMemoryBus,
     ) -> Option<(u64, u64, u64)> {
-        let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
-            return None;
-        };
-        let cur_submit_seq = self.submit_seq;
-        let cur_inline_gen = self.hot_inline_hit_gen;
-        let memo = if binding == INDIRECT_IB_MEMO_SLOT {
-            self.indirect_ib_memo.as_mut()?
-        } else {
-            self.vb_memo.get_mut(binding)?.as_mut()?
-        };
         let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
         let rel_off = gpu_va.checked_sub(entry_base)?;
-        if memo.geom_cache_gen != self.mutation_gen
+        if memo.geom_cache_gen != mutation_gen
             || rel_off.saturating_add(len) > memo.entry_len
             || memo.gmmu_gen != cur_gmmu
             || memo.host_epoch != epochs.host
@@ -894,7 +961,7 @@ impl GeomBufferCache {
             }
         }
         if !Self::check_vb_memo_coherent(
-            &self.slab,
+            slab,
             memo,
             cur_global,
             cur_submit_seq,
@@ -906,8 +973,148 @@ impl GeomBufferCache {
         }
         let cid = memo.content_id;
         let avail = memo.entry_len.saturating_sub(rel_off);
-        self.pin_draw_cid(cid);
         Some((cid, rel_off, avail))
+    }
+
+    #[inline]
+    fn try_get_vb_memo(
+        &mut self,
+        binding: usize,
+        gpu_va: u64,
+        len: u64,
+        epochs: GeomEpochSnapshot,
+        require_clean: bool,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<(u64, u64, u64)> {
+        let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
+            return None;
+        };
+        let cur_submit_seq = self.submit_seq;
+        let cur_inline_gen = self.hot_inline_hit_gen;
+        let mutation_gen = self.mutation_gen;
+        let res = if binding == INDIRECT_IB_MEMO_SLOT {
+            let memo = self.indirect_ib_memo.as_mut()?;
+            Self::try_match_vb_memo(
+                &self.slab,
+                memo,
+                gpu_va,
+                len,
+                mutation_gen,
+                cur_gmmu,
+                cur_global,
+                cur_submit_seq,
+                cur_inline_gen,
+                epochs,
+                require_clean,
+                bus,
+            )?
+        } else {
+            let ways = self.vb_memo.get_mut(binding)?;
+            if let Some(memo) = ways[0].as_mut()
+                && let Some(hit) = Self::try_match_vb_memo(
+                    &self.slab,
+                    memo,
+                    gpu_va,
+                    len,
+                    mutation_gen,
+                    cur_gmmu,
+                    cur_global,
+                    cur_submit_seq,
+                    cur_inline_gen,
+                    epochs,
+                    require_clean,
+                    bus,
+                )
+            {
+                hit
+            } else if let Some(memo) = ways[1].as_mut()
+                && let Some(hit) = Self::try_match_vb_memo(
+                    &self.slab,
+                    memo,
+                    gpu_va,
+                    len,
+                    mutation_gen,
+                    cur_gmmu,
+                    cur_global,
+                    cur_submit_seq,
+                    cur_inline_gen,
+                    epochs,
+                    require_clean,
+                    bus,
+                )
+            {
+                ways.swap(0, 1);
+                hit
+            } else {
+                return None;
+            }
+        };
+        self.pin_draw_cid(res.0);
+        Some(res)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validates one unbounded VB/indirect-IB memo candidate without borrowing whole cache"
+    )]
+    fn try_match_unbounded_memo(
+        slab: &[Option<GeomBufferEntry>],
+        dirty_ssbos: &DirtySsboIndex,
+        memo: &mut VbBindMemo,
+        gpu_va: u64,
+        min_len: u64,
+        offset_align: u64,
+        mutation_gen: u64,
+        cur_gmmu: u64,
+        cur_global: u64,
+        cur_submit_seq: u64,
+        cur_inline_gen: u64,
+        epochs: GeomEpochSnapshot,
+        has_dirty_ssbos: bool,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<(u64, u64, u64)> {
+        let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
+        let rel_off = gpu_va.checked_sub(entry_base)?;
+        if !memo.unbounded_probe
+            || memo.geom_cache_gen != mutation_gen
+            || memo.gmmu_gen != cur_gmmu
+            || memo.host_epoch != epochs.host
+            || (offset_align > 1 && !rel_off.is_multiple_of(offset_align))
+        {
+            return None;
+        }
+        let avail = memo.entry_len.checked_sub(rel_off)?;
+        if avail < min_len || (memo.unbounded_hit_cap && avail < UNBOUNDED_GEOM_MIN_HEADROOM) {
+            return None;
+        }
+        if has_dirty_ssbos {
+            let proven_clean = memo.clean_dirty_gen != 0
+                && memo.clean_dirty_gen == epochs.non_report_dirty_gen
+                && !epochs.may_overlap_report_va(entry_base, memo.entry_len);
+            if !proven_clean {
+                if epochs.may_overlap_dirty_ssbo(gpu_va, avail)
+                    && dirty_ssbos.overlaps_va(gpu_va, avail)
+                {
+                    return None;
+                }
+                if !epochs.may_overlap_dirty_ssbo(entry_base, memo.entry_len) {
+                    memo.clean_dirty_gen = epochs.non_report_dirty_gen;
+                }
+            }
+        }
+        if !Self::check_vb_memo_coherent(
+            slab,
+            memo,
+            cur_global,
+            cur_submit_seq,
+            cur_inline_gen,
+            epochs,
+            bus,
+        ) {
+            return None;
+        }
+        Some((memo.content_id, rel_off, avail))
     }
 
     #[inline]
@@ -930,83 +1137,102 @@ impl GeomBufferCache {
         };
         let cur_submit_seq = self.submit_seq;
         let cur_inline_gen = self.hot_inline_hit_gen;
-        let memo = if binding == INDIRECT_IB_MEMO_SLOT {
-            self.indirect_ib_memo.as_mut()?
+        let mutation_gen = self.mutation_gen;
+        let res = if binding == INDIRECT_IB_MEMO_SLOT {
+            let memo = self.indirect_ib_memo.as_mut()?;
+            Self::try_match_unbounded_memo(
+                &self.slab,
+                &self.dirty_ssbos,
+                memo,
+                gpu_va,
+                min_len,
+                offset_align,
+                mutation_gen,
+                cur_gmmu,
+                cur_global,
+                cur_submit_seq,
+                cur_inline_gen,
+                epochs,
+                has_dirty_ssbos,
+                bus,
+            )?
         } else {
-            self.vb_memo.get_mut(binding)?.as_mut()?
-        };
-        let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
-        let rel_off = gpu_va.checked_sub(entry_base)?;
-        if !memo.unbounded_probe
-            || memo.geom_cache_gen != self.mutation_gen
-            || memo.gmmu_gen != cur_gmmu
-            || memo.host_epoch != epochs.host
-            || (offset_align > 1 && !rel_off.is_multiple_of(offset_align))
-        {
-            return None;
-        }
-        let avail = memo.entry_len.checked_sub(rel_off)?;
-        if avail < min_len || (memo.unbounded_hit_cap && avail < UNBOUNDED_GEOM_MIN_HEADROOM) {
-            return None;
-        }
-        if has_dirty_ssbos {
-            let proven_clean = memo.clean_dirty_gen != 0
-                && memo.clean_dirty_gen == epochs.non_report_dirty_gen
-                && !epochs.may_overlap_report_va(entry_base, memo.entry_len);
-            if !proven_clean {
-                if epochs.may_overlap_dirty_ssbo(gpu_va, avail)
-                    && self.dirty_ssbos.overlaps_va(gpu_va, avail)
-                {
-                    return None;
-                }
-                if !epochs.may_overlap_dirty_ssbo(entry_base, memo.entry_len) {
-                    memo.clean_dirty_gen = epochs.non_report_dirty_gen;
-                }
+            let ways = self.vb_memo.get_mut(binding)?;
+            if let Some(memo) = ways[0].as_mut()
+                && let Some(hit) = Self::try_match_unbounded_memo(
+                    &self.slab,
+                    &self.dirty_ssbos,
+                    memo,
+                    gpu_va,
+                    min_len,
+                    offset_align,
+                    mutation_gen,
+                    cur_gmmu,
+                    cur_global,
+                    cur_submit_seq,
+                    cur_inline_gen,
+                    epochs,
+                    has_dirty_ssbos,
+                    bus,
+                )
+            {
+                hit
+            } else if let Some(memo) = ways[1].as_mut()
+                && let Some(hit) = Self::try_match_unbounded_memo(
+                    &self.slab,
+                    &self.dirty_ssbos,
+                    memo,
+                    gpu_va,
+                    min_len,
+                    offset_align,
+                    mutation_gen,
+                    cur_gmmu,
+                    cur_global,
+                    cur_submit_seq,
+                    cur_inline_gen,
+                    epochs,
+                    has_dirty_ssbos,
+                    bus,
+                )
+            {
+                ways.swap(0, 1);
+                hit
+            } else {
+                return None;
             }
-        }
-        if !Self::check_vb_memo_coherent(
-            &self.slab,
-            memo,
-            cur_global,
-            cur_submit_seq,
-            cur_inline_gen,
-            epochs,
-            bus,
-        ) {
-            return None;
-        }
-        let cid = memo.content_id;
-        self.pin_draw_cid(cid);
-        Some((cid, rel_off, avail))
+        };
+        self.pin_draw_cid(res.0);
+        Some(res)
     }
 
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "validates cached index buffer binding memo against current draw and epoch snapshot"
+        reason = "validates one cached index buffer binding memo slot against current draw and epoch snapshot"
     )]
-    fn try_get_ib_memo(
-        &mut self,
+    fn try_match_ib_memo(
+        slab: &mut [Option<GeomBufferEntry>],
+        dirty_ssbos: &DirtySsboIndex,
+        memo: &mut IbBindMemo,
         gpu_va: u64,
         clamped_len: u64,
         start_byte: u64,
         slice_bytes: u64,
         format_bytes: u8,
         restart: bool,
+        mutation_gen: u64,
+        cur_gmmu: u64,
+        cur_global: u64,
+        cur_submit_seq: u64,
+        cur_inline_gen: u64,
         epochs: GeomEpochSnapshot,
         has_dirty_ssbos: bool,
         require_clean: bool,
         bus: &dyn GpuMemoryBus,
     ) -> Option<(u64, u64, Option<u32>)> {
-        let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
-            return None;
-        };
-        let cur_submit_seq = self.submit_seq;
-        let cur_inline_gen = self.hot_inline_hit_gen;
-        let memo = self.ib_memo.as_mut()?;
         let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
         let rel_off = gpu_va.checked_sub(entry_base)?;
-        if memo.geom_cache_gen != self.mutation_gen
+        if memo.geom_cache_gen != mutation_gen
             || rel_off.saturating_add(clamped_len) > memo.entry_len
             || memo.gmmu_gen != cur_gmmu
             || memo.host_epoch != epochs.host
@@ -1022,7 +1248,7 @@ impl GeomBufferCache {
                     return None;
                 }
                 if epochs.may_overlap_dirty_ssbo(gpu_va, clamped_len)
-                    && self.dirty_ssbos.overlaps_va(gpu_va, clamped_len)
+                    && dirty_ssbos.overlaps_va(gpu_va, clamped_len)
                 {
                     return None;
                 }
@@ -1037,7 +1263,7 @@ impl GeomBufferCache {
             && memo.format_bytes == format_bytes
             && memo.restart == restart;
         let coherent = if memo.has_hot_pages {
-            let entry = self.slab.get(memo.slab_idx).and_then(Option::as_ref)?;
+            let entry = slab.get(memo.slab_idx).and_then(Option::as_ref)?;
             let cold_ok = memo.all_pages_hot
                 || memo.global_write_epoch == cur_global
                 || (memo.armed_invalidation_epoch.is_some()
@@ -1063,8 +1289,7 @@ impl GeomBufferCache {
             memo.global_write_epoch == cur_global
                 || (memo.armed_invalidation_epoch.is_some()
                     && memo.armed_invalidation_epoch == epochs.armed)
-                || self
-                    .slab
+                || slab
                     .get(memo.slab_idx)
                     .and_then(Option::as_ref)
                     .is_some_and(|e| !e.region_epochs.is_empty() && e.region_epochs.is_valid(bus))
@@ -1083,23 +1308,17 @@ impl GeomBufferCache {
             memo.max_idx
         } else {
             // Range-based mega-IB fast path: reuse the already-verified slab entry and look up
-            // `(abs_start, slice_bytes, format_bytes, restart)` directly in `max_index_cache`.
-            let entry = self.slab.get_mut(memo.slab_idx).and_then(Option::as_mut)?;
+            // the packed 16-byte `(abs_start, meta)` key directly in `max_index_cache`.
+            let entry = slab.get_mut(memo.slab_idx).and_then(Option::as_mut)?;
             let abs_start = rel_off.saturating_add(start_byte);
+            let cache_key = pack_max_index_key(abs_start, slice_bytes, format_bytes, restart);
             let lm = entry.last_max_index;
-            let val = if slice_bytes > 0
-                && lm.1 == slice_bytes
-                && lm.0 == abs_start
-                && lm.2 == format_bytes
-                && lm.3 == restart
-            {
-                lm.4
+            let val = if slice_bytes > 0 && lm.0 == cache_key.0 && lm.1 == cache_key.1 {
+                lm.2
             } else {
-                let &cached = entry
-                    .max_index_cache
-                    .get(&(abs_start, slice_bytes, format_bytes, restart))?;
+                let &cached = entry.max_index_cache.get(&cache_key)?;
                 if slice_bytes > 0 {
-                    entry.last_max_index = (abs_start, slice_bytes, format_bytes, restart, cached);
+                    entry.last_max_index = (cache_key.0, cache_key.1, cached);
                 }
                 cached
             };
@@ -1112,9 +1331,72 @@ impl GeomBufferCache {
             memo.max_idx = val;
             val
         };
-        let cid = memo.content_id;
-        self.pin_draw_cid(cid);
-        Some((cid, rel_off, max_idx))
+        Some((memo.content_id, rel_off, max_idx))
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validates 4-way MRU index buffer binding memo against current draw and epoch snapshot"
+    )]
+    fn try_get_ib_memo(
+        &mut self,
+        gpu_va: u64,
+        clamped_len: u64,
+        start_byte: u64,
+        slice_bytes: u64,
+        format_bytes: u8,
+        restart: bool,
+        epochs: GeomEpochSnapshot,
+        has_dirty_ssbos: bool,
+        require_clean: bool,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<(u64, u64, Option<u32>)> {
+        let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global) else {
+            return None;
+        };
+        let cur_submit_seq = self.submit_seq;
+        let cur_inline_gen = self.hot_inline_hit_gen;
+        let mutation_gen = self.mutation_gen;
+        let mut hit_idx = None;
+        let mut hit_res = None;
+        for (i, slot) in self.ib_memo.iter_mut().enumerate() {
+            let Some(memo) = slot.as_mut() else {
+                continue;
+            };
+            if let Some(res) = Self::try_match_ib_memo(
+                &mut self.slab,
+                &self.dirty_ssbos,
+                memo,
+                gpu_va,
+                clamped_len,
+                start_byte,
+                slice_bytes,
+                format_bytes,
+                restart,
+                mutation_gen,
+                cur_gmmu,
+                cur_global,
+                cur_submit_seq,
+                cur_inline_gen,
+                epochs,
+                has_dirty_ssbos,
+                require_clean,
+                bus,
+            ) {
+                hit_idx = Some(i);
+                hit_res = Some(res);
+                break;
+            }
+        }
+        let res = hit_res?;
+        if let Some(i) = hit_idx
+            && i > 0
+        {
+            self.ib_memo[..=i].rotate_right(1);
+        }
+        self.pin_draw_cid(res.0);
+        Some(res)
     }
 
     /// Looks up `(gpu_va, len)` in already-resident GPU geometry buffers. Returns `Ok(None)` if not
@@ -1613,7 +1895,7 @@ impl GeomBufferCache {
                                                         entry.hot_non_inline_write_epoch = u64::MAX;
                                                     }
                                                 }
-                                                entry.last_max_index = (0, 0, 0, false, None);
+                                                entry.last_max_index = (0, 0, None);
                                                 entry.max_index_cache.clear();
                                                 mutated_entry = true;
                                                 patched = true;
@@ -1696,7 +1978,7 @@ impl GeomBufferCache {
                                         entry.global_write_epoch = cur_global;
                                         entry.region_write_epoch = cur_reg;
                                         entry.region_epochs = pre_read_regions;
-                                        entry.last_max_index = (0, 0, 0, false, None);
+                                        entry.last_max_index = (0, 0, None);
                                         entry.max_index_cache.clear();
                                         mutated_entry = true;
                                         valid = true;
@@ -1811,7 +2093,7 @@ impl GeomBufferCache {
                                     patches: hot_patches,
                                     overlay_patch_seq: None,
                                 });
-                                entry.last_max_index = (0, 0, 0, false, None);
+                                entry.last_max_index = (0, 0, None);
                                 entry.max_index_cache.clear();
                                 mutated_entry = true;
                             }
@@ -1837,16 +2119,11 @@ impl GeomBufferCache {
                         Maxwell3dIndexType::U16 => 2u8,
                         Maxwell3dIndexType::U32 => 4u8,
                     };
+                    let cache_key = pack_max_index_key(abs_start, slice_bytes, fmt_b, restart);
                     let lm = entry.last_max_index;
-                    if slice_bytes > 0
-                        && lm.1 == slice_bytes
-                        && lm.0 == abs_start
-                        && lm.2 == fmt_b
-                        && lm.3 == restart
-                    {
-                        lm.4
+                    if slice_bytes > 0 && lm.0 == cache_key.0 && lm.1 == cache_key.1 {
+                        lm.2
                     } else {
-                        let cache_key = (abs_start, slice_bytes, fmt_b, restart);
                         let val = if let Some(&cached) = entry.max_index_cache.get(&cache_key) {
                             cached
                         } else {
@@ -1867,7 +2144,7 @@ impl GeomBufferCache {
                             v
                         };
                         if slice_bytes > 0 {
-                            entry.last_max_index = (abs_start, slice_bytes, fmt_b, restart, val);
+                            entry.last_max_index = (cache_key.0, cache_key.1, val);
                         }
                         val
                     }
@@ -1944,14 +2221,22 @@ impl GeomBufferCache {
                     };
                     if slot_idx == INDIRECT_IB_MEMO_SLOT {
                         self.indirect_ib_memo = Some(new_memo);
-                    } else if let Some(slot) = self.vb_memo.get_mut(slot_idx) {
-                        *slot = Some(new_memo);
+                    } else if let Some(ways) = self.vb_memo.get_mut(slot_idx) {
+                        if ways[0]
+                            .as_ref()
+                            .is_some_and(|m| m.content_id == new_memo.content_id)
+                        {
+                            ways[0] = Some(new_memo);
+                        } else {
+                            ways[1] = ways[0].take();
+                            ways[0] = Some(new_memo);
+                        }
                     }
                 } else if let Some(format_bytes) = ib_memo_fmt
                     && let (Some((start_byte, slice_bytes, _, restart)), Some(max_idx)) =
                         (index_scan, res.3)
                 {
-                    self.ib_memo = Some(IbBindMemo {
+                    let new_ib = IbBindMemo {
                         gpu_va,
                         entry_len,
                         content_id: res.0,
@@ -1973,7 +2258,20 @@ impl GeomBufferCache {
                         hot_inline_hit_gen,
                         hot_submit_seq,
                         clean_dirty_gen,
-                    });
+                    };
+                    if let Some(pos) = self
+                        .ib_memo
+                        .iter()
+                        .position(|m| m.as_ref().is_some_and(|x| x.content_id == new_ib.content_id))
+                    {
+                        self.ib_memo[pos] = Some(new_ib);
+                        if pos > 0 {
+                            self.ib_memo[..=pos].rotate_right(1);
+                        }
+                    } else {
+                        self.ib_memo.rotate_right(1);
+                        self.ib_memo[0] = Some(new_ib);
+                    }
                 }
             }
             self.pin_draw_cid(res.0);
@@ -2270,7 +2568,7 @@ impl GeomBufferCache {
                         volatile_strikes: 0,
                         unbounded_probe: true,
                         unbounded_hit_cap: hit_cap,
-                        last_max_index: (0, 0, 0, false, None),
+                        last_max_index: (0, 0, None),
                         max_index_cache: FxHashMap::default(),
                     },
                 );
@@ -2382,7 +2680,7 @@ impl GeomBufferCache {
                 volatile_strikes: 0,
                 unbounded_probe: false,
                 unbounded_hit_cap: false,
-                last_max_index: (0, 0, 0, false, None),
+                last_max_index: (0, 0, None),
                 max_index_cache: FxHashMap::default(),
             },
         );
@@ -2509,7 +2807,7 @@ impl GeomBufferCache {
                 Maxwell3dIndexType::U16 => 2u8,
                 Maxwell3dIndexType::U32 => 4u8,
             };
-            max_index_cache.insert((start_byte, slice_bytes, fmt_b, restart), val);
+            max_index_cache.insert(pack_max_index_key(start_byte, slice_bytes, fmt_b, restart), val);
         }
         let mut phys_ranges_cached = Self::build_phys_ranges_from_stamps_and_hot(&page_stamps, &[]);
         if phys_ranges_cached.is_empty() {
@@ -2566,7 +2864,7 @@ impl GeomBufferCache {
                 volatile_strikes: 0,
                 unbounded_probe: false,
                 unbounded_hit_cap: false,
-                last_max_index: (0, 0, 0, false, None),
+                last_max_index: (0, 0, None),
                 max_index_cache,
             },
         );

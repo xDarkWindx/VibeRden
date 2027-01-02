@@ -63,7 +63,7 @@ pub(super) struct RecycledDrawScratch {
     )]
     pub(super) resident_ubos: Option<Vec<(ShaderStage, u32, u64, u64, usize)>>,
     pub(super) vertex_buffers: Option<Vec<(u32, Vec<u8>)>>,
-    pub(super) resident_vbs: Option<Vec<(u32, u64, u64, u64)>>,
+    pub(super) resident_vbs: Option<Vec<(u32, u64, u64, u64, u32)>>,
     pub(super) tex_handles_vs: Option<Vec<(u32, u32)>>,
     pub(super) tex_handles_fs: Option<Vec<(u32, u32)>>,
     pub(super) blend_states: Option<Vec<BlendState>>,

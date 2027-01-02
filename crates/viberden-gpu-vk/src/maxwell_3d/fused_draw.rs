@@ -1678,7 +1678,7 @@ impl Maxwell3dVkSession {
             return self.validate_fused_draw_kind(req.desc, req.kind);
         }
         let vb_len_for = |binding: u32| -> Option<u64> {
-            if let Some(&(_, _, _, sz)) = req.resident_vbs.iter().find(|&&(b, ..)| b == binding) {
+            if let Some(&(_, _, _, sz, _)) = req.resident_vbs.iter().find(|&&(b, ..)| b == binding) {
                 return Some(sz);
             }
             find_vertex_buffer_bytes(req.desc.vertex_buffers, binding)
@@ -1714,7 +1714,7 @@ impl Maxwell3dVkSession {
                         }
                         return Ok(false);
                     };
-                    let vb_len = if let Some(&(b, _, _, sz)) = req.resident_vbs.get(stream_idx)
+                    let vb_len = if let Some(&(b, _, _, sz, _)) = req.resident_vbs.get(stream_idx)
                         && b == stream.binding
                     {
                         sz

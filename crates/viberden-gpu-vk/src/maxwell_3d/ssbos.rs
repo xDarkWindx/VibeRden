@@ -1458,9 +1458,34 @@ impl ResidentSsboBuffers {
         offset: u64,
         size_bytes: u64,
     ) -> Option<(vk::Buffer, u64, u64)> {
+        self.resident_geom_buffer_for_bind(
+            content_id,
+            offset,
+            size_bytes,
+            u32::try_from(size_bytes).unwrap_or(u32::MAX),
+        )
+    }
+
+    /// Resolves a resident geometry buffer while tracking exact coherence only for
+    /// `[offset, offset + size_bytes)` and returning a stable Vulkan bind size clamped to
+    /// `bind_limit` (`u32::MAX` = unbounded / full buffer) and buffer capacity, so
+    /// `vkCmdBindVertexBuffers2` state caching hits across draws with varying `vertex_end` on the
+    /// same stream.
+    pub(super) fn resident_geom_buffer_for_bind(
+        &mut self,
+        content_id: u64,
+        offset: u64,
+        size_bytes: u64,
+        bind_limit: u32,
+    ) -> Option<(vk::Buffer, u64, u64)> {
         if content_id == 0 {
             return None;
         }
+        let bind_limit_u64 = if bind_limit == u32::MAX {
+            u64::MAX
+        } else {
+            u64::from(bind_limit)
+        };
         let end = offset.checked_add(size_bytes)?;
         let slot_idx = GeomBatchMemo::slot_idx(content_id);
         let cur_gen = self.geom_batch_memo.batch_gen;
@@ -1471,8 +1496,13 @@ impl ResidentSsboBuffers {
             if end > slot.cap {
                 return None;
             }
+            let bind_sz = slot
+                .cap
+                .saturating_sub(offset)
+                .min(bind_limit_u64)
+                .max(size_bytes);
             if offset >= slot.marked_start && end <= slot.marked_end {
-                return Some((slot.buf, offset, size_bytes));
+                return Some((slot.buf, offset, bind_sz));
             }
             let buf = slot.buf;
             let whole = self.main_buf_usage.mark_range_check_whole(buf, offset, end);
@@ -1486,7 +1516,7 @@ impl ResidentSsboBuffers {
                 slot.marked_start = offset;
                 slot.marked_end = end;
             }
-            return Some((buf, offset, size_bytes));
+            return Some((buf, offset, bind_sz));
         }
         let (vk_buf, cap) = if let Some((buf, cap)) = self.geom_buf_cache.get(content_id) {
             if cap < end {
@@ -1517,7 +1547,11 @@ impl ResidentSsboBuffers {
                 buf: vk_buf,
             };
         }
-        Some((vk_buf, offset, size_bytes))
+        let bind_sz = cap
+            .saturating_sub(offset)
+            .min(bind_limit_u64)
+            .max(size_bytes);
+        Some((vk_buf, offset, bind_sz))
     }
 
     pub(super) fn buffer_range_by_content_id(

@@ -2712,8 +2712,9 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
     _perf: Option<&Vk3dPerfAtomics>,
     bus: &mut dyn GpuMemoryBus,
     vertex_buffers: &mut Vec<(u32, Vec<u8>)>,
-    resident_vbs: &mut Vec<(u32, u64, u64, u64)>,
+    resident_vbs: &mut Vec<(u32, u64, u64, u64, u32)>,
 ) -> Result<(), GpuExecError> {
+    const _: () = assert!(std::mem::size_of::<(u32, u64, u64, u64, u32)>() == 32);
     vertex_buffers.clear();
     resident_vbs.clear();
     if vertex_layout.streams.is_empty() {
@@ -2777,6 +2778,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
             vertex_end
         };
         let stream_limit = stream.range.len().get();
+        let bind_limit_u32 = u32::try_from(stream_limit).unwrap_or(u32::MAX);
         let needed = elements
             .saturating_sub(1)
             .saturating_mul(u64::from(stream_layout.stride))
@@ -2799,7 +2801,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                         bus,
                     )
                 {
-                    resident_vbs.push((stream_layout.binding, cid, rel_off, avail));
+                    resident_vbs.push((stream_layout.binding, cid, rel_off, avail, u32::MAX));
                     continue;
                 }
                 if has_dirty_ssbos
@@ -2813,7 +2815,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                             bus,
                         )
                 {
-                    resident_vbs.push((stream_layout.binding, cid, rel_off, avail));
+                    resident_vbs.push((stream_layout.binding, cid, rel_off, avail, u32::MAX));
                     continue;
                 }
                 if let Some((cid, rel_off, avail)) = geom_cache.try_get_resident_unbounded(
@@ -2825,7 +2827,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                     binding_usize,
                     bus,
                 )? {
-                    resident_vbs.push((stream_layout.binding, cid, rel_off, avail));
+                    resident_vbs.push((stream_layout.binding, cid, rel_off, avail, u32::MAX));
                     continue;
                 }
             }
@@ -2841,7 +2843,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 bus,
             )?;
             if let Some((cid, rel_off, avail)) = res_opt {
-                resident_vbs.push((stream_layout.binding, cid, rel_off, avail));
+                resident_vbs.push((stream_layout.binding, cid, rel_off, avail, u32::MAX));
             } else if let Some(inline_data) = inline_opt {
                 vertex_buffers.push((stream_layout.binding, inline_data));
             }
@@ -2855,7 +2857,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 && let Some((cid, rel_off, _)) =
                     geom_cache.try_get_vb_memo(b, stream_va, len, epochs, true, bus)
             {
-                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len, bind_limit_u32));
                 continue;
             }
             let may_overlap_window = has_dirty_ssbos && epochs.may_overlap_dirty_ssbo(stream_va, len);
@@ -2869,7 +2871,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                     bus,
                 )
             {
-                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len, bind_limit_u32));
                 continue;
             }
             let may_overlap_dirty =
@@ -2883,7 +2885,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                     bus,
                 )
             {
-                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len, bind_limit_u32));
                 continue;
             }
             if !may_overlap_dirty
@@ -2891,7 +2893,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 && let Some((cid, rel_off, _)) =
                     geom_cache.try_get_vb_memo(b, stream_va, len, epochs, false, bus)
             {
-                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len, bind_limit_u32));
                 continue;
             }
             if let Some((cid, rel_off, _, _)) = geom_cache.try_get_resident_with_align(
@@ -2905,7 +2907,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 None,
                 bus,
             )? {
-                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len, bind_limit_u32));
                 continue;
             }
             if elements == u64::MAX
@@ -2914,7 +2916,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 && let Some(cid) =
                     geom_cache.promote_bounded_immediate(stream_va, len, epochs, bus)?
             {
-                resident_vbs.push((stream_layout.binding, cid, 0, len));
+                resident_vbs.push((stream_layout.binding, cid, 0, len, bind_limit_u32));
                 continue;
             }
         }
@@ -2922,7 +2924,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
         if allow_resident {
             match geom_cache.observe_inline(stream.gpu_va.get(), data, None, bus) {
                 Ok(cid) => {
-                    resident_vbs.push((stream_layout.binding, cid, 0, len));
+                    resident_vbs.push((stream_layout.binding, cid, 0, len, bind_limit_u32));
                 }
                 Err(inline_data) => {
                     vertex_buffers.push((stream_layout.binding, inline_data));

@@ -2966,6 +2966,8 @@ pub(super) fn prepare_descriptors(
             }
             let safe_ends = *safe_end_abs;
             let mut ring_buf_cur = ring_buf;
+            let mut cur_ring_head = ring_head;
+            let mut cur_static_head = static_head;
             let mut min_dyn_reuse = u64::MAX;
             let mut min_static_reuse = u64::MAX;
             let mut order_ok = true;
@@ -3011,10 +3013,6 @@ pub(super) fn prepare_descriptors(
                                 let l0_slot = &prep_scratch.fast_set0_l0[l0_idx];
                                 l0_slot.cbuf_ids[binding_idx] == cbuf_id
                                     && l0_slot.cbuf_lens[binding_idx] as usize == data_len
-                                    && l0_slot.is_within_reuse_windows(
-                                        ring.head_abs(),
-                                        ring.static_head_abs(),
-                                    )
                             }
                         {
                             let l0_slot = &prep_scratch.fast_set0_l0[l0_idx];
@@ -3028,8 +3026,8 @@ pub(super) fn prepare_descriptors(
                                 binding_idx,
                                 cbuf_id,
                                 ulen,
-                                ring.head_abs(),
-                                ring.static_head_abs(),
+                                cur_ring_head,
+                                cur_static_head,
                             ) {
                                 Ok((off, pos_abs)) => {
                                     fold_ubo_reuse(pos_abs, &mut min_dyn_reuse, &mut min_static_reuse);
@@ -3055,6 +3053,15 @@ pub(super) fn prepare_descriptors(
                                         safe_ends,
                                         host_flags,
                                     )?;
+                                    cur_ring_head = ring.head_abs();
+                                    cur_static_head = ring.static_head_abs();
+                                    if l0_partial_ok {
+                                        l0_partial_ok = prep_scratch.fast_set0_l0[l0_idx]
+                                            .is_within_reuse_windows(
+                                                cur_ring_head,
+                                                cur_static_head,
+                                            );
+                                    }
                                     off
                                 }
                             }
@@ -3082,6 +3089,12 @@ pub(super) fn prepare_descriptors(
                                 safe_ends,
                                 host_flags,
                             )?;
+                            cur_ring_head = ring.head_abs();
+                            cur_static_head = ring.static_head_abs();
+                            if l0_partial_ok {
+                                l0_partial_ok = prep_scratch.fast_set0_l0[l0_idx]
+                                    .is_within_reuse_windows(cur_ring_head, cur_static_head);
+                            }
                             off
                         };
                         push_dynamic_offset(
@@ -3120,10 +3133,6 @@ pub(super) fn prepare_descriptors(
                                 let l0_slot = &prep_scratch.fast_set0_l0[l0_idx];
                                 l0_slot.cbuf_ids[binding_idx] == cbuf_id
                                     && l0_slot.cbuf_lens[binding_idx] as usize == data_len
-                                    && l0_slot.is_within_reuse_windows(
-                                        ring.head_abs(),
-                                        ring.static_head_abs(),
-                                    )
                             }
                         {
                             let l0_slot = &prep_scratch.fast_set0_l0[l0_idx];
@@ -3137,8 +3146,8 @@ pub(super) fn prepare_descriptors(
                                 binding_idx,
                                 cbuf_id,
                                 ulen,
-                                ring.head_abs(),
-                                ring.static_head_abs(),
+                                cur_ring_head,
+                                cur_static_head,
                             ) {
                                 Ok((off, pos_abs)) => {
                                     fold_ubo_reuse(pos_abs, &mut min_dyn_reuse, &mut min_static_reuse);
@@ -3164,6 +3173,15 @@ pub(super) fn prepare_descriptors(
                                         safe_ends,
                                         host_flags,
                                     )?;
+                                    cur_ring_head = ring.head_abs();
+                                    cur_static_head = ring.static_head_abs();
+                                    if l0_partial_ok {
+                                        l0_partial_ok = prep_scratch.fast_set0_l0[l0_idx]
+                                            .is_within_reuse_windows(
+                                                cur_ring_head,
+                                                cur_static_head,
+                                            );
+                                    }
                                     off
                                 }
                             }
@@ -3191,6 +3209,12 @@ pub(super) fn prepare_descriptors(
                                 safe_ends,
                                 host_flags,
                             )?;
+                            cur_ring_head = ring.head_abs();
+                            cur_static_head = ring.static_head_abs();
+                            if l0_partial_ok {
+                                l0_partial_ok = prep_scratch.fast_set0_l0[l0_idx]
+                                    .is_within_reuse_windows(cur_ring_head, cur_static_head);
+                            }
                             off
                         };
                         push_dynamic_offset(

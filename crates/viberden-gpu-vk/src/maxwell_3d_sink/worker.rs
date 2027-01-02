@@ -975,7 +975,7 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) topology: Maxwell3dTopology,
     pub(super) vertex_layout: Maxwell3dVertexLayout,
     pub(super) vertex_buffers: Vec<(u32, Vec<u8>)>,
-    pub(super) resident_vbs: Vec<(u32, u64, u64, u64)>,
+    pub(super) resident_vbs: Vec<(u32, u64, u64, u64, u32)>,
     pub(super) resident_ib: Option<(u64, u64, u64)>,
     pub(super) cached_max_index: MaxIndexScan,
     pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
@@ -1533,7 +1533,7 @@ pub(super) fn map_worker_storage_images(
 }
 
 pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 1024;
-pub(super) const DRAW_REQ_BATCH_XFER: usize = 64;
+pub(super) const DRAW_REQ_BATCH_XFER: usize = 128;
 pub(super) const MAX_RECYCLED_COMPUTE_REQS: usize = 128;
 pub(super) const COMPUTE_REQ_BATCH_XFER: usize = 16;
 pub(super) const MAX_RECYCLED_CBUF_ARCS: usize = 512;
@@ -2091,7 +2091,7 @@ fn record_draw_buffer_uses(
             blocked_cids.push(cid);
         }
     };
-    for &(_, cid, off, size) in &req.resident_vbs {
+    for &(_, cid, off, size, _) in &req.resident_vbs {
         if cid != 0 && size > 0 {
             read_ranges.push((cid, off, off.saturating_add(size)));
         }

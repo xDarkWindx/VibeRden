@@ -1614,7 +1614,7 @@ impl Maxwell3dVkSession {
             let mut vb_ib_bytes = 0u64;
             if !req.desc.vertex_layout.attributes.is_empty() {
                 for (stream_idx, stream) in req.desc.vertex_layout.streams.iter().enumerate() {
-                    if let Some(&(_, cid, off, sz)) = req
+                    if let Some(&(_, cid, off, sz, bind_limit)) = req
                         .resident_vbs
                         .get(stream_idx)
                         .filter(|&&(b, ..)| b == stream.binding)
@@ -1623,8 +1623,9 @@ impl Maxwell3dVkSession {
                                 .iter()
                                 .find(|&&(b, ..)| b == stream.binding)
                         })
-                        && let Some((buf, b_off, b_sz)) =
-                            self.resident_ssbos.resident_geom_buffer(cid, off, sz)
+                        && let Some((buf, b_off, b_sz)) = self
+                            .resident_ssbos
+                            .resident_geom_buffer_for_bind(cid, off, sz, bind_limit)
                     {
                         if is_shared_geometry(cid) {
                             scratch.read_buffers.push(cid);

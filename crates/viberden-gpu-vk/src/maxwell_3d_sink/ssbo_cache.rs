@@ -839,9 +839,9 @@ impl SsboHotPage {
     }
 }
 
-const HOT_DIFF_STACK_CAP: usize = 32;
+const HOT_DIFF_STACK_CAP: usize = 64;
 
-/// Stack-backed batch of up to 32 [`HotPageDiffItem`]s that spills to a `Vec` only for larger
+/// Stack-backed batch of up to 64 [`HotPageDiffItem`]s that spills to a `Vec` only for larger
 /// refreshes, avoiding per-call heap allocation on selective same-submit hot-page checks.
 struct HotDiffBatch<'a> {
     stack: [HotPageDiffItem<'a>; HOT_DIFF_STACK_CAP],
@@ -2597,14 +2597,18 @@ impl SsboContentCache {
 
     #[inline]
     fn hot_page_demote_clean_submits(&self) -> u16 {
-        if self.dirty_ssbos.frame_seq() == 0 {
+        Self::hot_page_demote_clean_submits_for(&self.dirty_ssbos)
+    }
+
+    #[inline]
+    fn hot_page_demote_clean_submits_for(dirty_ssbos: &DirtySsboIndex) -> u16 {
+        if dirty_ssbos.frame_seq() == 0 {
             return SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS;
         }
         // Hold hot pages for ~60 frames (~2s at 30 FPS / ~1s at 60 FPS), cooling loading/menu
         // pages 5x faster than the old 300-frame hold without thrashing periodic ~10-30 frame
         // dynamic pages.
-        let target = self
-            .dirty_ssbos
+        let target = dirty_ssbos
             .observed_submits_per_frame()
             .saturating_mul(60)
             .clamp(u64::from(SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS), 8_192);
@@ -4532,6 +4536,7 @@ impl SsboContentCache {
                 // windows whose selected hot pages are either disjoint from or 100% covered by
                 // this entry's own GPU writes.
                 let must_recheck_all_asked = !hot_clean || is_new_submit;
+                let demote_clean_submits = Self::hot_page_demote_clean_submits_for(&self.dirty_ssbos);
                 let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
                 let mut idxs = [0usize; HOT_DIFF_STACK_CAP];
                 let mut hp_spans = [(0u64, 0u64); HOT_DIFF_STACK_CAP];
@@ -4562,6 +4567,10 @@ impl SsboContentCache {
                     }
                     if !must_recheck_all_asked && hp.checked_submit_seq == cur_submit_seq {
                         continue;
+                    }
+                    if is_new_submit && hp.clean_submits >= demote_clean_submits {
+                        bail_cause = Some(4);
+                        break;
                     }
                     if hp.len == 0 || hp.len > 4096 {
                         bail_cause = Some(2);
@@ -4703,6 +4712,12 @@ impl SsboContentCache {
                                     if was_behind[k] {
                                         any_changed = true;
                                         entry.hot_pages[diff_idxs[k]].clean_submits = 0;
+                                    } else if is_new_submit {
+                                        let hp = &mut entry.hot_pages[diff_idxs[k]];
+                                        if hp.last_clean_submit_seq != cur_submit_seq {
+                                            hp.last_clean_submit_seq = cur_submit_seq;
+                                            hp.clean_submits = hp.clean_submits.saturating_add(1);
+                                        }
                                     }
                                     if subpage_owed[k] {
                                         if let Some(st) = entry.hot_page_stamps.get_mut(diff_idxs[k])
@@ -7446,6 +7461,8 @@ impl SsboContentCache {
                         let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
                         let _t_hot = NsTimer::start(timing_on, &SSBO_P_HOT_NS);
                         let cur_submit_seq = self.submit_seq;
+                        let demote_clean_submits =
+                            Self::hot_page_demote_clean_submits_for(&self.dirty_ssbos);
                         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
                         let mut idxs = [0usize; HOT_DIFF_STACK_CAP];
                         let mut n = 0usize;
@@ -7457,6 +7474,10 @@ impl SsboContentCache {
                             };
                             if !is_new_submit_inline && hp.checked_submit_seq == cur_submit_seq {
                                 continue;
+                            }
+                            if is_new_submit_inline && hp.clean_submits >= demote_clean_submits {
+                                can_inline = false;
+                                break;
                             }
                             if hp.len == 0
                                 || hp.len > 4096
@@ -7566,6 +7587,14 @@ impl SsboContentCache {
                                     for k in 0..n {
                                         match outcomes[k] {
                                             HotPageDiffOutcome::Unchanged => {
+                                                if is_new_submit_inline {
+                                                    let hp = &mut entry.hot_pages[idxs[k]];
+                                                    if hp.last_clean_submit_seq != cur_submit_seq {
+                                                        hp.last_clean_submit_seq = cur_submit_seq;
+                                                        hp.clean_submits =
+                                                            hp.clean_submits.saturating_add(1);
+                                                    }
+                                                }
                                                 entry.mark_hot_page_checked(
                                                     idxs[k],
                                                     cur_submit_seq,

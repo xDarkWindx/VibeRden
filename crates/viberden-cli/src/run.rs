@@ -2771,10 +2771,11 @@ struct CliBusScratch {
     ca_clean_epoch: (u32, u64),
     ca_clean_gen: u32,
     ca_verified: Box<[(u64, u64, u64, u32, u32); 1024]>,
-    /// 512-slot (8 KiB) L1 direct-mapped 4 KiB physical page table of `(phys_page, ca_not_owed_gen)`
+    /// 1024-slot (16 KiB) L1 direct-mapped 4 KiB physical page table of `(phys_page, ca_not_owed_gen)`
     /// verified disjoint from both dirty surfaces and non-report dirty SSBOs so fresh dynamic
-    /// `FoundConstants` IDs hitting already-verified constant-buffer pages stay in the O(1) fast loop.
-    ca_phys_not_owed: Box<[(u64, u32); 512]>,
+    /// `FoundConstants` IDs hitting already-verified constant-buffer pages (up to 64 KiB) stay in
+    /// the O(1) fast loop.
+    ca_phys_not_owed: Box<[(u64, u32); 1024]>,
     /// Local batch accumulator for `record_gpu_cond_cpu_fast` (flushed every 64 hits and on `Drop`).
     local_cond_cpu_fast: u32,
     /// Persistent 256-slot direct-mapped 4 KiB VA->PA + clean-epoch page cache for
@@ -2883,7 +2884,7 @@ impl Default for CliBusScratch {
             ca_clean_epoch: (0, u64::MAX),
             ca_clean_gen: 1,
             ca_verified: Box::new([(0, 0, 0, 0, 0); 1024]),
-            ca_phys_not_owed: Box::new([(0, 0); 512]),
+            ca_phys_not_owed: Box::new([(0, 0); 1024]),
             local_cond_cpu_fast: 0,
             front_page_tlb: Box::new([(0, 0, 0, u64::MAX, u64::MAX, u64::MAX, u64::MAX); 256]),
             report_clean_page_tlb: Box::new(
@@ -4586,46 +4587,38 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 &mut fallback_scratch
             }
         };
-        for i in 0..items.len() {
-            if let Some(next) = items.get(i.saturating_add(2))
-                && matches!(
-                    next.outcome,
+        primary.diff_physical_into_shadow_packed_batch(
+            items,
+            scratch,
+            out_data,
+            |item| {
+                matches!(
+                    item.outcome,
                     viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
                 )
-                && !next.shadow.is_empty()
-            {
-                primary.prefetch_physical_and_shadow(GuestPAddr::new(next.phys_addr), next.shadow);
-            }
-            let Some(item) = items.get_mut(i) else {
-                break;
-            };
-            if !matches!(
-                item.outcome,
-                viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
-            ) {
-                continue;
-            }
-            if item.shadow.is_empty() {
-                item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Unchanged;
-                continue;
-            }
-            item.outcome = match primary.diff_physical_into_shadow_packed(
-                GuestPAddr::new(item.phys_addr),
-                item.shadow,
-                scratch,
-                out_data,
-            ) {
-                Ok(None) => viberden_gpu_core::maxwell::HotPageDiffOutcome::Unchanged,
-                Ok(Some((rel_off, data_off, data_len))) => {
-                    viberden_gpu_core::maxwell::HotPageDiffOutcome::Changed {
-                        rel_off,
-                        data_off,
-                        data_len,
+                .then_some((GuestPAddr::new(item.phys_addr), &*item.shadow))
+            },
+            |item| {
+                matches!(
+                    item.outcome,
+                    viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+                )
+                .then_some((GuestPAddr::new(item.phys_addr), &mut *item.shadow))
+            },
+            |item, res| {
+                item.outcome = match res {
+                    Ok(None) => viberden_gpu_core::maxwell::HotPageDiffOutcome::Unchanged,
+                    Ok(Some((rel_off, data_off, data_len))) => {
+                        viberden_gpu_core::maxwell::HotPageDiffOutcome::Changed {
+                            rel_off,
+                            data_off,
+                            data_len,
+                        }
                     }
-                }
-                Err(_) => viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped,
-            };
-        }
+                    Err(_) => viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped,
+                };
+            },
+        );
         true
     }
 
@@ -13229,6 +13222,22 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     fast_clean_mask |= 1_u32 << i;
                     continue;
                 };
+                if i > 0
+                    && let Some(prev_arc) = found[i - 1].as_ref()
+                    && Arc::ptr_eq(f_arc, prev_arc)
+                {
+                    let prev_bit = 1_u32 << (i - 1);
+                    if (fast_clean_mask & prev_bit) != 0 {
+                        out[i] = out[i - 1];
+                        fast_clean_mask |= 1_u32 << i;
+                    } else if (fast_not_owed_mask & prev_bit) != 0 {
+                        fast_not_owed_mask |= 1_u32 << i;
+                        all_done = false;
+                    } else {
+                        all_done = false;
+                    }
+                    continue;
+                }
                 let f = f_arc.as_ref();
                 let id = f.id;
                 let end_pa = f.phys.saturating_add(u64::from(f.read));
@@ -13284,12 +13293,12 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         let p0 = f.phys >> 12;
                         let p1 = end_pa.saturating_sub(1) >> 12;
                         if p0 == p1 {
-                            s.ca_phys_not_owed[(p0 as usize) & 511] == (p0, ca_not_owed_gen)
-                        } else if p1.saturating_sub(p0) <= 3 {
+                            s.ca_phys_not_owed[(p0 as usize) & 1023] == (p0, ca_not_owed_gen)
+                        } else if p1.saturating_sub(p0) <= 15 {
                             let mut ok = true;
                             let mut pg = p0;
                             while pg <= p1 {
-                                if s.ca_phys_not_owed[(pg as usize) & 511] != (pg, ca_not_owed_gen)
+                                if s.ca_phys_not_owed[(pg as usize) & 1023] != (pg, ca_not_owed_gen)
                                 {
                                     ok = false;
                                     break;
@@ -13444,7 +13453,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         {
                             let p0 = phys >> 12;
                             let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
-                            if p1.saturating_sub(p0) <= 3 {
+                            if p1.saturating_sub(p0) <= 15 {
                                 let mut all_clean = true;
                                 let mut pg = p0;
                                 while pg <= p1 {
@@ -13522,7 +13531,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 }
                 let p0 = r_pa >> 12;
                 let p1 = r_pa.saturating_add(r_len.saturating_sub(1)) >> 12;
-                if p1.saturating_sub(p0) <= 3 {
+                if p1.saturating_sub(p0) <= 15 {
                     let mut pg = p0;
                     while pg <= p1 {
                         s.cbuf_not_owed_pages[(pg as usize) & 1023] = (pg, not_owed_gen);
@@ -13552,7 +13561,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 }
                 let p0 = phys >> 12;
                 let p1 = phys.saturating_add(u64::from(read).saturating_sub(1)) >> 12;
-                if p1.saturating_sub(p0) > 3 {
+                if p1.saturating_sub(p0) > 15 {
                     continue;
                 }
                 let pg_lo = p0 << 12;
@@ -13567,7 +13576,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 if whole_page_ssbo_clear {
                     let mut pg = p0;
                     while pg <= p1 {
-                        s.ca_phys_not_owed[(pg as usize) & 511] = (pg, ca_not_owed_gen);
+                        s.ca_phys_not_owed[(pg as usize) & 1023] = (pg, ca_not_owed_gen);
                         pg = pg.saturating_add(1);
                     }
                 }

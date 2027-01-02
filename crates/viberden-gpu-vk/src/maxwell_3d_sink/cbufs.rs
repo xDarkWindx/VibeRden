@@ -4435,9 +4435,12 @@ fn fetch_stage_cbufs_cached(
         let is_cpu_read = 1u32
             .checked_shl(cbuf.binding)
             .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
-        let is_prestage_blocked = 1u32
-            .checked_shl(cbuf.binding)
-            .is_none_or(|bit| (prestage_blocked_cbuf_mask & bit) != 0);
+        // Only a draw that stays on the GPU can name a place in the ring. The exact path sends the
+        // bytes of all its constants.
+        let is_prestage_blocked = resident_ubo_ctx.is_none()
+            || 1u32
+                .checked_shl(cbuf.binding)
+                .is_none_or(|bit| (prestage_blocked_cbuf_mask & bit) != 0);
         let mut expected = None;
         if let Some(given) = given.as_deref_mut() {
             let bound = bound.map(|bound| (bound.address.get(), bound.size));
@@ -5205,6 +5208,81 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    /// Ocarina of Time draws each slice of a volume off the GPU, with another constant each time.
+    /// The exact path got an empty one once it came by way of the ring, and the game stood still.
+    #[test]
+    fn a_draw_off_the_gpu_gets_the_bytes_of_constants_that_stream() {
+        use crate::maxwell_3d_sink::racing_bus::{RacingBus, VA};
+        use crate::upload_arena::{SharedDirectUboRing, UBO_RING_TOTAL_BYTES};
+        let mut memory = vec![0_u8; usize::try_from(UBO_RING_TOTAL_BYTES).unwrap()];
+        let ring = Arc::new(SharedDirectUboRing::new_back());
+        let base = std::ptr::NonNull::new(memory.as_mut_ptr()).unwrap();
+        ring.publish(base, 256, 0x1_0000);
+        let mut cache = CbufReadCache {
+            back_ubo_ring: Some(Arc::clone(&ring)),
+            ..CbufReadCache::default()
+        };
+        let mut bus = RacingBus::new(0);
+        bus.refuse_watches();
+        let binding = CbufBinding {
+            binding: 3,
+            descriptor_binding: 3,
+            max_byte_offset: 28,
+        };
+        let mut bound = [None; 18];
+        bound[3] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(VA),
+            size: 32,
+        });
+        let (mut ssbos, surfaces) = (SsboContentCache::default(), DirtySurfaceIndex::default());
+        let mut fetch = |cache: &mut CbufReadCache, bus: &mut RacingBus, is_on_gpu: bool| {
+            let (mut out, mut ids, mut ubos) = (Vec::new(), Vec::new(), Vec::new());
+            fetch_stage_cbufs_cached(
+                BIND_GROUP_STAGE_FRAGMENT,
+                None,
+                ShaderStage::Fragment,
+                std::slice::from_ref(&binding),
+                0,
+                0,
+                0,
+                &bound,
+                None,
+                &mut None,
+                bus,
+                cache,
+                is_on_gpu.then_some((&mut ssbos, &surfaces, &mut ubos)),
+                &mut out,
+                &mut ids,
+                None,
+            )
+            .unwrap();
+            let [(ShaderStage::Fragment, 3, data)] = &out[..] else {
+                panic!("one constant buffer");
+            };
+            data.clone()
+        };
+        let mut is_streaming = false;
+        for value in 1..10_u8 {
+            cache.on_submit_boundary();
+            bus.write(0, value);
+            is_streaming = fetch(&mut cache, &mut bus, true).as_pre_staged().is_some();
+            // In the same submission, and in the next one with another value.
+            let same = fetch(&mut cache, &mut bus, false);
+            assert_eq!(same.as_slice(), &bus.ram()[..32]);
+            cache.on_submit_boundary();
+            bus.write(0, value | 0x80);
+            let next = fetch(&mut cache, &mut bus, false);
+            assert_eq!(next.as_slice(), &bus.ram()[..32]);
+        }
+        assert!(is_streaming, "a draw on the GPU takes them from the ring");
+        ring.revoke();
+    }
 }
 
 #[cfg(test)]

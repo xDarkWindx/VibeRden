@@ -908,7 +908,40 @@ impl VkMaxwell3dLandHandle {
             if bytes.is_empty() {
                 return false;
             }
-            if self.dirty_surfaces.overlaps(&[(pa, bytes.len() as u64)]) {
+            if self.dirty_surfaces.count() > 0
+                && self.dirty_surfaces.overlaps(&[(pa, bytes.len() as u64)])
+            {
+                self.dirty_ssbos
+                    .overlay_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            return self.dirty_ssbos.try_record_overlays(writes);
+        }
+        if self.dirty_surfaces.count() == 0 {
+            if writes.iter().all(|&(_, bytes)| bytes.is_empty()) {
+                return false;
+            }
+            return self.dirty_ssbos.try_record_overlays(writes);
+        }
+        let mut stack_ranges = [(0u64, 0u64); 8];
+        if writes.len() <= stack_ranges.len() {
+            let mut n = 0usize;
+            for &(pa, bytes) in writes {
+                if !bytes.is_empty()
+                    && let Some(slot) = stack_ranges.get_mut(n)
+                {
+                    *slot = (pa, bytes.len() as u64);
+                    n = n.saturating_add(1);
+                }
+            }
+            let Some(ranges) = stack_ranges.get(..n) else {
+                return false;
+            };
+            if ranges.is_empty() {
+                return false;
+            }
+            if self.dirty_surfaces.overlaps(ranges) {
                 self.dirty_ssbos
                     .overlay_fallbacks
                     .fetch_add(1, Ordering::Relaxed);

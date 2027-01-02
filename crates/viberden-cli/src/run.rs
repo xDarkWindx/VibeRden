@@ -274,7 +274,7 @@ type PullerDrainCallback = dyn Fn() + Send + Sync;
 #[derive(Clone, Default)]
 pub(crate) struct DynamicGpuProducerLander {
     callback: Arc<Mutex<Option<Arc<ProducerLandCallback>>>>,
-    land_path: Arc<Mutex<Option<LandPath>>>,
+    land_path: Arc<RwLock<Option<LandPath>>>,
     puller_drain: Arc<Mutex<Option<Arc<PullerDrainCallback>>>>,
     unmap_drain: Arc<Mutex<Option<Arc<PullerDrainCallback>>>>,
     failures: Arc<Mutex<LandFailures>>,
@@ -298,7 +298,7 @@ struct LandFailures {
 impl std::fmt::Debug for DynamicGpuProducerLander {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let attached = self.callback.lock().is_ok_and(|g| g.is_some());
-        let has_land_path = self.land_path.lock().is_ok_and(|g| g.is_some());
+        let has_land_path = self.land_path.read().is_ok_and(|g| g.is_some());
         f.debug_struct("DynamicGpuProducerLander")
             .field("attached", &attached)
             .field("land_path", &has_land_path)
@@ -844,7 +844,7 @@ impl DynamicGpuProducerLander {
                 Ok(LandOutcome::Landed)
             }));
         }
-        if let Ok(mut guard) = self.land_path.lock() {
+        if let Ok(mut guard) = self.land_path.write() {
             *guard = Some(LandPath {
                 handle,
                 gate: Arc::clone(gate),
@@ -890,7 +890,7 @@ impl DynamicGpuProducerLander {
         if let Ok(mut guard) = self.callback.lock() {
             *guard = None;
         }
-        if let Ok(mut guard) = self.land_path.lock() {
+        if let Ok(mut guard) = self.land_path.write() {
             *guard = None;
         }
         if let Ok(mut guard) = self.puller_drain.lock() {
@@ -902,7 +902,7 @@ impl DynamicGpuProducerLander {
     }
 
     fn land_path(&self) -> Option<LandPath> {
-        self.land_path.lock().ok().and_then(|guard| guard.clone())
+        self.land_path.read().ok().and_then(|guard| guard.clone())
     }
 
     fn land_handle(&self) -> Option<VkMaxwell3dLandHandle> {
@@ -1022,7 +1022,12 @@ impl ProducerLander for DynamicGpuProducerLander {
     }
 
     fn keep_producers_away(&self) -> Option<Box<dyn Send>> {
-        let LandPath { gate, .. } = self.land_path()?;
+        let gate = self
+            .land_path
+            .read()
+            .ok()?
+            .as_ref()
+            .map(|path| Arc::clone(&path.gate))?;
         Some(Box::new(gate.keep_commands_away()))
     }
 
@@ -1030,12 +1035,11 @@ impl ProducerLander for DynamicGpuProducerLander {
         &self,
         writes: &[(GuestPAddr, &[u8])],
     ) -> Result<bool, CoherenceFaultKind> {
-        let path = self
+        let guard = self
             .land_path
-            .lock()
-            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?
-            .clone();
-        let Some(LandPath { handle, .. }) = path else {
+            .read()
+            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+        let Some(LandPath { handle, .. }) = guard.as_ref() else {
             return Ok(false);
         };
         let mut raw = [(0u64, &[][..]); 8];
@@ -1056,12 +1060,11 @@ impl ProducerLander for DynamicGpuProducerLander {
         &self,
         ranges: &[(GuestPAddr, ByteLen)],
     ) -> Result<bool, CoherenceFaultKind> {
-        let path = self
+        let guard = self
             .land_path
-            .lock()
-            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?
-            .clone();
-        let Some(LandPath { handle, .. }) = path else {
+            .read()
+            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+        let Some(LandPath { handle, .. }) = guard.as_ref() else {
             return Ok(false);
         };
         let mut raw = [(0u64, 0u64); 8];
@@ -1079,8 +1082,10 @@ impl ProducerLander for DynamicGpuProducerLander {
     }
 
     fn has_copies(&self) -> bool {
-        self.land_handle()
-            .is_some_and(|handle| handle.has_cpu_copies())
+        self.land_path
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.as_ref().is_some_and(|p| p.handle.has_cpu_copies()))
     }
 
     fn read_copy(
@@ -1090,11 +1095,13 @@ impl ProducerLander for DynamicGpuProducerLander {
         paddr: GuestPAddr,
         dst: &mut [u8],
     ) -> bool {
-        image_id_of_owner(owner)
-            .zip(self.land_handle())
-            .is_some_and(|(image_id, handle)| {
-                handle.read_cpu_copy(image_id, written, paddr.get(), dst)
+        image_id_of_owner(owner).is_some_and(|image_id| {
+            self.land_path.read().ok().is_some_and(|guard| {
+                guard
+                    .as_ref()
+                    .is_some_and(|p| p.handle.read_cpu_copy(image_id, written, paddr.get(), dst))
             })
+        })
     }
 
     fn wait_for_copy(&self, owner: ProducerOwner, written: WorkSeq) -> bool {

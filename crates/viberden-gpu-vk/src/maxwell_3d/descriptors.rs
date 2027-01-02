@@ -3440,6 +3440,8 @@ pub(super) fn prepare_descriptors(
                                       cbuf_id: u64,
                                       upload_u64: u64,
                                       upload_usize: usize,
+                                      ubo_ring: &mut Option<(&mut UboRingBuffer, (u64, u64))>,
+                                      arena: &mut UploadArena,
                                       transient: &mut DrawTransient,
                                       all_ubos_persistent: &mut bool|
          -> Res<(vk::Buffer, u64)> {
@@ -3505,6 +3507,8 @@ pub(super) fn prepare_descriptors(
         };
         let mut resolve_cbuf_desc = |binding_idx: usize,
                                      spec: &CbufBindingSpec,
+                                     ubo_ring: &mut Option<(&mut UboRingBuffer, (u64, u64))>,
+                                     arena: &mut UploadArena,
                                      transient: &mut DrawTransient,
                                      resident_ssbos: &mut ResidentSsboBuffers,
                                      ubo_gpu_copies: &mut Option<
@@ -3534,19 +3538,31 @@ pub(super) fn prepare_descriptors(
                 }
                 if let Some(copies) = ubo_gpu_copies.as_deref_mut() {
                     *all_ubos_persistent = false;
-                    let dst = VkBufferEntry::create(
-                        ctx,
-                        upload_u64.max(16),
-                        BufUse::UNIFORM_BUFFER
-                            .bitor(BufUse::STORAGE_BUFFER)
-                            .bitor(BufUse::TRANSFER_DST),
-                        Mpf::DEVICE_LOCAL,
-                        true,
-                    )?;
-                    let dst_buf = dst.buffer;
-                    transient.owned_buffers.push(dst);
-                    copies.push((src_buf, buf_offset, dst_buf, 0, upload_u64));
-                    return Ok((dst_buf, 0, upload_u64));
+                    let copy_alloc_len = upload_u64.max(16);
+                    let reserved = ubo_ring
+                        .as_mut()
+                        .and_then(|(ring, safe_end_abs)| {
+                            ring.reserve_ubo_space(ctx, copy_alloc_len, cbuf_align, safe_end_abs.0)
+                        })
+                        .or_else(|| arena.reserve(ctx, copy_alloc_len, cbuf_align));
+                    let (dst_buf, dst_off) = if let Some((buf, off)) = reserved {
+                        (buf, off)
+                    } else {
+                        let dst = VkBufferEntry::create(
+                            ctx,
+                            copy_alloc_len,
+                            BufUse::UNIFORM_BUFFER
+                                .bitor(BufUse::STORAGE_BUFFER)
+                                .bitor(BufUse::TRANSFER_DST),
+                            Mpf::DEVICE_LOCAL,
+                            true,
+                        )?;
+                        let dst_buf = dst.buffer;
+                        transient.owned_buffers.push(dst);
+                        (dst_buf, 0)
+                    };
+                    copies.push((src_buf, buf_offset, dst_buf, dst_off, upload_u64));
+                    return Ok((dst_buf, dst_off, upload_u64));
                 }
             }
             let (data, cbuf_id) = if let Some(ref table) = provided_cbufs {
@@ -3578,6 +3594,8 @@ pub(super) fn prepare_descriptors(
                 eff_cbuf_id,
                 upload_u64,
                 upload_usize,
+                ubo_ring,
+                arena,
                 transient,
                 all_ubos_persistent,
             )?;
@@ -3612,6 +3630,8 @@ pub(super) fn prepare_descriptors(
                     cbuf_id,
                     upload_u64,
                     upload_usize,
+                    &mut ubo_ring,
+                    arena,
                     transient,
                     &mut all_ubos_persistent,
                 )?;
@@ -3638,6 +3658,8 @@ pub(super) fn prepare_descriptors(
                 let (buf, offset, upload_u64) = resolve_cbuf_desc(
                     binding_idx,
                     spec,
+                    &mut ubo_ring,
+                    arena,
                     transient,
                     resident_ssbos,
                     &mut ubo_gpu_copies,

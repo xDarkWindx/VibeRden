@@ -292,6 +292,44 @@ impl UboRingBuffer {
         Some((vk_buf, phys_off, aligned_abs))
     }
 
+    /// Reserves `len` aligned bytes inside the circular dynamic ring without copying from host
+    /// memory (used as GPU `vkCmdCopyBuffer` destination for unaligned resident SSBO-as-UBO views).
+    /// Marks `batch_min_ref_abs` so in-flight batch tracking protects the reserved range until the
+    /// GPU completes.
+    #[inline]
+    pub(crate) fn reserve_ubo_space(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        len: u64,
+        align: u64,
+        safe_end_abs: u64,
+    ) -> Option<(vk::Buffer, u64)> {
+        if len == 0 || len > UBO_RING_REUSE_WINDOW {
+            return None;
+        }
+        if self.buffer.is_none() {
+            self.ensure_buffer(ctx);
+        }
+        let buf = self.buffer.as_ref()?;
+        let mut aligned_abs = align_up_u64(self.head_abs, align)?;
+        let mut ring_off = aligned_abs & UBO_RING_MASK;
+        if ring_off.checked_add(len)? > UBO_RING_BYTES {
+            aligned_abs = aligned_abs
+                .checked_sub(ring_off)?
+                .checked_add(UBO_RING_BYTES)?;
+            ring_off = 0;
+        }
+        let end_abs = aligned_abs.checked_add(len)?;
+        if end_abs > safe_end_abs {
+            return None;
+        }
+        let phys_off = STATIC_UBO_SLAB_BYTES + ring_off;
+        let vk_buf = buf.buffer;
+        self.head_abs = end_abs;
+        self.note_reuse_dyn(aligned_abs);
+        Some((vk_buf, phys_off))
+    }
+
     /// Stages a promoted static UBO into the static circular slab if headroom permits.
     #[inline]
     pub(crate) fn stage_static_ubo(
@@ -398,6 +436,42 @@ impl UploadArena {
         piece.used = at.checked_add(len)?;
         let (buffer, room) = (piece.buffer.buffer, piece.room());
         // A large upload may leave less in its new piece than there is in the one before.
+        if self
+            .pieces
+            .get(self.current)
+            .is_none_or(|p| p.room() < room)
+        {
+            self.current = index;
+        }
+        Some((buffer, at))
+    }
+
+    /// Reserves `len` aligned bytes in the batch arena without writing from the host (used as a
+    /// GPU `vkCmdCopyBuffer` destination when the persistent UBO ring cannot reserve space).
+    pub(crate) fn reserve(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        len: u64,
+        align: u64,
+    ) -> Option<(vk::Buffer, u64)> {
+        let fits = |piece: &Piece| piece.place(len, align).is_some();
+        let index = if self.pieces.get(self.current).is_some_and(fits) {
+            self.current
+        } else if let Some(other) = self.pieces.iter().position(fits) {
+            other
+        } else {
+            let buffer = create_buffer(ctx, self.next_piece(len)?)?;
+            self.pieces.push(Piece {
+                buffer,
+                used: 0,
+                idle_batches: 0,
+            });
+            self.pieces.len().checked_sub(1)?
+        };
+        let piece = self.pieces.get_mut(index)?;
+        let at = piece.place(len, align)?;
+        piece.used = at.checked_add(len)?;
+        let (buffer, room) = (piece.buffer.buffer, piece.room());
         if self
             .pieces
             .get(self.current)

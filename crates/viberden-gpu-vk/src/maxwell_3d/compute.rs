@@ -2550,6 +2550,8 @@ impl Maxwell3dVkSession {
 
             // Assemble any multi-mip 2D / 6-face cubemap resident sampled textures GPU-to-GPU.
             if !cp_mip_chain_copies.is_empty() {
+                let ran_converted =
+                    super::copy_images::MipChainCopy::has_converted(cp_mip_chain_copies);
                 record_mip_chain_copies(
                     &mut self.resident_surfaces,
                     &mut self.pending_reads,
@@ -2557,11 +2559,13 @@ impl Maxwell3dVkSession {
                     cb,
                     &cp_mip_chain_copies,
                 )?;
-                self.bound_compute_pipeline = vk::Pipeline::null();
-                self.bound_compute_set0 = None;
-                self.bound_compute_heap_set =
-                    (vk::PipelineLayout::null(), vk::DescriptorSet::null());
-                self.bound_instance_id_offset = None;
+                if ran_converted {
+                    self.bound_compute_pipeline = vk::Pipeline::null();
+                    self.bound_compute_set0 = None;
+                    self.bound_compute_heap_set =
+                        (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+                    self.bound_instance_id_offset = None;
+                }
             }
 
             // Upload any newly-cached static read-only compute sampled textures.

@@ -137,7 +137,7 @@ enum MipChainCopySource {
     Surface(ResidentSurfaceKey),
     /// With the buffer that has the bytes of guest memory, if there are any.
     Converted(Arc<ConvertedLevel>, BytesRun, Option<vk::Buffer>),
-    Buffer(vk::Buffer),
+    Buffer(vk::Buffer, u64),
 }
 
 /// Whether a slot of the heap reads the copy, which has to stay as it is until another takes its
@@ -155,7 +155,7 @@ impl MipChainCopySource {
         let (one, parts) = match self {
             Self::Surface(key) => (Some(key), &[][..]),
             Self::Converted(level, ..) => (None, level.plan.sources.as_slice()),
-            Self::Buffer(_) => (None, &[][..]),
+            Self::Buffer(_, _) => (None, &[][..]),
         };
         one.into_iter().chain(parts.iter().map(|part| &part.key))
     }
@@ -164,6 +164,13 @@ impl MipChainCopySource {
 impl MipChainCopy {
     pub(super) fn surfaces(&self) -> impl Iterator<Item = &ResidentSurfaceKey> {
         self.source.surfaces()
+    }
+
+    #[inline]
+    pub(super) fn has_converted(copies: &[Self]) -> bool {
+        copies
+            .iter()
+            .any(|c| matches!(c.source, MipChainCopySource::Converted(..)))
     }
 }
 
@@ -518,10 +525,11 @@ impl Maxwell3dVkSession {
             let content = LevelContent::Guest(level.content_id);
             if !cached.holds(level.layer, level.mip, &content) {
                 let pixels = level.beside.convert(&level.pixels);
-                let buffer = upload_buffer(ctx, &pixels, transient)?;
+                let (buffer, offset) =
+                    upload_buffer_staged(ctx, &mut self.upload_arena, &pixels, transient)?;
                 self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
                 copies.push(MipChainCopy {
-                    source: MipChainCopySource::Buffer(buffer),
+                    source: MipChainCopySource::Buffer(buffer, offset),
                     image,
                     aspect: aspect_all,
                     copied: req.aspect,
@@ -536,6 +544,23 @@ impl Maxwell3dVkSession {
         }
         Ok((image, view))
     }
+}
+
+/// Stages `bytes` in `upload_arena` (zero `vkCreateBuffer`/`vkAllocateMemory` overhead),
+/// falling back to a transient `VkBufferEntry` only when the arena cannot fit the upload.
+fn upload_buffer_staged(
+    ctx: &VkHeadlessContext,
+    arena: &mut crate::upload_arena::UploadArena,
+    bytes: &[u8],
+    transient: &mut DrawTransient,
+) -> Res<(vk::Buffer, u64)> {
+    if !bytes.is_empty()
+        && let Some((buf, off)) = arena.stage(ctx, bytes, 16)
+    {
+        return Ok((buf, off));
+    }
+    let buf = upload_buffer(ctx, bytes, transient)?;
+    Ok((buf, 0))
 }
 
 /// A buffer with `bytes` to copy from, which goes with `transient`.
@@ -627,7 +652,7 @@ pub(super) fn record_mip_chain_copies(
                     prepare_source(entry);
                 }
             }
-            MipChainCopySource::Buffer(_) => {}
+            MipChainCopySource::Buffer(_, _) => {}
         }
         let sources: &[SourceImage] = if !heap_sources.is_empty() {
             &heap_sources
@@ -709,8 +734,9 @@ pub(super) fn record_mip_chain_copies(
                     );
                 }
             }
-            &MipChainCopySource::Buffer(buffer) => {
+            &MipChainCopySource::Buffer(buffer, offset) => {
                 let region = [vk::BufferImageCopy::default()
+                    .buffer_offset(offset)
                     .image_subresource(target)
                     .image_extent(extent)];
                 // SAFETY: `buffer` holds the texels of the level, tightly packed, and the level of

@@ -2211,6 +2211,7 @@ impl Maxwell3dVkSession {
                 );
             }
             if !mip_chain_copies.is_empty() {
+                let ran_converted = MipChainCopy::has_converted(mip_chain_copies);
                 record_mip_chain_copies(
                     &mut self.resident_surfaces,
                     &mut self.pending_reads,
@@ -2218,7 +2219,9 @@ impl Maxwell3dVkSession {
                     cb,
                     mip_chain_copies,
                 )?;
-                self.reset_bound_compute_state();
+                if ran_converted {
+                    self.reset_bound_compute_state();
+                }
             }
             for &(h, aspect_all) in direct_tex_transitions.iter() {
                 let entry = self

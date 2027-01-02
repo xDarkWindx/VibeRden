@@ -190,6 +190,7 @@ impl Maxwell3dVkSession {
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
 
+        let mut flushed_any = false;
         for pc in clears {
             let Some(entry) = self.resident_surfaces.get_mut_by_handle(pc.handle) else {
                 continue;
@@ -248,9 +249,7 @@ impl Maxwell3dVkSession {
                         dev.cmd_begin_rendering(cb, &info);
                         dev.cmd_end_rendering(cb);
                     }
-                    if self.use_general_resident_layout {
-                        cmd_post_render_pass_general_barrier(&dev, cb);
-                    }
+                    flushed_any = true;
                     DEFERRED_CLEARS_FLUSHED.fetch_add(1, Ordering::Relaxed);
                 }
                 PendingSurfaceClearKind::Zeta {
@@ -330,13 +329,14 @@ impl Maxwell3dVkSession {
                             dev.cmd_begin_rendering(cb, &info);
                             dev.cmd_end_rendering(cb);
                         }
-                        if self.use_general_resident_layout {
-                            cmd_post_render_pass_general_barrier(&dev, cb);
-                        }
+                        flushed_any = true;
                         DEFERRED_CLEARS_FLUSHED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
+        }
+        if flushed_any && self.use_general_resident_layout {
+            cmd_post_render_pass_general_barrier(&dev, cb);
         }
         Ok(())
     }

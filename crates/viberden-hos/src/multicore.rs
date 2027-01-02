@@ -40,6 +40,7 @@ use crate::preemption::pin_if_asked;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::scheduler::MAX_CORES;
+use crate::user_mutex::HANDLE_WAIT_MASK;
 use crate::runner::{
     GuestThreadCpuStat, IcacheDrain, LockBucketStats, MappingPublisher, MultiCoreLockStats,
     PendingSvcWriteback, RunReport, RunnerConfig, RunnerError, RunnerQuantumProgress, StopReason,
@@ -299,23 +300,127 @@ impl CoresInGuest {
 #[repr(align(64))]
 struct PaddedAtomicU64(AtomicU64);
 
+const SYNC_WAITER_BUCKETS: usize = 128;
+
+#[inline]
+const fn sync_waiter_bucket(addr: u64) -> usize {
+    (((addr >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 57) as usize
+}
+
+/// RAII guard keeping the high 32-bit `entering` count non-zero on a [`FastYieldState`] waiter
+/// bucket across a locked `WaitForAddress` / `WaitProcessWideKeyAtomic` slow path, ensuring a
+/// concurrent lock-free signaler can never observe `entering == 0 && waiting == 0` while a waiter
+/// is checking guest memory before blocking.
+struct SyncWaitEnterGuard<'a> {
+    bucket: &'a AtomicU64,
+}
+
+impl Drop for SyncWaitEnterGuard<'_> {
+    fn drop(&mut self) {
+        self.bucket.fetch_sub(1_u64 << 32, Ordering::Release);
+    }
+}
+
+/// Flushes per-core lock-free SVC hit counters into [`FastYieldState`] on every exit path of
+/// `run_core_worker` so `RunReport::svc_histogram` never loses counts on early returns.
+struct FastHitsFlushGuard<'a> {
+    fast_yield: &'a FastYieldState,
+    yield_hits: u64,
+    core_num_hits: u64,
+    wait_addr_hits: u64,
+    sig_addr_hits: u64,
+    arb_lock_hits: u64,
+    sig_condvar_hits: u64,
+}
+
+impl<'a> FastHitsFlushGuard<'a> {
+    const fn new(fast_yield: &'a FastYieldState) -> Self {
+        Self {
+            fast_yield,
+            yield_hits: 0,
+            core_num_hits: 0,
+            wait_addr_hits: 0,
+            sig_addr_hits: 0,
+            arb_lock_hits: 0,
+            sig_condvar_hits: 0,
+        }
+    }
+}
+
+impl Drop for FastHitsFlushGuard<'_> {
+    fn drop(&mut self) {
+        if self.yield_hits > 0 {
+            self.fast_yield
+                .fast_yield_hits
+                .fetch_add(self.yield_hits, Ordering::Relaxed);
+        }
+        if self.core_num_hits > 0 {
+            self.fast_yield
+                .fast_core_num_hits
+                .fetch_add(self.core_num_hits, Ordering::Relaxed);
+        }
+        if self.wait_addr_hits > 0 {
+            self.fast_yield
+                .fast_wait_addr_hits
+                .fetch_add(self.wait_addr_hits, Ordering::Relaxed);
+        }
+        if self.sig_addr_hits > 0 {
+            self.fast_yield
+                .fast_sig_addr_hits
+                .fetch_add(self.sig_addr_hits, Ordering::Relaxed);
+        }
+        if self.arb_lock_hits > 0 {
+            self.fast_yield
+                .fast_arb_lock_hits
+                .fetch_add(self.arb_lock_hits, Ordering::Relaxed);
+        }
+        if self.sig_condvar_hits > 0 {
+            self.fast_yield
+                .fast_sig_condvar_hits
+                .fetch_add(self.sig_condvar_hits, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Lock-free scheduler snapshot mirroring [`KernelScheduler::sched_gen`], per-core
-/// [`KernelScheduler::core_sched_gen`], timer deadlines, and slow-path gates (`park`, `stop_reason`,
-/// `fatal_error`, `snapshot_request`, `icache`, `loans`, `max_steps`) so repeated no-op
-/// `SleepThread(<=0)` and `GetCurrentProcessorNumber` SVCs bypass the global multi-core kernel
-/// mutex (`Vibeden` / `xFritchx` EXP98 `EDEN_FAST_YIELD`).
+/// [`KernelScheduler::core_sched_gen`], timer deadlines, ready-queue emptiness, hashed user-sync
+/// waiter presence buckets, and slow-path gates (`park`, `stop_reason`, `fatal_error`,
+/// `snapshot_request`, `icache`, `loans`, `max_steps`) so repeated no-op yields, processor-number
+/// queries, false-condition `WaitForAddress`/`ArbitrateLock`, and zero-waiter
+/// `SignalToAddress`/`SignalProcessWideKey` SVCs bypass the global multi-core kernel mutex.
 struct FastYieldState {
     sched_gen: AtomicU64,
     next_wake_tick: AtomicU64,
     slow_gate: AtomicBool,
+    ready_queue_empty: AtomicBool,
+    /// Bitmask of cores with `running_thread(core).is_some()`, used by idle short-sleep spinners
+    /// so cross-core mutex/arbiter SVCs on other cores do not spuriously wake the spinner into the
+    /// global kernel lock.
+    running_cores_mask: AtomicU64,
     /// Per-core cache-line-isolated generation counters for `SleepThread(0)` bypass so unrelated
     /// mutex/condvar/arbiter SVCs on other cores neither invalidate nor bounce this core's line.
     core_sched_gen: [PaddedAtomicU64; MAX_CORES as usize],
+    /// Packed `(entering: u32) << 32 | (waiting: u32)` waiter counts for `address_arbiter_waiters`.
+    arbiter_buckets: [AtomicU64; SYNC_WAITER_BUCKETS],
+    /// 128-bit bitmask of `arbiter_buckets` currently holding a non-zero `waiting` count
+    /// (mutated exclusively under `Mutex<SharedMultiCoreState>`).
+    arbiter_nonzero_mask: [AtomicU64; 2],
+    synced_arbiter_gen: AtomicU64,
+    /// Packed `(entering: u32) << 32 | (waiting: u32)` waiter counts for `condvar_waiters`.
+    condvar_buckets: [AtomicU64; SYNC_WAITER_BUCKETS],
+    /// 128-bit bitmask of `condvar_buckets` currently holding a non-zero `waiting` count
+    /// (mutated exclusively under `Mutex<SharedMultiCoreState>`).
+    condvar_nonzero_mask: [AtomicU64; 2],
+    synced_condvar_gen: AtomicU64,
     /// Single-spinner claim for sub-250 us guest timer deadlines (`u64::MAX` = unclaimed),
     /// ensuring at most one idle core (or the timer thread) spins for an imminent wakeup.
     short_sleep_spinner_tick: AtomicU64,
     fast_yield_hits: AtomicU64,
     fast_core_num_hits: AtomicU64,
+    fast_wait_addr_hits: AtomicU64,
+    fast_sig_addr_hits: AtomicU64,
+    fast_arb_lock_hits: AtomicU64,
+    fast_sig_condvar_hits: AtomicU64,
 }
 
 impl FastYieldState {
@@ -324,11 +429,66 @@ impl FastYieldState {
             sched_gen: AtomicU64::new(1),
             next_wake_tick: AtomicU64::new(u64::MAX),
             slow_gate: AtomicBool::new(true),
+            ready_queue_empty: AtomicBool::new(false),
+            running_cores_mask: AtomicU64::new(0),
             core_sched_gen: std::array::from_fn(|_| PaddedAtomicU64(AtomicU64::new(1))),
+            arbiter_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            arbiter_nonzero_mask: [AtomicU64::new(0), AtomicU64::new(0)],
+            synced_arbiter_gen: AtomicU64::new(u64::MAX),
+            condvar_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            condvar_nonzero_mask: [AtomicU64::new(0), AtomicU64::new(0)],
+            synced_condvar_gen: AtomicU64::new(u64::MAX),
             short_sleep_spinner_tick: AtomicU64::new(u64::MAX),
             fast_yield_hits: AtomicU64::new(0),
             fast_core_num_hits: AtomicU64::new(0),
+            fast_wait_addr_hits: AtomicU64::new(0),
+            fast_sig_addr_hits: AtomicU64::new(0),
+            fast_arb_lock_hits: AtomicU64::new(0),
+            fast_sig_condvar_hits: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn enter_arbiter_wait(&self, addr: u64) -> SyncWaitEnterGuard<'_> {
+        let bucket = &self.arbiter_buckets[sync_waiter_bucket(addr)];
+        bucket.fetch_add(1_u64 << 32, Ordering::SeqCst);
+        SyncWaitEnterGuard { bucket }
+    }
+
+    #[inline]
+    fn enter_condvar_wait(&self, addr: u64) -> SyncWaitEnterGuard<'_> {
+        let bucket = &self.condvar_buckets[sync_waiter_bucket(addr)];
+        bucket.fetch_add(1_u64 << 32, Ordering::SeqCst);
+        SyncWaitEnterGuard { bucket }
+    }
+
+    #[inline]
+    fn arbiter_bucket_empty(&self, addr: u64) -> bool {
+        self.arbiter_buckets[sync_waiter_bucket(addr)].load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    fn condvar_bucket_empty(&self, addr: u64) -> bool {
+        self.condvar_buckets[sync_waiter_bucket(addr)].load(Ordering::Acquire) == 0
+    }
+
+    /// Forces the next `sync_fast_sync_waiters` call to rebuild both waiter bucket tables
+    /// (e.g. after a save-state restore resets the skipped scheduler generation counters).
+    #[inline]
+    fn invalidate_sync_waiters(&self) {
+        self.arbiter_nonzero_mask[0].store(u64::MAX, Ordering::Relaxed);
+        self.arbiter_nonzero_mask[1].store(u64::MAX, Ordering::Relaxed);
+        self.condvar_nonzero_mask[0].store(u64::MAX, Ordering::Relaxed);
+        self.condvar_nonzero_mask[1].store(u64::MAX, Ordering::Relaxed);
+        self.synced_arbiter_gen.store(u64::MAX, Ordering::Release);
+        self.synced_condvar_gen.store(u64::MAX, Ordering::Release);
+    }
+
+    #[inline]
+    fn can_bypass_empty_yield(&self, now_tick: u64) -> bool {
+        !self.slow_gate.load(Ordering::Acquire)
+            && self.ready_queue_empty.load(Ordering::Acquire)
+            && now_tick < self.next_wake_tick.load(Ordering::Acquire)
     }
 
     /// Claims exclusive spinning responsibility for `wake_tick` if nobody else is spinning on an
@@ -653,6 +813,7 @@ where
         )));
     }
     st.park = false;
+    fast_yield.invalidate_sync_waiters();
     st.sync_fast_yield(fast_yield);
     st
 }
@@ -724,8 +885,12 @@ where
             || self.in_guest.any_pending_changes()
             || sched.has_active_loans();
         let count = usize::from(self.core_count).min(usize::from(MAX_CORES));
+        let mut running_mask = 0_u64;
         for c in 0..count {
             if let Ok(cid) = u8::try_from(c) {
+                if sched.running_thread(cid).is_some() {
+                    running_mask |= 1_u64 << c;
+                }
                 let cg = sched.core_sched_gen(cid);
                 if let Some(slot) = fast_yield.core_sched_gen.get(c)
                     && slot.0.load(Ordering::Relaxed) != cg
@@ -733,6 +898,11 @@ where
                     slot.0.store(cg, Ordering::Release);
                 }
             }
+        }
+        if fast_yield.running_cores_mask.load(Ordering::Relaxed) != running_mask {
+            fast_yield
+                .running_cores_mask
+                .store(running_mask, Ordering::Release);
         }
         let next_wake = sched.next_wake_tick_hint();
         if fast_yield.next_wake_tick.load(Ordering::Relaxed) != next_wake {
@@ -742,8 +912,83 @@ where
         if fast_yield.sched_gen.load(Ordering::Relaxed) != global_gen {
             fast_yield.sched_gen.store(global_gen, Ordering::Release);
         }
+        let rq_empty = sched.ready_queue_is_empty();
+        if fast_yield.ready_queue_empty.load(Ordering::Relaxed) != rq_empty {
+            fast_yield
+                .ready_queue_empty
+                .store(rq_empty, Ordering::Release);
+        }
+        self.sync_fast_sync_waiters(fast_yield);
         if fast_yield.slow_gate.load(Ordering::Relaxed) != slow {
             fast_yield.slow_gate.store(slow, Ordering::Release);
+        }
+    }
+
+    /// Publishes hashed `address_arbiter_waiters` and `condvar_waiters` counts into the low 32
+    /// bits of each [`FastYieldState`] bucket while preserving the high 32-bit `entering` count.
+    /// Must only be called while holding `Mutex<SharedMultiCoreState>`.
+    #[inline]
+    fn sync_fast_sync_waiters(&self, fast_yield: &FastYieldState) {
+        let sched = self.kernel.scheduler();
+        let arb_gen = sched.arbiter_waiters_gen();
+        if fast_yield.synced_arbiter_gen.load(Ordering::Relaxed) != arb_gen {
+            let mut counts = [0_u32; SYNC_WAITER_BUCKETS];
+            let new_mask = sched.fill_arbiter_bucket_counts(
+                self.kernel.objects(),
+                sync_waiter_bucket,
+                &mut counts,
+            );
+            for w in 0..2 {
+                let old_word = fast_yield.arbiter_nonzero_mask[w].load(Ordering::Relaxed);
+                let mut dirty = old_word | new_mask[w];
+                while dirty != 0 {
+                    let b = (w * 64) + (dirty.trailing_zeros() as usize);
+                    dirty &= dirty - 1;
+                    let slot = &fast_yield.arbiter_buckets[b];
+                    let cnt = u64::from(counts[b]);
+                    let cur = slot.load(Ordering::Relaxed);
+                    if (cur & 0xFFFF_FFFF) != cnt {
+                        let next = (cur & !0xFFFF_FFFF_u64) | cnt;
+                        slot.store(next, Ordering::Release);
+                    }
+                }
+                if old_word != new_mask[w] {
+                    fast_yield.arbiter_nonzero_mask[w].store(new_mask[w], Ordering::Relaxed);
+                }
+            }
+            fast_yield
+                .synced_arbiter_gen
+                .store(arb_gen, Ordering::Release);
+        }
+        let cv_gen = sched.condvar_waiters_gen();
+        if fast_yield.synced_condvar_gen.load(Ordering::Relaxed) != cv_gen {
+            let mut counts = [0_u32; SYNC_WAITER_BUCKETS];
+            let new_mask = sched.fill_condvar_bucket_counts(
+                self.kernel.objects(),
+                sync_waiter_bucket,
+                &mut counts,
+            );
+            for w in 0..2 {
+                let old_word = fast_yield.condvar_nonzero_mask[w].load(Ordering::Relaxed);
+                let mut dirty = old_word | new_mask[w];
+                while dirty != 0 {
+                    let b = (w * 64) + (dirty.trailing_zeros() as usize);
+                    dirty &= dirty - 1;
+                    let slot = &fast_yield.condvar_buckets[b];
+                    let cnt = u64::from(counts[b]);
+                    let cur = slot.load(Ordering::Relaxed);
+                    if (cur & 0xFFFF_FFFF) != cnt {
+                        let next = (cur & !0xFFFF_FFFF_u64) | cnt;
+                        slot.store(next, Ordering::Release);
+                    }
+                }
+                if old_word != new_mask[w] {
+                    fast_yield.condvar_nonzero_mask[w].store(new_mask[w], Ordering::Relaxed);
+                }
+            }
+            fast_yield
+                .synced_condvar_gen
+                .store(cv_gen, Ordering::Release);
         }
     }
 
@@ -1544,11 +1789,11 @@ where
                         && !st.in_guest.is_empty()
                         && fast_yield.try_claim_short_sleep(wake_tick)
                     {
-                        let wake_gen = st.kernel.scheduler().sched_gen();
+                        let spin_wake_hint = st.kernel.scheduler().next_wake_tick_hint();
                         st.sync_fast_yield(&fast_yield);
                         drop(st);
                         while clock.now_ticks() < wake_tick {
-                            if fast_yield.sched_gen.load(Ordering::Acquire) != wake_gen
+                            if fast_yield.next_wake_tick.load(Ordering::Acquire) != spin_wake_hint
                                 || fast_yield.slow_gate.load(Ordering::Acquire)
                             {
                                 break;
@@ -1606,6 +1851,34 @@ where
                 .entry(SvcId::GetCurrentProcessorNumber.as_u8())
                 .or_insert(0) += fcn_hits;
         }
+        let fwa_hits = fast_yield.fast_wait_addr_hits.load(Ordering::Relaxed);
+        if fwa_hits > 0 {
+            *report
+                .svc_histogram
+                .entry(SvcId::WaitForAddress.as_u8())
+                .or_insert(0) += fwa_hits;
+        }
+        let fsa_hits = fast_yield.fast_sig_addr_hits.load(Ordering::Relaxed);
+        if fsa_hits > 0 {
+            *report
+                .svc_histogram
+                .entry(SvcId::SignalToAddress.as_u8())
+                .or_insert(0) += fsa_hits;
+        }
+        let fal_hits = fast_yield.fast_arb_lock_hits.load(Ordering::Relaxed);
+        if fal_hits > 0 {
+            *report
+                .svc_histogram
+                .entry(SvcId::ArbitrateLock.as_u8())
+                .or_insert(0) += fal_hits;
+        }
+        let fsc_hits = fast_yield.fast_sig_condvar_hits.load(Ordering::Relaxed);
+        if fsc_hits > 0 {
+            *report
+                .svc_histogram
+                .entry(SvcId::SignalProcessWideKey.as_u8())
+                .or_insert(0) += fsc_hits;
+        }
         Ok(report)
     }
 }
@@ -1656,8 +1929,7 @@ fn run_core_worker<C, E, P, I, H>(
     // Per-core cache of last proven no-op `SleepThread(<=0)`:
     // `(thread, timeout_ns, global_sched_gen, core_sched_gen)`.
     let mut last_noop_yield: Option<(KernelObjectHandle, i64, u64, u64)> = None;
-    let mut local_fast_yield_hits: u64 = 0;
-    let mut local_fast_core_num_hits: u64 = 0;
+    let mut fast_hits = FastHitsFlushGuard::new(fast_yield);
 
     loop {
         let (
@@ -1688,12 +1960,6 @@ fn run_core_worker<C, E, P, I, H>(
                     }
                     st.sync_fast_yield(fast_yield);
                     wakes.wake(&mut st);
-                    fast_yield
-                        .fast_yield_hits
-                        .fetch_add(local_fast_yield_hits, Ordering::Relaxed);
-                    fast_yield
-                        .fast_core_num_hits
-                        .fetch_add(local_fast_core_num_hits, Ordering::Relaxed);
                     return;
                 }
 
@@ -1786,12 +2052,6 @@ fn run_core_worker<C, E, P, I, H>(
                             st.sync_fast_yield(fast_yield);
                             wakes.wake(&mut st);
                             timer_cv.notify_all();
-                            fast_yield
-                                .fast_yield_hits
-                                .fetch_add(local_fast_yield_hits, Ordering::Relaxed);
-                            fast_yield
-                                .fast_core_num_hits
-                                .fetch_add(local_fast_core_num_hits, Ordering::Relaxed);
                             return;
                         }
                     }
@@ -1835,11 +2095,16 @@ fn run_core_worker<C, E, P, I, H>(
                         if rem_ns <= CORE_SHORT_SPIN_NS
                             && fast_yield.try_claim_short_sleep(wake_tick)
                         {
-                            let wake_gen = st.kernel.scheduler().sched_gen();
+                            let core_bit = 1_u64.checked_shl(u32::try_from(core_idx).unwrap_or(64)).unwrap_or(0);
+                            let spin_wake_hint = st.kernel.scheduler().next_wake_tick_hint();
                             st.sync_fast_yield(fast_yield);
                             drop(st);
                             while clock.now_ticks() < wake_tick {
-                                if fast_yield.sched_gen.load(Ordering::Acquire) != wake_gen
+                                if (fast_yield.running_cores_mask.load(Ordering::Acquire)
+                                    & core_bit)
+                                    != 0
+                                    || fast_yield.next_wake_tick.load(Ordering::Acquire)
+                                        != spin_wake_hint
                                     || fast_yield.slow_gate.load(Ordering::Acquire)
                                     || interrupts
                                         .get(core_idx)
@@ -2119,25 +2384,34 @@ fn run_core_worker<C, E, P, I, H>(
                 {
                     if imm == u16::from(SvcId::SleepThread.as_u8()) {
                         let timeout_ns = ctx.gpr(0).unwrap_or(0).cast_signed();
-                        if timeout_ns <= 0
-                            && let Some((saved_h, saved_kind, saved_global_gen, saved_core_gen)) =
-                                last_noop_yield
-                            && saved_h == run_handle
-                            && saved_kind <= timeout_ns
-                        {
+                        if timeout_ns <= 0 {
                             let now_tick = clock.now_ticks();
-                            let can_bypass = if timeout_ns == 0 {
-                                fast_yield.can_bypass_yield_core(
-                                    core_idx,
-                                    now_tick,
-                                    saved_core_gen,
-                                )
+                            let can_bypass = if fast_yield.can_bypass_empty_yield(now_tick) {
+                                true
+                            } else if let Some((
+                                saved_h,
+                                saved_kind,
+                                saved_global_gen,
+                                saved_core_gen,
+                            )) = last_noop_yield
+                                && saved_h == run_handle
+                                && saved_kind <= timeout_ns
+                            {
+                                if timeout_ns == 0 {
+                                    fast_yield.can_bypass_yield_core(
+                                        core_idx,
+                                        now_tick,
+                                        saved_core_gen,
+                                    )
+                                } else {
+                                    fast_yield.can_bypass_yield(now_tick, saved_global_gen)
+                                }
                             } else {
-                                fast_yield.can_bypass_yield(now_tick, saved_global_gen)
+                                false
                             };
                             if can_bypass {
                                 fast_steps = fast_steps.saturating_add(executed);
-                                local_fast_yield_hits = local_fast_yield_hits.saturating_add(1);
+                                fast_hits.yield_hits = fast_hits.yield_hits.saturating_add(1);
                                 cur_tick = now_tick;
                                 std::hint::spin_loop();
                                 continue;
@@ -2158,9 +2432,173 @@ fn run_core_worker<C, E, P, I, H>(
                                 return;
                             }
                             fast_steps = fast_steps.saturating_add(executed);
-                            local_fast_core_num_hits = local_fast_core_num_hits.saturating_add(1);
+                            fast_hits.core_num_hits = fast_hits.core_num_hits.saturating_add(1);
                             cur_tick = now_tick;
                             continue;
+                        }
+                    } else if imm == u16::from(SvcId::SignalToAddress.as_u8()) {
+                        let addr = ctx.gpr(0).unwrap_or(0);
+                        let sig_type = u32::try_from(ctx.gpr(1).unwrap_or(0) & 0xFFFF_FFFF)
+                            .unwrap_or(u32::MAX);
+                        if sig_type == 0 && (addr & 3) == 0 {
+                            let now_tick = clock.now_ticks();
+                            if fast_yield.can_bypass_core_num(now_tick) {
+                                // SeqCst fence pairs with the waiter's SeqCst `enter_arbiter_wait`
+                                // before its guest word load, preventing lost wakeups.
+                                std::sync::atomic::fence(Ordering::SeqCst);
+                                if fast_yield.arbiter_bucket_empty(addr) {
+                                    let _ = ctx.set_gpr(0, u64::from(ResultCode::SUCCESS.raw()));
+                                    if let Err(err) = core.set_context(&ctx) {
+                                        let mut st = lock_shared_measured(shared, &lock_metrics.svc);
+                                        if st.in_guest.leave(core_idx) {
+                                            wakes.wake(&mut st);
+                                        }
+                                        st.set_fatal(RunnerError::CpuState(err), interrupts);
+                                        st.sync_fast_yield(fast_yield);
+                                        wakes.wake(&mut st);
+                                        return;
+                                    }
+                                    fast_steps = fast_steps.saturating_add(executed);
+                                    fast_hits.sig_addr_hits =
+                                        fast_hits.sig_addr_hits.saturating_add(1);
+                                    cur_tick = now_tick;
+                                    continue;
+                                }
+                            }
+                        }
+                    } else if imm == u16::from(SvcId::WaitForAddress.as_u8()) {
+                        let addr = ctx.gpr(0).unwrap_or(0);
+                        let arb_type = u32::try_from(ctx.gpr(1).unwrap_or(0) & 0xFFFF_FFFF)
+                            .unwrap_or(u32::MAX);
+                        let value = ctx.gpr(2).unwrap_or(0).cast_signed();
+                        let timeout_ns = ctx.gpr(3).unwrap_or(0).cast_signed();
+                        let align_ok = if arb_type == 3 {
+                            (addr & 7) == 0
+                        } else {
+                            (addr & 3) == 0
+                        };
+                        if align_ok
+                            && matches!(arb_type, 0..=3)
+                            && let Some(core_mem) = env.unlocked_ipc_memory()
+                        {
+                            let now_tick = clock.now_ticks();
+                            if fast_yield.can_bypass_core_num(now_tick) {
+                                let should_wait_opt = match arb_type {
+                                    0 => core_mem.atomic_load_u32(GuestVAddr::new(addr)).ok().map(
+                                        |cur| {
+                                            let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+                                            cur.cast_signed()
+                                                < i32::from_le_bytes([b0, b1, b2, b3])
+                                        },
+                                    ),
+                                    // `DecrementAndWaitIfLessThan` is read-only when `*addr >= value`
+                                    // (returns `KERNEL_INVALID_STATE` without decrementing); when
+                                    // `< value`, fall through to the locked CAS decrement path.
+                                    1 => core_mem
+                                        .atomic_load_u32(GuestVAddr::new(addr))
+                                        .ok()
+                                        .and_then(|cur| {
+                                            let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+                                            (cur.cast_signed()
+                                                >= i32::from_le_bytes([b0, b1, b2, b3]))
+                                            .then_some(false)
+                                        }),
+                                    2 => core_mem.atomic_load_u32(GuestVAddr::new(addr)).ok().map(
+                                        |cur| {
+                                            let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+                                            cur.cast_signed()
+                                                == i32::from_le_bytes([b0, b1, b2, b3])
+                                        },
+                                    ),
+                                    3 => core_mem
+                                        .atomic_load_u64(GuestVAddr::new(addr))
+                                        .ok()
+                                        .map(|cur| cur.cast_signed() == value),
+                                    _ => None,
+                                };
+                                let fast_rc = match should_wait_opt {
+                                    Some(false) => Some(ResultCode::KERNEL_INVALID_STATE),
+                                    Some(true) if timeout_ns == 0 => {
+                                        Some(ResultCode::KERNEL_TIMED_OUT)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(rc) = fast_rc {
+                                    let _ = ctx.set_gpr(0, u64::from(rc.raw()));
+                                    if let Err(err) = core.set_context(&ctx) {
+                                        let mut st = lock_shared_measured(shared, &lock_metrics.svc);
+                                        if st.in_guest.leave(core_idx) {
+                                            wakes.wake(&mut st);
+                                        }
+                                        st.set_fatal(RunnerError::CpuState(err), interrupts);
+                                        st.sync_fast_yield(fast_yield);
+                                        wakes.wake(&mut st);
+                                        return;
+                                    }
+                                    fast_steps = fast_steps.saturating_add(executed);
+                                    fast_hits.wait_addr_hits =
+                                        fast_hits.wait_addr_hits.saturating_add(1);
+                                    cur_tick = now_tick;
+                                    continue;
+                                }
+                            }
+                        }
+                    } else if imm == u16::from(SvcId::ArbitrateLock.as_u8()) {
+                        let holding_handle =
+                            u32::try_from(ctx.gpr(0).unwrap_or(0) & 0xFFFF_FFFF).unwrap_or(0);
+                        let mutex_addr = ctx.gpr(1).unwrap_or(0);
+                        let requesting_handle =
+                            u32::try_from(ctx.gpr(2).unwrap_or(0) & 0xFFFF_FFFF).unwrap_or(0);
+                        if (mutex_addr & 3) == 0
+                            && requesting_handle != 0
+                            && let Some(core_mem) = env.unlocked_ipc_memory()
+                        {
+                            let now_tick = clock.now_ticks();
+                            if fast_yield.can_bypass_core_num(now_tick)
+                                && let Ok(cur) =
+                                    core_mem.atomic_load_u32(GuestVAddr::new(mutex_addr))
+                                && (cur & !HANDLE_WAIT_MASK)
+                                    != (holding_handle & !HANDLE_WAIT_MASK)
+                            {
+                                let _ = ctx.set_gpr(0, u64::from(ResultCode::SUCCESS.raw()));
+                                if let Err(err) = core.set_context(&ctx) {
+                                    let mut st = lock_shared_measured(shared, &lock_metrics.svc);
+                                    if st.in_guest.leave(core_idx) {
+                                        wakes.wake(&mut st);
+                                    }
+                                    st.set_fatal(RunnerError::CpuState(err), interrupts);
+                                    st.sync_fast_yield(fast_yield);
+                                    wakes.wake(&mut st);
+                                    return;
+                                }
+                                fast_steps = fast_steps.saturating_add(executed);
+                                fast_hits.arb_lock_hits =
+                                    fast_hits.arb_lock_hits.saturating_add(1);
+                                cur_tick = now_tick;
+                                continue;
+                            }
+                        }
+                    } else if imm == u16::from(SvcId::SignalProcessWideKey.as_u8()) {
+                        let condvar_addr = ctx.gpr(0).unwrap_or(0);
+                        if (condvar_addr & 3) == 0
+                            && let Some(core_mem) = env.unlocked_ipc_memory()
+                        {
+                            let now_tick = clock.now_ticks();
+                            if fast_yield.can_bypass_core_num(now_tick) {
+                                // SeqCst fence pairs with the waiter's SeqCst `enter_condvar_wait`.
+                                std::sync::atomic::fence(Ordering::SeqCst);
+                                if fast_yield.condvar_bucket_empty(condvar_addr)
+                                    && core_mem.atomic_load_u32(GuestVAddr::new(condvar_addr))
+                                        == Ok(0)
+                                {
+                                    // `SignalProcessWideKey` is void-returning (preserves X0).
+                                    fast_steps = fast_steps.saturating_add(executed);
+                                    fast_hits.sig_condvar_hits =
+                                        fast_hits.sig_condvar_hits.saturating_add(1);
+                                    cur_tick = now_tick;
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -2437,6 +2875,16 @@ fn run_core_worker<C, E, P, I, H>(
                             .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped)
                     })
                 } else {
+                    // Pair with lock-free `SignalToAddress`/`SignalProcessWideKey` fast paths:
+                    // mark the target bucket as entering (SeqCst) before the locked SVC loads the
+                    // guest word, then publish updated `waiting` counts before dropping the guard.
+                    let _sync_enter_guard = if imm == u16::from(SvcId::WaitForAddress.as_u8()) {
+                        Some(fast_yield.enter_arbiter_wait(ctx.gpr(0).unwrap_or(0)))
+                    } else if imm == u16::from(SvcId::WaitProcessWideKeyAtomic.as_u8()) {
+                        Some(fast_yield.enter_condvar_wait(ctx.gpr(1).unwrap_or(0)))
+                    } else {
+                        None
+                    };
                     let state = &mut *st;
                     let mut host = MultiCoreSvcHost {
                         core: &mut *core,
@@ -2446,7 +2894,7 @@ fn run_core_worker<C, E, P, I, H>(
                         own_core: core_idx,
                         _env: std::marker::PhantomData,
                     };
-                    handle_svc(
+                    let svc_res = handle_svc(
                         imm,
                         run_handle,
                         run_tls_va,
@@ -2457,7 +2905,10 @@ fn run_core_worker<C, E, P, I, H>(
                         &mut state.ipc,
                         &mut state.tls_allocator,
                         state.config.halt_on_unimplemented_svc,
-                    )
+                    );
+                    st.sync_fast_sync_waiters(fast_yield);
+                    drop(_sync_enter_guard);
+                    svc_res
                 };
                 let outcome = match outcome {
                     Ok(o) => o,
@@ -3036,5 +3487,69 @@ mod tests {
         assert!(snap.svc.wait_ns > 0);
         assert_eq!(snap.total_acquires(), 2);
         assert_eq!(snap.quantum_safety_catches, 0);
+    }
+
+    #[test]
+    fn fast_yield_empty_ready_queue_bypasses_nonpositive_sleeps() {
+        let fy = FastYieldState::new();
+        assert!(!fy.can_bypass_empty_yield(100), "starts gated");
+
+        fy.slow_gate.store(false, Ordering::Release);
+        fy.next_wake_tick.store(500, Ordering::Release);
+        assert!(
+            !fy.can_bypass_empty_yield(100),
+            "non-empty ready queue must not bypass"
+        );
+
+        fy.ready_queue_empty.store(true, Ordering::Release);
+        assert!(fy.can_bypass_empty_yield(100));
+        assert!(
+            !fy.can_bypass_empty_yield(500),
+            "reached wake deadline must take slow path"
+        );
+
+        fy.slow_gate.store(true, Ordering::Release);
+        assert!(
+            !fy.can_bypass_empty_yield(100),
+            "slow gate (park/stop/loan) must disable bypass"
+        );
+    }
+
+    #[test]
+    fn fast_yield_sync_waiter_buckets_track_dekker_guard_and_invalidation() {
+        let fy = FastYieldState::new();
+        let addr_a: u64 = 0x2000_1000;
+        let addr_b: u64 = 0x2000_2004;
+        assert!(fy.arbiter_bucket_empty(addr_a));
+        assert!(fy.condvar_bucket_empty(addr_b));
+
+        // Dekker guard keeps bucket non-zero across entering -> waiting publication -> drop.
+        let guard = fy.enter_arbiter_wait(addr_a);
+        assert!(!fy.arbiter_bucket_empty(addr_a));
+
+        // Publish waiting count = 1 while guard still holds entering = 1.
+        let idx_a = sync_waiter_bucket(addr_a);
+        let cur = fy.arbiter_buckets[idx_a].load(Ordering::Relaxed);
+        assert_eq!(cur >> 32, 1);
+        fy.arbiter_buckets[idx_a].store((cur & !0xFFFF_FFFF) | 1, Ordering::Release);
+        drop(guard);
+        assert!(
+            !fy.arbiter_bucket_empty(addr_a),
+            "waiting count remains non-zero after entering guard drops"
+        );
+        assert_eq!(fy.arbiter_buckets[idx_a].load(Ordering::Acquire), 1);
+
+        // Condvar enter guard drops back to empty if waiter never blocked.
+        let cv_guard = fy.enter_condvar_wait(addr_b);
+        assert!(!fy.condvar_bucket_empty(addr_b));
+        drop(cv_guard);
+        assert!(fy.condvar_bucket_empty(addr_b));
+
+        // Invalidation forces resync even when scheduler generation resets to 0 on restore.
+        fy.synced_arbiter_gen.store(0, Ordering::Release);
+        fy.synced_condvar_gen.store(0, Ordering::Release);
+        fy.invalidate_sync_waiters();
+        assert_eq!(fy.synced_arbiter_gen.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(fy.synced_condvar_gen.load(Ordering::Acquire), u64::MAX);
     }
 }

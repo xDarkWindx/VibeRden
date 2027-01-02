@@ -123,6 +123,14 @@ pub struct KernelScheduler {
     /// pause/loan changes) mutates, so `SleepThread(0)` bypass survives unrelated cross-core SVCs.
     #[state(skip, reason = "per-core monotonic scheduler mutation counters")]
     core_sched_gen: [u64; MAX_CORES as usize],
+    /// Monotonic counter bumped whenever `address_arbiter_waiters` mutates (for lock-free
+    /// `SignalToAddress` zero-waiter fast-path synchronization).
+    #[state(skip, reason = "derived monotonic address-arbiter waiter generation")]
+    arbiter_waiters_gen: u64,
+    /// Monotonic counter bumped whenever `condvar_waiters` mutates (for lock-free
+    /// `SignalProcessWideKey` zero-waiter fast-path synchronization).
+    #[state(skip, reason = "derived monotonic condvar waiter generation")]
+    condvar_waiters_gen: u64,
 }
 
 impl KernelScheduler {
@@ -157,7 +165,83 @@ impl KernelScheduler {
             core_loan_max_ticks: 0,
             sched_gen: 1,
             core_sched_gen: [1; MAX_CORES as usize],
+            arbiter_waiters_gen: 1,
+            condvar_waiters_gen: 1,
         }
+    }
+
+    /// Returns `true` when no thread is waiting in `ready_queue` (all yield modes are no-ops).
+    #[must_use]
+    pub fn ready_queue_is_empty(&self) -> bool {
+        self.ready_queue.is_empty()
+    }
+
+    /// Monotonic mutation counter for `address_arbiter_waiters`.
+    #[must_use]
+    pub const fn arbiter_waiters_gen(&self) -> u64 {
+        self.arbiter_waiters_gen
+    }
+
+    /// Monotonic mutation counter for `condvar_waiters`.
+    #[must_use]
+    pub const fn condvar_waiters_gen(&self) -> u64 {
+        self.condvar_waiters_gen
+    }
+
+    /// Populates hashed bucket waiter counts for `address_arbiter_waiters` (`128` buckets) and
+    /// returns a 128-bit bitmask (`[lo, hi]`) of non-zero buckets so callers only touch active slots.
+    pub(crate) fn fill_arbiter_bucket_counts(
+        &self,
+        objects: &KernelObjectStore,
+        bucket_fn: fn(u64) -> usize,
+        counts: &mut [u32; 128],
+    ) -> [u64; 2] {
+        if self.address_arbiter_waiters.is_empty() {
+            return [0, 0];
+        }
+        let mut mask = [0_u64; 2];
+        for &h in &self.address_arbiter_waiters {
+            if let Ok(t) = get_thread(objects, h)
+                && let Some(addr) = t.waiting_condvar_addr
+            {
+                let b = bucket_fn(addr.get());
+                if let Some(slot) = counts.get_mut(b) {
+                    *slot = slot.saturating_add(1);
+                    if let Some(word) = mask.get_mut(b >> 6) {
+                        *word |= 1_u64 << (b & 63);
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    /// Populates hashed bucket waiter counts for `condvar_waiters` (`128` buckets) and returns a
+    /// 128-bit bitmask (`[lo, hi]`) of non-zero buckets so callers only touch active slots.
+    pub(crate) fn fill_condvar_bucket_counts(
+        &self,
+        objects: &KernelObjectStore,
+        bucket_fn: fn(u64) -> usize,
+        counts: &mut [u32; 128],
+    ) -> [u64; 2] {
+        if self.condvar_waiters.is_empty() {
+            return [0, 0];
+        }
+        let mut mask = [0_u64; 2];
+        for &h in &self.condvar_waiters {
+            if let Ok(t) = get_thread(objects, h)
+                && let Some(addr) = t.waiting_condvar_addr
+            {
+                let b = bucket_fn(addr.get());
+                if let Some(slot) = counts.get_mut(b) {
+                    *slot = slot.saturating_add(1);
+                    if let Some(word) = mask.get_mut(b >> 6) {
+                        *word |= 1_u64 << (b & 63);
+                    }
+                }
+            }
+        }
+        mask
     }
 
     /// Monotonic scheduler mutation generation (bumped on every scheduling/loan change).
@@ -772,8 +856,16 @@ impl KernelScheduler {
                             thread.waiting_condvar_addr = None;
                             thread.waiting_mutex_addr = None;
                             thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
+                            let prev_cv = self.condvar_waiters.len();
                             self.condvar_waiters.retain(|&h| h != handle);
+                            if self.condvar_waiters.len() != prev_cv {
+                                self.condvar_waiters_gen = self.condvar_waiters_gen.wrapping_add(1);
+                            }
+                            let prev_arb = self.address_arbiter_waiters.len();
                             self.address_arbiter_waiters.retain(|&h| h != handle);
+                            if self.address_arbiter_waiters.len() != prev_arb {
+                                self.arbiter_waiters_gen = self.arbiter_waiters_gen.wrapping_add(1);
+                            }
                             if !self.is_held_back(handle) {
                                 self.ready_queue.push_back(handle);
                                 woke_mask = Self::thread_core_mask(thread);
@@ -1077,6 +1169,7 @@ impl KernelScheduler {
         t.mutex_owner_handle = guest_handle;
         t.wake_tick = wake_tick;
         self.condvar_waiters.push(thread);
+        self.condvar_waiters_gen = self.condvar_waiters_gen.wrapping_add(1);
         if let Some(deadline) = wake_tick {
             self.track_timed_waiter(thread, deadline);
         }
@@ -1213,6 +1306,7 @@ impl KernelScheduler {
     pub(crate) fn remove_condvar_waiter(&mut self, thread: KernelObjectHandle) {
         if let Some(pos) = self.condvar_waiters.iter().position(|&h| h == thread) {
             let _ = self.condvar_waiters.remove(pos);
+            self.condvar_waiters_gen = self.condvar_waiters_gen.wrapping_add(1);
         }
         self.untrack_timed_waiter(thread);
     }
@@ -1280,6 +1374,7 @@ impl KernelScheduler {
         t.mutex_owner_handle = 0;
         t.wake_tick = wake_tick;
         self.address_arbiter_waiters.push(thread);
+        self.arbiter_waiters_gen = self.arbiter_waiters_gen.wrapping_add(1);
         if let Some(deadline) = wake_tick {
             self.track_timed_waiter(thread, deadline);
         }
@@ -1338,6 +1433,7 @@ impl KernelScheduler {
             .position(|&h| h == thread)
         {
             let _ = self.address_arbiter_waiters.remove(pos);
+            self.arbiter_waiters_gen = self.arbiter_waiters_gen.wrapping_add(1);
         }
         self.untrack_timed_waiter(thread);
     }
@@ -1820,8 +1916,16 @@ impl KernelScheduler {
         self.sync_waiters.retain(|&h| h != handle);
         self.untrack_timed_waiter(handle);
         self.mutex_waiters.retain(|&h| h != handle);
+        let prev_cv = self.condvar_waiters.len();
         self.condvar_waiters.retain(|&h| h != handle);
+        if self.condvar_waiters.len() != prev_cv {
+            self.condvar_waiters_gen = self.condvar_waiters_gen.wrapping_add(1);
+        }
+        let prev_arb = self.address_arbiter_waiters.len();
         self.address_arbiter_waiters.retain(|&h| h != handle);
+        if self.address_arbiter_waiters.len() != prev_arb {
+            self.arbiter_waiters_gen = self.arbiter_waiters_gen.wrapping_add(1);
+        }
         let _ = self.paused_threads.remove(&handle);
         self.end_stop_wait(handle);
         self.forget_pin(handle);

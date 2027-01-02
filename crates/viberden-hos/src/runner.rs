@@ -1955,6 +1955,9 @@ mod tests {
         fn set_core_interrupts(&mut self, own: CpuInterruptHandle) {
             self.own_interrupts = Some(own);
         }
+        fn unlocked_ipc_memory(&mut self) -> Option<&mut dyn GuestMemoryAccess> {
+            Some(self)
+        }
     }
 
     impl GuestRunnerEnv for MockRunnerEnv {
@@ -4209,8 +4212,13 @@ mod tests {
     /// under the same thread names. So this looks, in every file, for the run that only its own
     /// guest program makes, and waits for it: a core hands its events over as its thread ends,
     /// which may be a moment after the machine has returned.
+    static GLOBAL_FRAME_TRACE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_core_leaves_in_the_frame_trace_each_run_of_a_guest_thread_and_what_ended_it() {
+        let _trace_guard = GLOBAL_FRAME_TRACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use viberden_frame_trace::{Kind, NOT_A_CALL, Phase, halt_value};
 
         const SLEEP_NS: u64 = 1_234_567;
@@ -5100,5 +5108,146 @@ mod tests {
             program.to_string(),
             "entries=1 words=14 runs=2 writes=5 rejected_reads=0 rejected_writes=2 unsupported_ops=0 truncated_runs=0"
         );
+    }
+
+    #[test]
+    fn multicore_lock_free_sync_fast_paths_bypass_kernel_lock_and_preserve_abi() {
+        let _trace_guard = GLOBAL_FRAME_TRACE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = GuestVAddr::new(0x0010_0000);
+        let word_va = GuestVAddr::new(0x4000_0100);
+        let config = RunnerConfig {
+            quantum_ticks: 100_000,
+            ticks_per_step: 1,
+            ..RunnerConfig::default()
+        };
+
+        // 1. SleepThread(-1) with empty ready queue bypasses the kernel lock completely.
+        {
+            let mut env = MockRunnerEnv::new();
+            env.load_code(
+                entry,
+                &[
+                    op_svc(0x0B),
+                    op_svc(0x0B),
+                    op_svc(0x0B),
+                    op_svc(0x0B),
+                    op_svc(0x07), // ExitProcess
+                ],
+            );
+            let (mut m, main_h) = build_machine(entry, env, config.clone());
+            m.threads.get_mut(&main_h).unwrap().ctx.x[0] = (-1_i64).cast_unsigned();
+            let report = run_on_parallel_cores(m, main_h);
+            assert_eq!(report.stop_reason, StopReason::ProcessExited);
+            assert_eq!(report.svc_histogram.get(&0x0B).copied(), Some(4));
+            assert_eq!(
+                report.lock_stats.svc.acquires, 1,
+                "only ExitProcess should acquire the kernel lock"
+            );
+        }
+
+        // 2. SignalToAddress(Signal) with zero waiters returns SUCCESS without kernel lock.
+        {
+            let mut env = MockRunnerEnv::new();
+            // Break(0x26) captures X0 as BreakEvent::reason so we can assert the exact SVC return.
+            env.load_code(entry, &[op_svc(0x35), op_svc(0x26)]);
+            let (mut m, main_h) = build_machine(entry, env, config.clone());
+            let ctx = &mut m.threads.get_mut(&main_h).unwrap().ctx;
+            ctx.x[0] = word_va.get();
+            ctx.x[1] = 0; // SignalType::Signal
+            ctx.x[2] = 0;
+            ctx.x[3] = 1;
+            let report = run_on_parallel_cores(m, main_h);
+            assert!(
+                matches!(report.stop_reason, StopReason::GuestBreak(ev) if ev.reason == 0),
+                "expected SUCCESS (0), got {:?}",
+                report.stop_reason
+            );
+            assert_eq!(report.svc_histogram.get(&0x35).copied(), Some(1));
+            assert_eq!(report.lock_stats.svc.acquires, 1);
+        }
+
+        // 3. WaitForAddress: WaitIfEqual mismatch -> KERNEL_INVALID_STATE,
+        //    WaitIfEqual match + timeout 0 -> KERNEL_TIMED_OUT,
+        //    DecrementAndWaitIfLessThan with *addr >= value -> KERNEL_INVALID_STATE (no write!).
+        for (arb_type, init_word, cmp_val, timeout_ns, expected_rc) in [
+            (2_u64, 99_u32, 0_i64, -1_i64, ResultCode::KERNEL_INVALID_STATE),
+            (2_u64, 42_u32, 42_i64, 0_i64, ResultCode::KERNEL_TIMED_OUT),
+            (1_u64, 5_u32, 5_i64, -1_i64, ResultCode::KERNEL_INVALID_STATE),
+        ] {
+            let mut env = MockRunnerEnv::new();
+            env.map_ram(word_va, &init_word.to_le_bytes());
+            env.load_code(entry, &[op_svc(0x34), op_svc(0x26)]);
+            let ram = Arc::clone(&env.ram);
+            let (mut m, main_h) = build_machine(entry, env, config.clone());
+            let ctx = &mut m.threads.get_mut(&main_h).unwrap().ctx;
+            ctx.x[0] = word_va.get();
+            ctx.x[1] = arb_type;
+            ctx.x[2] = cmp_val.cast_unsigned();
+            ctx.x[3] = timeout_ns.cast_unsigned();
+            let report = run_on_parallel_cores(m, main_h);
+            assert!(
+                matches!(
+                    report.stop_reason,
+                    StopReason::GuestBreak(ev) if ev.reason == expected_rc.raw()
+                ),
+                "expected {:?}, got {:?}",
+                expected_rc,
+                report.stop_reason
+            );
+            assert_eq!(report.svc_histogram.get(&0x34).copied(), Some(1));
+            assert_eq!(report.lock_stats.svc.acquires, 1);
+            // Verify word was untouched (especially for DecrementAndWaitIfLessThan >= value).
+            let guard = ram.lock().unwrap();
+            let mut bytes = [0u8; 4];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = *guard.get(&(word_va.get() + i as u64)).unwrap();
+            }
+            assert_eq!(u32::from_le_bytes(bytes), init_word);
+        }
+
+        // 4. ArbitrateLock when owner already changed returns SUCCESS without kernel lock.
+        {
+            let mut env = MockRunnerEnv::new();
+            env.map_ram(word_va, &0x0000_0002_u32.to_le_bytes());
+            env.load_code(entry, &[op_svc(0x1A), op_svc(0x26)]);
+            let (mut m, main_h) = build_machine(entry, env, config.clone());
+            let ctx = &mut m.threads.get_mut(&main_h).unwrap().ctx;
+            ctx.x[0] = 0x0000_0001; // stale holding_handle
+            ctx.x[1] = word_va.get();
+            ctx.x[2] = 0x0000_0003; // requesting_handle
+            let report = run_on_parallel_cores(m, main_h);
+            assert!(
+                matches!(report.stop_reason, StopReason::GuestBreak(ev) if ev.reason == 0),
+                "expected SUCCESS (0), got {:?}",
+                report.stop_reason
+            );
+            assert_eq!(report.svc_histogram.get(&0x1A).copied(), Some(1));
+            assert_eq!(report.lock_stats.svc.acquires, 1);
+        }
+
+        // 5. SignalProcessWideKey with zero waiters & *cv == 0 is void (preserves X0!).
+        {
+            let mut env = MockRunnerEnv::new();
+            env.map_ram(word_va, &0_u32.to_le_bytes());
+            env.load_code(entry, &[op_svc(0x1D), op_svc(0x26)]);
+            let (mut m, main_h) = build_machine(entry, env, config);
+            let ctx = &mut m.threads.get_mut(&main_h).unwrap().ctx;
+            ctx.x[0] = word_va.get();
+            ctx.x[1] = 1;
+            let report = run_on_parallel_cores(m, main_h);
+            let expected_x0_lo = u32::try_from(word_va.get() & 0xFFFF_FFFF).unwrap();
+            assert!(
+                matches!(
+                    report.stop_reason,
+                    StopReason::GuestBreak(ev) if ev.reason == expected_x0_lo
+                ),
+                "SignalProcessWideKey must preserve X0 (void ABI), got {:?}",
+                report.stop_reason
+            );
+            assert_eq!(report.svc_histogram.get(&0x1D).copied(), Some(1));
+            assert_eq!(report.lock_stats.svc.acquires, 1);
+        }
     }
 }

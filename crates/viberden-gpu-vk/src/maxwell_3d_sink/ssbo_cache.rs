@@ -1043,6 +1043,337 @@ fn diff_sorted_hot_indices_inline(
     true
 }
 
+/// Cold overflow companion to `try_fetch_ro_ssbo_fast` when an SSBO window has more than
+/// `HOT_DIFF_STACK_CAP` (64) unchecked hot pages overlapping `asked` (up to
+/// `SSBO_MAX_HOT_PAGES_PER_ENTRY`), keeping large hot-page windows off the slow `probe` path
+/// without bloating the stack frame of the common `<= 64` hot-page path.
+///
+/// Coalesces all remaining unchecked hot pages of `entry` into a single `PatchPacked` update
+/// whenever `is_new_submit || hot_clean` so multi-slice draws inside the same submit never
+/// split hot updates across multiple mid-render-pass `PatchPacked` breaks (`end.swr`).
+#[cold]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "mirrors the inline 64-slot RO hot-page diff loop over heap Vecs for >64 hot pages"
+)]
+fn finish_ro_hot_diff_overflow(
+    entry: &mut SsboContentEntry,
+    content_id: u64,
+    dirty_ssbos: &DirtySsboIndex,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    surf_ok: bool,
+    demote_clean_submits: u16,
+    scratch_written: &mut Vec<(u64, u64)>,
+    scratch_hot_packed_data: &mut Vec<u8>,
+    pending_updates: &mut Vec<ResidentSsboUpdate>,
+    hot_inline_hit_gen: u64,
+    is_new_submit: bool,
+    hot_clean: bool,
+    cur_submit_seq: u64,
+    cur_dirty_ssbo_land_gen: u64,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), usize> {
+    if !is_new_submit && !hot_clean {
+        // Cannot mark a partial subset checked without refreshing `hot_region_epochs`; let
+        // `refresh_hot_pages_if_needed` run its per-2MiB-region dirty scan.
+        return Err(5);
+    }
+    let total_hot = entry.hot_pages.len();
+    if total_hot == 0 {
+        return Ok(());
+    }
+    if total_hot > SSBO_MAX_HOT_PAGES_PER_ENTRY {
+        return Err(3);
+    }
+    let mut idxs: Vec<usize> = Vec::with_capacity(total_hot);
+    let mut surf_cands: Vec<(u64, u64)> = Vec::new();
+    for (hp_idx, hp) in entry.hot_pages.iter().enumerate() {
+        if !surf_ok
+            && let Some(s) = dirty_surfaces
+            && hp.len > 0
+            && s.may_overlap_pa_bounds(
+                hp.phys_addr,
+                hp.phys_addr.saturating_add(hp.len as u64),
+            )
+        {
+            surf_cands.push((hp.phys_addr, hp.len as u64));
+        }
+        if !is_new_submit && hp.checked_submit_seq == cur_submit_seq {
+            continue;
+        }
+        if is_new_submit && hp.clean_submits >= demote_clean_submits {
+            return Err(4);
+        }
+        if hp.len == 0 || hp.len > 4096 {
+            return Err(2);
+        }
+        idxs.push(hp_idx);
+    }
+    if !surf_cands.is_empty() && dirty_surfaces.is_some_and(|s| s.overlaps(&surf_cands)) {
+        return Err(1);
+    }
+    let n = idxs.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let has_dirty_ssbos = dirty_ssbos.count() > 0;
+    let mut hp_spans: Vec<(u64, u64)> = Vec::with_capacity(n);
+    for &idx in &idxs {
+        hp_spans.push(entry.hot_pages[idx].span());
+    }
+    let mut span_states = vec![0_u8; n];
+    let mut pre_written_land_gen = cur_dirty_ssbo_land_gen;
+    if entry.gpu_dirty {
+        pre_written_land_gen = dirty_ssbos.classify_spans_written(
+            content_id,
+            &hp_spans,
+            &mut span_states,
+            scratch_written,
+        );
+    }
+    let mut diff_idxs: Vec<usize> = Vec::with_capacity(n);
+    let mut cov_idxs: Vec<usize> = Vec::new();
+    let mut part_idxs: Vec<usize> = Vec::new();
+    for k in 0..n {
+        match span_states[k] {
+            1 => cov_idxs.push(idxs[k]),
+            2 => part_idxs.push(idxs[k]),
+            _ => diff_idxs.push(idxs[k]),
+        }
+    }
+    let can_refresh_epochs = is_new_submit || n == entry.hot_pages.len();
+    let pre_global = can_refresh_epochs
+        .then(|| bus.global_write_epoch())
+        .flatten();
+    let pre_non_inline = can_refresh_epochs
+        .then(|| bus.non_inline_write_epoch())
+        .flatten();
+    if can_refresh_epochs {
+        for (reg, ep) in &mut entry.hot_region_epochs {
+            if let Some(cur_ep) = bus.physical_region_write_epoch(*reg) {
+                *ep = cur_ep;
+            }
+        }
+        for (reg, ni_ep) in &mut entry.hot_non_inline_region_epochs {
+            if let Some(cur_ep) = bus.physical_region_non_inline_write_epoch(*reg) {
+                *ni_ep = cur_ep;
+            }
+        }
+    }
+    if !is_new_submit {
+        entry.hot_same_sub_misses = entry.hot_same_sub_misses.saturating_add(1);
+        if entry.hot_same_sub_misses >= 3 && entry.hot_pages.len() <= 64 {
+            entry.hot_batch_cooldown = 12;
+        }
+    }
+    let mut all_ok = true;
+    let nd = diff_idxs.len();
+    if nd > 0 {
+        // `idxs` was sorted ascending, so `diff_idxs` is strictly ascending already.
+        let mut va_offs: Vec<usize> = Vec::with_capacity(nd);
+        let mut was_behind: Vec<bool> = Vec::with_capacity(nd);
+        let mut subpage_owed: Vec<bool> = Vec::with_capacity(nd);
+        let mut phys_min = u64::MAX;
+        let mut phys_max = 0_u64;
+        for &idx in &diff_idxs {
+            let hp = &entry.hot_pages[idx];
+            va_offs.push(hp.va_off);
+            was_behind.push(hp.is_behind);
+            subpage_owed.push(
+                hp.len < 0x1000
+                    && has_dirty_ssbos
+                    && dirty_ssbos.overlaps_record_pages(&[(
+                        hp.page.get().wrapping_shl(12),
+                        0x1000,
+                    )]),
+            );
+            phys_min = phys_min.min(hp.phys_addr);
+            phys_max = phys_max.max(hp.phys_addr.saturating_add(hp.len as u64));
+        }
+        scratch_hot_packed_data.clear();
+        let mut outcomes = vec![HotPageDiffOutcome::Pending; nd];
+        let batch_ok = diff_sorted_hot_indices_inline(
+            entry.hot_pages.as_mut_slice(),
+            &diff_idxs,
+            phys_min,
+            phys_max,
+            scratch_hot_packed_data,
+            &mut outcomes,
+            bus,
+        );
+        if !batch_ok {
+            return Err(5);
+        }
+        let mut any_changed = false;
+        for k in 0..nd {
+            match outcomes[k] {
+                HotPageDiffOutcome::Unchanged => {
+                    if was_behind[k] {
+                        any_changed = true;
+                        entry.hot_pages[diff_idxs[k]].clean_submits = 0;
+                    } else if is_new_submit {
+                        let hp = &mut entry.hot_pages[diff_idxs[k]];
+                        if hp.last_clean_submit_seq != cur_submit_seq {
+                            hp.last_clean_submit_seq = cur_submit_seq;
+                            hp.clean_submits = hp.clean_submits.saturating_add(1);
+                        }
+                    }
+                    if subpage_owed[k] {
+                        if let Some(st) = entry.hot_page_stamps.get_mut(diff_idxs[k]) {
+                            st.1 = ContentEpoch::ZERO;
+                        }
+                        entry.unmark_hot_page_checked(diff_idxs[k]);
+                    } else if can_refresh_epochs || hot_clean {
+                        entry.mark_hot_page_checked(diff_idxs[k], cur_submit_seq);
+                    }
+                }
+                HotPageDiffOutcome::Changed { .. } => {
+                    any_changed = true;
+                    entry.hot_pages[diff_idxs[k]].clean_submits = 0;
+                    if subpage_owed[k] {
+                        if let Some(st) = entry.hot_page_stamps.get_mut(diff_idxs[k]) {
+                            st.1 = ContentEpoch::ZERO;
+                        }
+                        entry.unmark_hot_page_checked(diff_idxs[k]);
+                    } else if can_refresh_epochs || hot_clean {
+                        entry.mark_hot_page_checked(diff_idxs[k], cur_submit_seq);
+                    }
+                }
+                HotPageDiffOutcome::Skipped | HotPageDiffOutcome::Pending => {
+                    all_ok = false;
+                }
+            }
+        }
+        if any_changed {
+            let mut packed_spans = Vec::with_capacity(nd);
+            let mut packed_data = std::mem::take(scratch_hot_packed_data);
+            for k in 0..nd {
+                match outcomes[k] {
+                    HotPageDiffOutcome::Unchanged if was_behind[k] => {
+                        let hp = &mut entry.hot_pages[diff_idxs[k]];
+                        hp.is_behind = false;
+                        if let (Ok(data_off), Ok(data_len)) = (
+                            u32::try_from(packed_data.len()),
+                            u32::try_from(hp.shadow.len()),
+                        ) {
+                            packed_data.extend_from_slice(&hp.shadow);
+                            packed_spans.push((va_offs[k] as u64, data_off, data_len));
+                        }
+                    }
+                    HotPageDiffOutcome::Changed {
+                        rel_off: ch_rel,
+                        data_off,
+                        data_len,
+                    } => {
+                        if was_behind[k] {
+                            let hp = &mut entry.hot_pages[diff_idxs[k]];
+                            hp.is_behind = false;
+                            if let (Ok(full_off), Ok(full_len)) = (
+                                u32::try_from(packed_data.len()),
+                                u32::try_from(hp.shadow.len()),
+                            ) {
+                                packed_data.extend_from_slice(&hp.shadow);
+                                packed_spans.push((va_offs[k] as u64, full_off, full_len));
+                            }
+                        } else {
+                            let abs_off = va_offs[k].saturating_add(ch_rel);
+                            packed_spans.push((abs_off as u64, data_off, data_len));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            entry.patch_host_bytes_packed(&packed_spans, &packed_data);
+            pending_updates.push(ResidentSsboUpdate::PatchPacked {
+                content_id,
+                spans: packed_spans,
+                data: packed_data,
+            });
+        }
+    }
+    if !part_idxs.is_empty() {
+        let mut part_spans = Vec::new();
+        let mut part_data = Vec::new();
+        let mut part_ok = true;
+        for &idx in &part_idxs {
+            let hp = &mut entry.hot_pages[idx];
+            let (start, end) = hp.span();
+            let beside = spans::without(&[(start, end)], scratch_written);
+            if beside.is_empty() {
+                cov_idxs.push(idx);
+                continue;
+            }
+            let is_subpage_owed = hp.len < 0x1000
+                && has_dirty_ssbos
+                && dirty_ssbos.overlaps_record_pages(&[(
+                    hp.page.get().wrapping_shl(12),
+                    0x1000,
+                )]);
+            if hp.compare_parts_packed_nonblocking(&beside, &mut part_spans, &mut part_data, bus) {
+                hp.clean_submits = 0;
+                if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
+                    stamp.1 = ContentEpoch::ZERO;
+                }
+                if is_subpage_owed {
+                    entry.unmark_hot_page_checked(idx);
+                } else if can_refresh_epochs || hot_clean {
+                    entry.mark_hot_page_checked(idx, cur_submit_seq);
+                }
+            } else {
+                part_ok = false;
+            }
+        }
+        if !part_spans.is_empty() {
+            entry.patch_host_bytes_packed(&part_spans, &part_data);
+            pending_updates.push(ResidentSsboUpdate::PatchPacked {
+                content_id,
+                spans: part_spans,
+                data: part_data,
+            });
+        }
+        if !part_ok {
+            return Err(4);
+        }
+    }
+    if !all_ok {
+        return Err(5);
+    }
+    if !cov_idxs.is_empty() || !part_idxs.is_empty() {
+        for &idx in &cov_idxs {
+            if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
+                stamp.1 = ContentEpoch::ZERO;
+            }
+            if can_refresh_epochs || hot_clean {
+                entry.mark_hot_page_checked(idx, cur_submit_seq);
+            }
+        }
+        entry.hot_written_covered_land_gen = Some(pre_written_land_gen);
+    } else if can_refresh_epochs {
+        entry.hot_written_covered_land_gen = None;
+    }
+    if can_refresh_epochs {
+        entry.hot_regions_submit_seq = cur_submit_seq;
+        entry.hot_inline_hit_gen = hot_inline_hit_gen;
+        if let Some(ni) = pre_non_inline {
+            entry.hot_non_inline_write_epoch = ni;
+        }
+        if let Some(g) = pre_global {
+            entry.hot_global_write_epoch = g;
+        }
+        if is_new_submit {
+            entry.hot_same_sub_misses = 0;
+        }
+    }
+    if (can_refresh_epochs || hot_clean)
+        && entry.hot_checked_count_seq == cur_submit_seq
+        && entry.hot_checked_count == entry.hot_pages.len()
+    {
+        entry.hot_checked_submit_seq = cur_submit_seq;
+    }
+    Ok(())
+}
+
 /// Returns `true` if any sorted disjoint `[s, e)` interval in `written` overlaps `[start, end)`.
 #[inline]
 fn spans_overlap_interval(written: &[(u64, u64)], start: u64, end: u64) -> bool {
@@ -4539,6 +4870,7 @@ impl SsboContentCache {
                 let demote_clean_submits = Self::hot_page_demote_clean_submits_for(&self.dirty_ssbos);
                 let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
                 let mut idxs = [0usize; HOT_DIFF_STACK_CAP];
+                let mut hit_stack_cap = false;
                 let mut hp_spans = [(0u64, 0u64); HOT_DIFF_STACK_CAP];
                 let mut surf_cands = [(0_u64, 0_u64); HOT_DIFF_STACK_CAP];
                 let mut surf_n = 0_usize;
@@ -4580,7 +4912,7 @@ impl SsboContentCache {
                         continue;
                     }
                     if n >= HOT_DIFF_STACK_CAP {
-                        bail_cause = Some(3);
+                        hit_stack_cap = true;
                         break;
                     }
                     idxs[n] = hp_idx;
@@ -4588,6 +4920,7 @@ impl SsboContentCache {
                     n += 1;
                 }
                 if bail_cause.is_none()
+                    && !hit_stack_cap
                     && surf_n > 0
                     && dirty_surfaces.is_some_and(|s| s.overlaps(&surf_cands[..surf_n]))
                 {
@@ -4598,6 +4931,29 @@ impl SsboContentCache {
                     DRAW_SSBO_HOT_CAUSES[cause].fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
+                if hit_stack_cap {
+                    if let Err(cause) = finish_ro_hot_diff_overflow(
+                        entry,
+                        w.content_id,
+                        &self.dirty_ssbos,
+                        dirty_surfaces,
+                        surf_ok,
+                        demote_clean_submits,
+                        &mut self.scratch_written,
+                        &mut self.scratch_hot_packed_data,
+                        &mut self.pending_updates,
+                        self.hot_inline_hit_gen,
+                        is_new_submit,
+                        hot_clean,
+                        cur_submit_seq,
+                        cur_dirty_ssbo_land_gen,
+                        bus,
+                    ) {
+                        DRAW_SSBO_MISS_HOT.fetch_add(1, Ordering::Relaxed);
+                        DRAW_SSBO_HOT_CAUSES[cause].fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                } else {
                 let mut span_states = [0u8; HOT_DIFF_STACK_CAP];
                 let mut pre_written_land_gen = cur_dirty_ssbo_land_gen;
                 if entry.gpu_dirty && n > 0 {
@@ -4883,6 +5239,7 @@ impl SsboContentCache {
                             entry.hot_same_sub_misses = 0;
                         }
                     }
+                }
                 }
             }
         }

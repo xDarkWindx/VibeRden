@@ -39,7 +39,7 @@ use crate::page_table::ZeroedPhysicalReceipt;
 use crate::preemption::pin_if_asked;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
-use crate::scheduler::MAX_CORES;
+use crate::scheduler::{MAX_CORES, SYNC_WAITER_BUCKETS, sync_waiter_bucket};
 use crate::user_mutex::HANDLE_WAIT_MASK;
 use crate::runner::{
     GuestThreadCpuStat, IcacheDrain, LockBucketStats, MappingPublisher, MultiCoreLockStats,
@@ -364,13 +364,6 @@ impl CoresInGuest {
 #[repr(align(64))]
 struct PaddedAtomicU64(AtomicU64);
 
-const SYNC_WAITER_BUCKETS: usize = 128;
-
-#[inline]
-const fn sync_waiter_bucket(addr: u64) -> usize {
-    (((addr >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 57) as usize
-}
-
 /// RAII guard keeping the high 32-bit `entering` count non-zero on a [`FastYieldState`] waiter
 /// bucket across a locked `WaitForAddress` / `WaitProcessWideKeyAtomic` slow path, ensuring a
 /// concurrent lock-free signaler can never observe `entering == 0 && waiting == 0` while a waiter
@@ -466,15 +459,13 @@ struct FastYieldState {
     core_sched_gen: [PaddedAtomicU64; MAX_CORES as usize],
     /// Packed `(entering: u32) << 32 | (waiting: u32)` waiter counts for `address_arbiter_waiters`.
     arbiter_buckets: [AtomicU64; SYNC_WAITER_BUCKETS],
-    /// 128-bit bitmask of `arbiter_buckets` currently holding a non-zero `waiting` count
-    /// (mutated exclusively under `Mutex<SharedMultiCoreState>`).
-    arbiter_nonzero_mask: [AtomicU64; 2],
+    /// Forces a full 128-bucket resync of `arbiter_buckets` on the next `sync_fast_sync_waiters`.
+    force_resync_arbiter: AtomicBool,
     synced_arbiter_gen: AtomicU64,
     /// Packed `(entering: u32) << 32 | (waiting: u32)` waiter counts for `condvar_waiters`.
     condvar_buckets: [AtomicU64; SYNC_WAITER_BUCKETS],
-    /// 128-bit bitmask of `condvar_buckets` currently holding a non-zero `waiting` count
-    /// (mutated exclusively under `Mutex<SharedMultiCoreState>`).
-    condvar_nonzero_mask: [AtomicU64; 2],
+    /// Forces a full 128-bucket resync of `condvar_buckets` on the next `sync_fast_sync_waiters`.
+    force_resync_condvar: AtomicBool,
     synced_condvar_gen: AtomicU64,
     /// Single-spinner claim for sub-250 us guest timer deadlines (`u64::MAX` = unclaimed),
     /// ensuring at most one idle core (or the timer thread) spins for an imminent wakeup.
@@ -497,10 +488,10 @@ impl FastYieldState {
             running_cores_mask: AtomicU64::new(0),
             core_sched_gen: std::array::from_fn(|_| PaddedAtomicU64(AtomicU64::new(1))),
             arbiter_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            arbiter_nonzero_mask: [AtomicU64::new(0), AtomicU64::new(0)],
+            force_resync_arbiter: AtomicBool::new(true),
             synced_arbiter_gen: AtomicU64::new(u64::MAX),
             condvar_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            condvar_nonzero_mask: [AtomicU64::new(0), AtomicU64::new(0)],
+            force_resync_condvar: AtomicBool::new(true),
             synced_condvar_gen: AtomicU64::new(u64::MAX),
             short_sleep_spinner_tick: AtomicU64::new(u64::MAX),
             fast_yield_hits: AtomicU64::new(0),
@@ -540,10 +531,8 @@ impl FastYieldState {
     /// (e.g. after a save-state restore resets the skipped scheduler generation counters).
     #[inline]
     fn invalidate_sync_waiters(&self) {
-        self.arbiter_nonzero_mask[0].store(u64::MAX, Ordering::Relaxed);
-        self.arbiter_nonzero_mask[1].store(u64::MAX, Ordering::Relaxed);
-        self.condvar_nonzero_mask[0].store(u64::MAX, Ordering::Relaxed);
-        self.condvar_nonzero_mask[1].store(u64::MAX, Ordering::Relaxed);
+        self.force_resync_arbiter.store(true, Ordering::Relaxed);
+        self.force_resync_condvar.store(true, Ordering::Relaxed);
         self.synced_arbiter_gen.store(u64::MAX, Ordering::Release);
         self.synced_condvar_gen.store(u64::MAX, Ordering::Release);
     }
@@ -986,7 +975,7 @@ where
     H: GuestMemoryAccess,
 {
     #[inline]
-    fn sync_fast_yield(&self, fast_yield: &FastYieldState) {
+    fn sync_fast_yield(&mut self, fast_yield: &FastYieldState) {
         let sched = self.kernel.scheduler();
         let slow = self.park
             || self.snapshot_request
@@ -1035,68 +1024,46 @@ where
         }
     }
 
-    /// Publishes hashed `address_arbiter_waiters` and `condvar_waiters` counts into the low 32
-    /// bits of each [`FastYieldState`] bucket while preserving the high 32-bit `entering` count.
-    /// Must only be called while holding `Mutex<SharedMultiCoreState>`.
+    /// Publishes incrementally dirty `address_arbiter_waiters` and `condvar_waiters` bucket counts
+    /// into the low 32 bits of each [`FastYieldState`] bucket while preserving the high 32-bit
+    /// `entering` count (O(1) per Wait/Signal). Must only be called while holding
+    /// `Mutex<SharedMultiCoreState>`.
     #[inline]
-    fn sync_fast_sync_waiters(&self, fast_yield: &FastYieldState) {
-        let sched = self.kernel.scheduler();
-        let arb_gen = sched.arbiter_waiters_gen();
+    fn sync_fast_sync_waiters(&mut self, fast_yield: &FastYieldState) {
+        let arb_gen = self.kernel.scheduler().arbiter_waiters_gen();
         if fast_yield.synced_arbiter_gen.load(Ordering::Relaxed) != arb_gen {
-            let mut counts = [0_u32; SYNC_WAITER_BUCKETS];
-            let new_mask = sched.fill_arbiter_bucket_counts(
-                self.kernel.objects(),
-                sync_waiter_bucket,
-                &mut counts,
-            );
-            for w in 0..2 {
-                let old_word = fast_yield.arbiter_nonzero_mask[w].load(Ordering::Relaxed);
-                let mut dirty = old_word | new_mask[w];
-                while dirty != 0 {
-                    let b = (w * 64) + (dirty.trailing_zeros() as usize);
-                    dirty &= dirty - 1;
-                    let slot = &fast_yield.arbiter_buckets[b];
-                    let cnt = u64::from(counts[b]);
+            let force_all = fast_yield
+                .force_resync_arbiter
+                .swap(false, Ordering::Relaxed);
+            self.kernel.drain_dirty_arbiter_buckets(force_all, |b, cnt_u32| {
+                if let Some(slot) = fast_yield.arbiter_buckets.get(b) {
+                    let cnt = u64::from(cnt_u32);
                     let cur = slot.load(Ordering::Relaxed);
                     if (cur & 0xFFFF_FFFF) != cnt {
                         let next = (cur & !0xFFFF_FFFF_u64) | cnt;
                         slot.store(next, Ordering::Release);
                     }
                 }
-                if old_word != new_mask[w] {
-                    fast_yield.arbiter_nonzero_mask[w].store(new_mask[w], Ordering::Relaxed);
-                }
-            }
+            });
             fast_yield
                 .synced_arbiter_gen
                 .store(arb_gen, Ordering::Release);
         }
-        let cv_gen = sched.condvar_waiters_gen();
+        let cv_gen = self.kernel.scheduler().condvar_waiters_gen();
         if fast_yield.synced_condvar_gen.load(Ordering::Relaxed) != cv_gen {
-            let mut counts = [0_u32; SYNC_WAITER_BUCKETS];
-            let new_mask = sched.fill_condvar_bucket_counts(
-                self.kernel.objects(),
-                sync_waiter_bucket,
-                &mut counts,
-            );
-            for w in 0..2 {
-                let old_word = fast_yield.condvar_nonzero_mask[w].load(Ordering::Relaxed);
-                let mut dirty = old_word | new_mask[w];
-                while dirty != 0 {
-                    let b = (w * 64) + (dirty.trailing_zeros() as usize);
-                    dirty &= dirty - 1;
-                    let slot = &fast_yield.condvar_buckets[b];
-                    let cnt = u64::from(counts[b]);
+            let force_all = fast_yield
+                .force_resync_condvar
+                .swap(false, Ordering::Relaxed);
+            self.kernel.drain_dirty_condvar_buckets(force_all, |b, cnt_u32| {
+                if let Some(slot) = fast_yield.condvar_buckets.get(b) {
+                    let cnt = u64::from(cnt_u32);
                     let cur = slot.load(Ordering::Relaxed);
                     if (cur & 0xFFFF_FFFF) != cnt {
                         let next = (cur & !0xFFFF_FFFF_u64) | cnt;
                         slot.store(next, Ordering::Release);
                     }
                 }
-                if old_word != new_mask[w] {
-                    fast_yield.condvar_nonzero_mask[w].store(new_mask[w], Ordering::Relaxed);
-                }
-            }
+            });
             fast_yield
                 .synced_condvar_gen
                 .store(cv_gen, Ordering::Release);
@@ -2193,15 +2160,40 @@ fn run_core_worker<C, E, P, I, H>(
                         }
                     }
                     if ahead.is_urgent() || (is_idle && !ahead.is_done()) {
+                        let core_bit = 1_u64
+                            .checked_shl(u32::try_from(core_idx).unwrap_or(64))
+                            .unwrap_or(0);
                         st.sync_fast_yield(fast_yield);
                         drop(st);
                         if pending_wakes != 0 {
                             wakes.notify_mask(std::mem::take(&mut pending_wakes));
                         }
-                        let was_urgent = ahead.is_urgent();
-                        ahead.go_on(core, &mut env);
-                        if was_urgent && !ahead.is_urgent() {
-                            env.on_translated_ahead();
+                        loop {
+                            let was_urgent = ahead.is_urgent();
+                            ahead.go_on(core, &mut env);
+                            if was_urgent && !ahead.is_urgent() {
+                                env.on_translated_ahead();
+                                break;
+                            }
+                            if !ahead.is_urgent() {
+                                break;
+                            }
+                            // Stay lock-free between 100 us pre-translation slices while other
+                            // cores are running and nothing requires this core to re-enter the
+                            // global kernel mutex (`lock_metrics.other`).
+                            let running_mask =
+                                fast_yield.running_cores_mask.load(Ordering::Acquire);
+                            if running_mask == 0
+                                || (running_mask & core_bit) != 0
+                                || fast_yield.slow_gate.load(Ordering::Acquire)
+                                || clock.now_ticks()
+                                    >= fast_yield.next_wake_tick.load(Ordering::Acquire)
+                                || interrupts
+                                    .get(core_idx)
+                                    .is_some_and(|ih| !ih.pending().is_empty())
+                            {
+                                break;
+                            }
                         }
                         is_idle = false;
                         st = lock_shared_measured(shared, &lock_metrics.other);
@@ -2260,11 +2252,18 @@ fn run_core_worker<C, E, P, I, H>(
                             fast_yield.release_short_sleep(wake_tick);
                             st = lock_shared_measured(shared, &lock_metrics.other);
                             let fresh_tick = clock.now_ticks();
-                            let before = st.snapshot_running_cores();
-                            let _ = st.kernel.set_system_tick(fresh_tick);
-                            if st.notify_changed_cores(before.as_slice(), Some(core_idx), interrupts)
-                            {
-                                pending_wakes |= wakes.collect(&mut st);
+                            if st.kernel.tick_may_reschedule(fresh_tick) {
+                                let before = st.snapshot_running_cores();
+                                let _ = st.kernel.set_system_tick(fresh_tick);
+                                if st.notify_changed_cores(
+                                    before.as_slice(),
+                                    Some(core_idx),
+                                    interrupts,
+                                ) {
+                                    pending_wakes |= wakes.collect(&mut st);
+                                }
+                            } else {
+                                st.kernel.note_system_tick_noop(fresh_tick);
                             }
                             is_idle = false;
                             continue;
@@ -2486,7 +2485,15 @@ fn run_core_worker<C, E, P, I, H>(
         // lock-free loop whenever `fast_yield` proves no scheduler/timer/park/icache change.
         let mut cur_tick = clock.now_ticks();
         let mut fast_steps: u64 = 0;
-        let (halt, executed, local_icache, guest_elapsed_ns, pre_svc_ctx, pre_ipc_step1) = loop {
+        let (
+            halt,
+            executed,
+            local_icache,
+            guest_elapsed_ns,
+            pre_svc_ctx,
+            pre_ipc_step1,
+            sig_addr_wake_only_x1,
+        ) = loop {
             let t_guest_enter = track_guest_thread_cpu.then(Instant::now);
             env.set_ticks_remaining(budget);
             env.set_cntpct_el0(cur_tick);
@@ -2521,6 +2528,7 @@ fn run_core_worker<C, E, P, I, H>(
 
             let mut pre_svc_ctx: Option<CpuContext> = None;
             let mut pre_ipc_step1 = None;
+            let mut sig_addr_wake_only_x1: Option<u64> = None;
             if let HaltReason::Svc { imm } = halt {
                 if let Err(err) = core.clear_exclusive_state(&mut env) {
                     let mut st = lock_shared_measured(shared, &lock_metrics.svc);
@@ -2617,14 +2625,67 @@ fn run_core_worker<C, E, P, I, H>(
                         let addr = ctx.gpr(0).unwrap_or(0);
                         let sig_type = u32::try_from(ctx.gpr(1).unwrap_or(0) & 0xFFFF_FFFF)
                             .unwrap_or(u32::MAX);
-                        if sig_type == 0 && (addr & 3) == 0 {
+                        if (addr & 3) == 0 {
                             let now_tick = clock.now_ticks();
                             if fast_yield.can_bypass_core_num(now_tick) {
-                                // SeqCst fence pairs with the waiter's SeqCst `enter_arbiter_wait`
-                                // before its guest word load, preventing lost wakeups.
-                                std::sync::atomic::fence(Ordering::SeqCst);
-                                if fast_yield.arbiter_bucket_empty(addr) {
-                                    let _ = ctx.set_gpr(0, u64::from(ResultCode::SUCCESS.raw()));
+                                let fast_rc = if sig_type == 0 {
+                                    // SeqCst fence pairs with the waiter's SeqCst `enter_arbiter_wait`
+                                    // before its guest word load, preventing lost wakeups.
+                                    std::sync::atomic::fence(Ordering::SeqCst);
+                                    fast_yield
+                                        .arbiter_bucket_empty(addr)
+                                        .then_some(ResultCode::SUCCESS)
+                                } else if sig_type == 1
+                                    && let Some(core_mem) = env.unlocked_ipc_memory()
+                                {
+                                    // `SignalAndIncrementIfEqual`: perform hardware SeqCst CAS first.
+                                    // On mismatch, return `KERNEL_INVALID_STATE` lock-free; on match,
+                                    // return `SUCCESS` lock-free if the waiter bucket is empty (the
+                                    // SeqCst CAS already orders against `enter_arbiter_wait`), or
+                                    // fall through to locked `Signal` (wake-only) preserving `X1`.
+                                    let expected =
+                                        u32::try_from(ctx.gpr(2).unwrap_or(0) & 0xFFFF_FFFF)
+                                            .unwrap_or(0);
+                                    let desired = expected.wrapping_add(1);
+                                    match core_mem.atomic_compare_exchange_u32(
+                                        GuestVAddr::new(addr),
+                                        WriterId::HleService(0),
+                                        expected,
+                                        desired,
+                                    ) {
+                                        Ok(Err(_)) => Some(ResultCode::KERNEL_INVALID_STATE),
+                                        Ok(Ok(_)) => {
+                                            std::sync::atomic::fence(Ordering::SeqCst);
+                                            if fast_yield.arbiter_bucket_empty(addr) {
+                                                Some(ResultCode::SUCCESS)
+                                            } else {
+                                                sig_addr_wake_only_x1 =
+                                                    Some(ctx.gpr(1).unwrap_or(0));
+                                                let _ = ctx.set_gpr(1, 0);
+                                                None
+                                            }
+                                        }
+                                        Err(_) => None,
+                                    }
+                                } else if sig_type == 2
+                                    && let Some(core_mem) = env.unlocked_ipc_memory()
+                                {
+                                    // `SignalAndModifyByWaitingCountIfEqual`: fast-reject lock-free
+                                    // when `*addr != value` (always `KERNEL_INVALID_STATE`).
+                                    let expected =
+                                        u32::try_from(ctx.gpr(2).unwrap_or(0) & 0xFFFF_FFFF)
+                                            .unwrap_or(0);
+                                    match core_mem.atomic_load_u32(GuestVAddr::new(addr)) {
+                                        Ok(cur) if cur != expected => {
+                                            Some(ResultCode::KERNEL_INVALID_STATE)
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(rc) = fast_rc {
+                                    let _ = ctx.set_gpr(0, u64::from(rc.raw()));
                                     if let Err(err) = core.set_context(&ctx) {
                                         let mut st = lock_shared_measured(shared, &lock_metrics.svc);
                                         let m = if st.in_guest.leave(core_idx) {
@@ -2811,6 +2872,7 @@ fn run_core_worker<C, E, P, I, H>(
                 guest_elapsed_ns,
                 pre_svc_ctx,
                 pre_ipc_step1,
+                sig_addr_wake_only_x1,
             );
         };
 
@@ -2865,23 +2927,27 @@ fn run_core_worker<C, E, P, I, H>(
         }
 
         let now_tick = clock.now_ticks();
-        let before_tick = st.snapshot_running_cores();
-        let _ = st.kernel.set_system_tick(now_tick);
-        if is_quantum_halt
-            && scheduled_before_tick == loaded_now
-            && st.kernel.scheduler().running_thread(core_id) != loaded_now
-        {
-            lock_metrics
-                .quantum_tick_switches
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        if st.notify_changed_cores(before_tick.as_slice(), Some(core_idx), interrupts) {
-            pending_wakes |= wakes.collect(&mut st);
-        }
-        // If the timer or `set_system_tick` already ended the core loan and restored another
-        // thread on this core, clear `core_is_lent` so the next thread does not inherit a stale flag.
-        if core_is_lent && st.kernel.scheduler().running_thread(core_id) != Some(run_handle) {
-            core_is_lent = false;
+        if st.kernel.tick_may_reschedule(now_tick) {
+            let before_tick = st.snapshot_running_cores();
+            let _ = st.kernel.set_system_tick(now_tick);
+            if is_quantum_halt
+                && scheduled_before_tick == loaded_now
+                && st.kernel.scheduler().running_thread(core_id) != loaded_now
+            {
+                lock_metrics
+                    .quantum_tick_switches
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if st.notify_changed_cores(before_tick.as_slice(), Some(core_idx), interrupts) {
+                pending_wakes |= wakes.collect(&mut st);
+            }
+            // If the timer or `set_system_tick` already ended the core loan and restored another
+            // thread on this core, clear `core_is_lent` so the next thread does not inherit a stale flag.
+            if core_is_lent && st.kernel.scheduler().running_thread(core_id) != Some(run_handle) {
+                core_is_lent = false;
+            }
+        } else {
+            st.kernel.note_system_tick_noop(now_tick);
         }
 
         match halt {
@@ -2937,7 +3003,7 @@ fn run_core_worker<C, E, P, I, H>(
                     },
                 };
                 let mut before_svc = st.snapshot_running_cores();
-                let gen_before_svc = st.kernel.scheduler().sched_gen();
+                let mut gen_before_svc = st.kernel.scheduler().sched_gen();
                 let core_gen_before_svc = st.kernel.scheduler().core_sched_gen(core_id);
                 let outcome = if let Some((msg_va, precopy_res)) = pre_ipc_step1 {
                     let req = if imm == u16::from(SvcId::SendSyncRequest.as_u8()) {
@@ -3008,6 +3074,7 @@ fn run_core_worker<C, E, P, I, H>(
                                             step3,
                                         );
                                         before_svc = st.snapshot_running_cores();
+                                        gen_before_svc = st.kernel.scheduler().sched_gen();
                                         let state = &mut *st;
                                         state.ipc.finish_unlocked_sync_request(
                                             &mut state.kernel,
@@ -3093,6 +3160,9 @@ fn run_core_worker<C, E, P, I, H>(
                         &mut state.tls_allocator,
                         state.config.halt_on_unimplemented_svc,
                     );
+                    if let Some(orig_x1) = sig_addr_wake_only_x1 {
+                        let _ = ctx.set_gpr(1, orig_x1);
+                    }
                     st.sync_fast_sync_waiters(fast_yield);
                     drop(_sync_enter_guard);
                     svc_res
@@ -3256,7 +3326,9 @@ fn run_core_worker<C, E, P, I, H>(
                     }
                 }
 
-                if st.notify_changed_cores(before_svc.as_slice(), Some(core_idx), interrupts) {
+                if st.kernel.scheduler().sched_gen() != gen_before_svc
+                    && st.notify_changed_cores(before_svc.as_slice(), Some(core_idx), interrupts)
+                {
                     pending_wakes |= wakes.collect(&mut st);
                 }
             }

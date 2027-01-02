@@ -1405,6 +1405,42 @@ impl KernelState {
         self.set_system_tick(self.system_tick.saturating_add(delta))
     }
 
+    /// Returns `true` if calling [`Self::set_system_tick`] with `tick` may wake timers, expire
+    /// core loans, or rotate preemption priorities.
+    #[inline]
+    #[must_use]
+    pub fn tick_may_reschedule(&self, tick: u64) -> bool {
+        let effective = self.system_tick.max(tick);
+        effective >= self.next_preemption_tick || self.scheduler.tick_may_reschedule(effective)
+    }
+
+    /// Monotonically records `tick` when [`Self::tick_may_reschedule`] returned `false`.
+    #[inline]
+    pub fn note_system_tick_noop(&mut self, tick: u64) {
+        self.system_tick = self.system_tick.max(tick);
+        self.scheduler.note_tick(self.system_tick);
+    }
+
+    /// Drains incrementally dirty address-arbiter waiter buckets into `apply(bucket, count)`.
+    pub(crate) fn drain_dirty_arbiter_buckets(
+        &mut self,
+        force_all: bool,
+        apply: impl FnMut(usize, u32),
+    ) {
+        self.scheduler
+            .drain_dirty_arbiter_buckets(&self.objects, force_all, apply);
+    }
+
+    /// Drains incrementally dirty condvar waiter buckets into `apply(bucket, count)`.
+    pub(crate) fn drain_dirty_condvar_buckets(
+        &mut self,
+        force_all: bool,
+        apply: impl FnMut(usize, u32),
+    ) {
+        self.scheduler
+            .drain_dirty_condvar_buckets(&self.objects, force_all, apply);
+    }
+
     /// Advances the monotonic guest system tick and wakes expired timers/waiters.
     pub fn set_system_tick(&mut self, tick: u64) -> usize {
         self.system_tick = self.system_tick.max(tick);

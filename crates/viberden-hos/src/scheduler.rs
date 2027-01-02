@@ -107,17 +107,88 @@ impl Hasher for FastU64Hasher {
 
 type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastU64Hasher>>;
 
-/// Derived O(1) per-address waiter index preserving FIFO insertion order per address.
-#[derive(Debug, Default, Clone)]
+/// Number of lock-free hashed waiter presence buckets mirrored to [`crate::multicore`].
+pub(crate) const SYNC_WAITER_BUCKETS: usize = 128;
+
+/// Maps a 4-byte-aligned guest sync address to its bucket in `0..SYNC_WAITER_BUCKETS`.
+#[inline]
+pub(crate) const fn sync_waiter_bucket(addr: u64) -> usize {
+    (((addr >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 57) as usize
+}
+
+/// Derived O(1) per-address waiter index preserving FIFO insertion order per address and
+/// maintaining incremental hashed bucket counts + dirty-bucket bitmask for O(1) mirror sync.
+#[derive(Debug, Clone)]
 struct WaiterIndex {
     by_addr: FastHashMap<u64, Vec<KernelObjectHandle>>,
     by_thread: FastHashMap<KernelObjectHandle, u64>,
+    bucket_counts: [u32; SYNC_WAITER_BUCKETS],
+    dirty_buckets: [u64; 2],
+}
+
+impl Default for WaiterIndex {
+    fn default() -> Self {
+        Self {
+            by_addr: FastHashMap::default(),
+            by_thread: FastHashMap::default(),
+            bucket_counts: [0; SYNC_WAITER_BUCKETS],
+            dirty_buckets: [0; 2],
+        }
+    }
 }
 
 impl WaiterIndex {
+    #[inline]
+    fn mark_dirty(&mut self, b: usize) {
+        if let Some(word) = self.dirty_buckets.get_mut(b >> 6) {
+            *word |= 1_u64 << (b & 63);
+        }
+    }
+
+    #[inline]
+    fn inc_bucket(&mut self, addr: u64) {
+        let b = sync_waiter_bucket(addr);
+        if let Some(slot) = self.bucket_counts.get_mut(b) {
+            *slot = slot.saturating_add(1);
+            self.mark_dirty(b);
+        }
+    }
+
+    #[inline]
+    fn dec_bucket(&mut self, addr: u64) {
+        let b = sync_waiter_bucket(addr);
+        if let Some(slot) = self.bucket_counts.get_mut(b) {
+            *slot = slot.saturating_sub(1);
+            self.mark_dirty(b);
+        }
+    }
+
     fn clear(&mut self) {
         self.by_addr.clear();
         self.by_thread.clear();
+        self.bucket_counts = [0; SYNC_WAITER_BUCKETS];
+        self.dirty_buckets = [u64::MAX, u64::MAX];
+    }
+
+    fn drain_dirty(&mut self, force_all: bool, mut apply: impl FnMut(usize, u32)) {
+        let masks = if force_all {
+            self.dirty_buckets = [0; 2];
+            [u64::MAX, u64::MAX]
+        } else {
+            let m = self.dirty_buckets;
+            self.dirty_buckets = [0; 2];
+            m
+        };
+        for (w, mut dirty) in masks.into_iter().enumerate() {
+            while dirty != 0 {
+                let bit = dirty.trailing_zeros() as usize;
+                dirty &= dirty.wrapping_sub(1);
+                let b = w.saturating_mul(64).saturating_add(bit);
+                if let Some(&cnt) = self.bucket_counts.get(b) {
+                    apply(b, cnt);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -126,20 +197,31 @@ impl WaiterIndex {
     }
 
     fn insert(&mut self, addr: u64, thread: KernelObjectHandle) {
+        let mut removed_prev = false;
         if let Some(prev_addr) = self.by_thread.insert(thread, addr)
             && prev_addr != addr
-            && let Some(prev_bucket) = self.by_addr.get_mut(&prev_addr)
         {
-            if let Some(pos) = prev_bucket.iter().position(|&h| h == thread) {
-                let _ = prev_bucket.remove(pos);
+            if let Some(prev_bucket) = self.by_addr.get_mut(&prev_addr) {
+                if let Some(pos) = prev_bucket.iter().position(|&h| h == thread) {
+                    let _ = prev_bucket.remove(pos);
+                    removed_prev = true;
+                }
+                if prev_bucket.is_empty() {
+                    let _ = self.by_addr.remove(&prev_addr);
+                }
             }
-            if prev_bucket.is_empty() {
-                let _ = self.by_addr.remove(&prev_addr);
+            if removed_prev {
+                self.dec_bucket(prev_addr);
             }
         }
+        let mut added = false;
         let bucket = self.by_addr.entry(addr).or_default();
         if !bucket.contains(&thread) {
             bucket.push(thread);
+            added = true;
+        }
+        if added {
+            self.inc_bucket(addr);
         }
     }
 
@@ -147,13 +229,18 @@ impl WaiterIndex {
         let Some(addr) = self.by_thread.remove(&thread) else {
             return false;
         };
+        let mut removed = false;
         if let Some(bucket) = self.by_addr.get_mut(&addr) {
             if let Some(pos) = bucket.iter().position(|&h| h == thread) {
                 let _ = bucket.remove(pos);
+                removed = true;
             }
             if bucket.is_empty() {
                 let _ = self.by_addr.remove(&addr);
             }
+        }
+        if removed {
+            self.dec_bucket(addr);
         }
         true
     }
@@ -324,92 +411,50 @@ impl KernelScheduler {
         self.condvar_waiters_gen
     }
 
-    /// Populates hashed bucket waiter counts for `address_arbiter_waiters` (`128` buckets) and
-    /// returns a 128-bit bitmask (`[lo, hi]`) of non-zero buckets so callers only touch active slots.
-    pub(crate) fn fill_arbiter_bucket_counts(
-        &self,
+    /// Drains incrementally dirty hashed bucket counts for `address_arbiter_waiters` (O(1) per
+    /// Wait/Signal mutation; rebuilds all buckets lazily if `SaveState::load` skipped indices or
+    /// when `force_all` is set).
+    pub(crate) fn drain_dirty_arbiter_buckets(
+        &mut self,
         objects: &KernelObjectStore,
-        bucket_fn: fn(u64) -> usize,
-        counts: &mut [u32; 128],
-    ) -> [u64; 2] {
-        if self.address_arbiter_waiters.is_empty() {
-            return [0, 0];
+        force_all: bool,
+        apply: impl FnMut(usize, u32),
+    ) {
+        if !self.waiter_indices_built {
+            self.rebuild_waiter_indices(objects);
         }
-        let mut mask = [0_u64; 2];
-        if self.waiter_indices_built {
-            for (&addr, waiters) in &self.arbiter_index.by_addr {
-                if waiters.is_empty() {
-                    continue;
-                }
-                let b = bucket_fn(addr);
-                if let Some(slot) = counts.get_mut(b) {
-                    let n = u32::try_from(waiters.len()).unwrap_or(u32::MAX);
-                    *slot = slot.saturating_add(n);
-                    if let Some(word) = mask.get_mut(b >> 6) {
-                        *word |= 1_u64 << (b & 63);
-                    }
-                }
-            }
-            return mask;
-        }
-        for &h in &self.address_arbiter_waiters {
-            if let Ok(t) = get_thread(objects, h)
-                && let Some(addr) = t.waiting_condvar_addr
-            {
-                let b = bucket_fn(addr.get());
-                if let Some(slot) = counts.get_mut(b) {
-                    *slot = slot.saturating_add(1);
-                    if let Some(word) = mask.get_mut(b >> 6) {
-                        *word |= 1_u64 << (b & 63);
-                    }
-                }
-            }
-        }
-        mask
+        self.arbiter_index.drain_dirty(force_all, apply);
     }
 
-    /// Populates hashed bucket waiter counts for `condvar_waiters` (`128` buckets) and returns a
-    /// 128-bit bitmask (`[lo, hi]`) of non-zero buckets so callers only touch active slots.
-    pub(crate) fn fill_condvar_bucket_counts(
-        &self,
+    /// Drains incrementally dirty hashed bucket counts for `condvar_waiters` (O(1) per
+    /// Wait/Signal mutation; rebuilds all buckets lazily if `SaveState::load` skipped indices or
+    /// when `force_all` is set).
+    pub(crate) fn drain_dirty_condvar_buckets(
+        &mut self,
         objects: &KernelObjectStore,
-        bucket_fn: fn(u64) -> usize,
-        counts: &mut [u32; 128],
-    ) -> [u64; 2] {
-        if self.condvar_waiters.is_empty() {
-            return [0, 0];
+        force_all: bool,
+        apply: impl FnMut(usize, u32),
+    ) {
+        if !self.waiter_indices_built {
+            self.rebuild_waiter_indices(objects);
         }
-        let mut mask = [0_u64; 2];
-        if self.waiter_indices_built {
-            for (&addr, waiters) in &self.condvar_index.by_addr {
-                if waiters.is_empty() {
-                    continue;
-                }
-                let b = bucket_fn(addr);
-                if let Some(slot) = counts.get_mut(b) {
-                    let n = u32::try_from(waiters.len()).unwrap_or(u32::MAX);
-                    *slot = slot.saturating_add(n);
-                    if let Some(word) = mask.get_mut(b >> 6) {
-                        *word |= 1_u64 << (b & 63);
-                    }
-                }
-            }
-            return mask;
-        }
-        for &h in &self.condvar_waiters {
-            if let Ok(t) = get_thread(objects, h)
-                && let Some(addr) = t.waiting_condvar_addr
-            {
-                let b = bucket_fn(addr.get());
-                if let Some(slot) = counts.get_mut(b) {
-                    *slot = slot.saturating_add(1);
-                    if let Some(word) = mask.get_mut(b >> 6) {
-                        *word |= 1_u64 << (b & 63);
-                    }
-                }
-            }
-        }
-        mask
+        self.condvar_index.drain_dirty(force_all, apply);
+    }
+
+    /// Returns `true` if advancing the scheduler to `now_tick` may wake a timed waiter or expire
+    /// an active IPC core loan. When `false`, callers can record `now_tick` via [`Self::note_tick`]
+    /// without snapshotting/comparing running cores.
+    #[inline]
+    #[must_use]
+    pub fn tick_may_reschedule(&self, now_tick: u64) -> bool {
+        self.active_loans > 0
+            || (!self.timed_waiters.is_empty() && now_tick >= self.next_wake_tick)
+    }
+
+    /// Updates `last_tick` monotonically after [`Self::tick_may_reschedule`] returned `false`.
+    #[inline]
+    pub fn note_tick(&mut self, now_tick: u64) {
+        self.last_tick = self.last_tick.max(now_tick);
     }
 
     /// Monotonic scheduler mutation generation (bumped on every scheduling/loan change).
@@ -3900,5 +3945,64 @@ mod tests {
         assert_eq!(sched.advance_tick(&mut objects, loan_start + 19_200), 0);
         assert_eq!(sched.running_thread(0), Some(sender));
         assert_eq!(sched.core_loan_max_ticks(), 19_200);
+    }
+
+    #[test]
+    fn waiter_index_incremental_bucket_counts_track_insert_move_remove_and_clear() {
+        use super::{SYNC_WAITER_BUCKETS, WaiterIndex, sync_waiter_bucket};
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(30, 0, 1))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(30, 1, 2))
+            .unwrap();
+        let a1 = 0x1000_u64;
+        let a2 = 0x2000_u64;
+        let b1 = sync_waiter_bucket(a1);
+        let b2 = sync_waiter_bucket(a2);
+        assert_ne!(b1, b2);
+
+        let mut idx = WaiterIndex::default();
+        idx.insert(a1, t1);
+        // Duplicate insert must not double-count bucket.
+        idx.insert(a1, t1);
+        idx.insert(a2, t2);
+        let mut drained = Vec::new();
+        idx.drain_dirty(false, |b, c| drained.push((b, c)));
+        drained.sort_unstable();
+        let mut expected = vec![(b1, 1), (b2, 1)];
+        expected.sort_unstable();
+        assert_eq!(drained, expected);
+
+        // Second incremental drain without mutation yields nothing.
+        drained.clear();
+        idx.drain_dirty(false, |b, c| drained.push((b, c)));
+        assert!(drained.is_empty());
+
+        // Moving t1 to a2 decrements b1 to 0 and increments b2 to 2.
+        idx.insert(a2, t1);
+        idx.drain_dirty(false, |b, c| drained.push((b, c)));
+        drained.sort_unstable();
+        let mut expected_move = vec![(b1, 0), (b2, 2)];
+        expected_move.sort_unstable();
+        assert_eq!(drained, expected_move);
+
+        // Removing t1 and t2 returns b2 to 0.
+        assert!(idx.remove_thread(t1));
+        assert!(idx.remove_thread(t2));
+        drained.clear();
+        idx.drain_dirty(false, |b, c| drained.push((b, c)));
+        assert_eq!(drained, vec![(b2, 0)]);
+
+        // Force-all drain visits every bucket.
+        let mut all_count = 0usize;
+        idx.drain_dirty(true, |_, c| {
+            assert_eq!(c, 0);
+            all_count += 1;
+        });
+        assert_eq!(all_count, SYNC_WAITER_BUCKETS);
     }
 }
